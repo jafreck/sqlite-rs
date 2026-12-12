@@ -1594,10 +1594,29 @@ pub fn set_array_int64(values: &mut [Mem<'_>], index: usize, value: i64) {
     values[index].set_int64(value);
 }
 
-struct CallbackContext<'a, 'value> {
+/// The SQL context of a scalar invocation that requires deterministic behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeterminismRequirement {
+    CheckConstraint,
+    GeneratedColumn,
+    Index,
+}
+
+/// Services borrowed from the executing statement for one scalar callback.
+#[derive(Default)]
+pub struct ScalarInvocation<'a> {
+    pub statement_aux_data: Option<&'a mut dyn StatementAuxData>,
+    /// A lazy accessor for Julian-day milliseconds. The statement owns and resets
+    /// the cache; the accessor returns `None` when the VFS time is unavailable.
+    pub stmt_current_time: Option<&'a mut dyn FnMut() -> Option<i64>>,
+    /// Set for a deterministic-only opcode, not from the function's registration flags.
+    pub determinism: Option<DeterminismRequirement>,
+}
+
+struct CallbackContext<'a, 'value, 'invocation> {
     out: &'a mut Mem<'value>,
     state: &'a mut Option<Box<dyn Any + Send>>,
-    statement_aux_data: Option<&'a mut dyn StatementAuxData>,
+    invocation: ScalarInvocation<'invocation>,
     environment: &'a dyn ValueEnvironment,
     args: &'a [FunctionValue<'a>],
     collation: Option<ResolvedCollation<'a>>,
@@ -1631,7 +1650,7 @@ impl CallbackError {
     }
 }
 
-impl<'a, 'value> CallbackContext<'a, 'value> {
+impl<'a, 'value> CallbackContext<'a, 'value, '_> {
     fn new(
         out: &'a mut Mem<'value>,
         state: &'a mut Option<Box<dyn Any + Send>>,
@@ -1640,7 +1659,7 @@ impl<'a, 'value> CallbackContext<'a, 'value> {
         Self {
             out,
             state,
-            statement_aux_data: None,
+            invocation: ScalarInvocation::default(),
             environment,
             args: &[],
             collation: None,
@@ -1716,7 +1735,7 @@ impl<'a, 'value> CallbackContext<'a, 'value> {
     }
 }
 
-impl FunctionContext for CallbackContext<'_, '_> {
+impl FunctionContext for CallbackContext<'_, '_, '_> {
     fn result_length_limit(&self) -> usize {
         self.environment.length_limit()
     }
@@ -1776,10 +1795,39 @@ impl FunctionContext for CallbackContext<'_, '_> {
     }
 
     fn statement_aux_data(&mut self) -> Option<&mut dyn StatementAuxData> {
-        match &mut self.statement_aux_data {
+        match &mut self.invocation.statement_aux_data {
             Some(store) => Some(&mut **store),
             None => None,
         }
+    }
+
+    fn stmt_current_time(&mut self) -> Option<i64> {
+        self.invocation
+            .stmt_current_time
+            .as_mut()
+            .and_then(|current_time| current_time())
+    }
+
+    fn check_nondeterministic(&self, function: &str) -> DbResult<()> {
+        let context = match self.invocation.determinism {
+            None => return Ok(()),
+            Some(DeterminismRequirement::CheckConstraint) => "a CHECK constraint",
+            Some(DeterminismRequirement::GeneratedColumn) => "a generated column",
+            Some(DeterminismRequirement::Index) => "an index",
+        };
+        const PREFIX: &str = "non-deterministic use of ";
+        const INFIX: &str = "() in ";
+        let mut message = String::new();
+        message.try_reserve_exact(
+            function
+                .len()
+                .saturating_add(PREFIX.len() + INFIX.len() + context.len()),
+        )?;
+        message.push_str(PREFIX);
+        message.push_str(function);
+        message.push_str(INFIX);
+        message.push_str(context);
+        Err(DbError::new(ResultCode::ERROR, message))
     }
 
     fn aggregate_state(&mut self) -> &mut Option<Box<dyn Any + Send>> {
@@ -1833,7 +1881,7 @@ impl Mem<'_> {
         args: &[FunctionValue<'_>],
         collation: Option<ResolvedCollation<'_>>,
     ) -> DbResult<()> {
-        self.call_scalar_inner(function, args, collation, None)
+        self.call_scalar_with_invocation(function, args, collation, ScalarInvocation::default())
     }
 
     /// Run a scalar callback with a borrowed store owned by the executing statement.
@@ -1844,15 +1892,24 @@ impl Mem<'_> {
         collation: Option<ResolvedCollation<'_>>,
         statement_aux_data: &mut dyn StatementAuxData,
     ) -> DbResult<()> {
-        self.call_scalar_inner(function, args, collation, Some(statement_aux_data))
+        self.call_scalar_with_invocation(
+            function,
+            args,
+            collation,
+            ScalarInvocation {
+                statement_aux_data: Some(statement_aux_data),
+                ..ScalarInvocation::default()
+            },
+        )
     }
 
-    fn call_scalar_inner(
+    /// Run a scalar callback with the executing statement's invocation services.
+    pub fn call_scalar_with_invocation(
         &mut self,
         function: &FuncDef,
         args: &[FunctionValue<'_>],
         collation: Option<ResolvedCollation<'_>>,
-        statement_aux_data: Option<&mut dyn StatementAuxData>,
+        invocation: ScalarInvocation<'_>,
     ) -> DbResult<()> {
         let FunctionImplementation::Scalar(callback) = &function.implementation else {
             return Err(error(ResultCode::MISUSE, "scalar callback required"));
@@ -1863,9 +1920,7 @@ impl Mem<'_> {
         let mut ctx = CallbackContext::new(self, &mut state, &connection);
         ctx.args = args;
         ctx.collation = collation;
-        if let Some(store) = statement_aux_data {
-            ctx.statement_aux_data = Some(store);
-        }
+        ctx.invocation = invocation;
         callback(&mut ctx, args);
         ctx.finish()
     }
@@ -3362,6 +3417,112 @@ mod tests {
             .call_scalar_with_aux_data(&bump, &[], None, &mut store)
             .unwrap();
         assert!(result.is_null());
+    }
+
+    #[test]
+    fn scalar_callbacks_borrow_the_clock_for_the_active_statement_execution() {
+        let read_time = scalar(
+            b"read_time",
+            Arc::new(|ctx, _| {
+                let time = ctx.stmt_current_time();
+                assert_eq!(ctx.stmt_current_time(), time);
+                ctx.set_result(time.map_or(Value::Null, Value::Integer));
+            }),
+        );
+        let mut first = Mem::default();
+        let mut second = Mem::default();
+        let mut reads = 0;
+        for time in [210_866_760_000_000, 210_866_760_001_000] {
+            let mut cached_time = None;
+            let mut clock = || {
+                Some(*cached_time.get_or_insert_with(|| {
+                    reads += 1;
+                    time
+                }))
+            };
+            for out in [&mut first, &mut second] {
+                out.call_scalar_with_invocation(
+                    &read_time,
+                    &[],
+                    None,
+                    ScalarInvocation {
+                        stmt_current_time: Some(&mut clock),
+                        ..ScalarInvocation::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(out.int_value(), time);
+            }
+        }
+        assert_eq!(reads, 2);
+
+        first
+            .call_scalar_with_invocation(
+                &read_time,
+                &[],
+                None,
+                ScalarInvocation {
+                    stmt_current_time: Some(&mut || None),
+                    ..ScalarInvocation::default()
+                },
+            )
+            .unwrap();
+        assert!(first.is_null());
+        second.call_scalar(&read_time, &[], None).unwrap();
+        assert!(second.is_null());
+    }
+
+    #[test]
+    fn scalar_determinism_check_rejects_only_nondeterministic_use_in_restricted_invocations() {
+        let date = scalar(
+            b"date",
+            Arc::new(|ctx, args| {
+                if let Some(arg) = args.first() {
+                    ctx.set_result(Value::Integer(arg.int_value()));
+                } else if let Err(error) = ctx.check_nondeterministic("date") {
+                    ctx.set_error(error);
+                } else {
+                    let time = ctx.stmt_current_time();
+                    ctx.set_result(time.map_or(Value::Null, Value::Integer));
+                }
+            }),
+        );
+        let input = Mem::from_value(Value::Integer(42), ValueSettings::default());
+        let mut out = Mem::default();
+        for (requirement, expected) in [
+            (
+                DeterminismRequirement::CheckConstraint,
+                "non-deterministic use of date() in a CHECK constraint",
+            ),
+            (
+                DeterminismRequirement::GeneratedColumn,
+                "non-deterministic use of date() in a generated column",
+            ),
+            (
+                DeterminismRequirement::Index,
+                "non-deterministic use of date() in an index",
+            ),
+        ] {
+            let mut clock = || panic!("restricted calls must not need the clock");
+            let mut invoke = |args: &[FunctionValue<'_>]| {
+                out.call_scalar_with_invocation(
+                    &date,
+                    args,
+                    None,
+                    ScalarInvocation {
+                        stmt_current_time: Some(&mut clock),
+                        determinism: Some(requirement),
+                        ..ScalarInvocation::default()
+                    },
+                )
+            };
+            let error = invoke(&[]).unwrap_err();
+            assert_eq!(error, DbError::new(ResultCode::ERROR, expected));
+            invoke(&[input.callback_value()]).unwrap();
+            assert_eq!(out.int_value(), 42);
+        }
+        out.call_scalar(&date, &[], None).unwrap();
+        assert!(out.is_null());
     }
 
     #[test]

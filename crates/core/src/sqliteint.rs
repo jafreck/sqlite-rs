@@ -1132,6 +1132,16 @@ pub trait FunctionContext {
     fn statement_aux_data(&mut self) -> Option<&mut dyn StatementAuxData> {
         None
     }
+    /// Read the statement's cached VFS time in Julian-day milliseconds, if available.
+    /// Standalone contexts have no statement clock.
+    fn stmt_current_time(&mut self) -> Option<i64> {
+        None
+    }
+    /// Check before using a nondeterministic feature, not before every call to the function.
+    /// The callback should report any returned error with [`Self::set_error`].
+    fn check_nondeterministic(&self, _function: &str) -> DbResult<()> {
+        Ok(())
+    }
     fn aggregate_state(&mut self) -> &mut Option<Box<dyn std::any::Any + Send>>;
     fn collation(&self) -> Option<ResolvedCollation<'_>>;
 }
