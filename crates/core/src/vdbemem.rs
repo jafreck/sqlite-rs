@@ -1,20 +1,26 @@
 //! VDBE memory cells and the value operations shared with the engine.
 
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::malloc::{global_heap, Allocation, ConnectionMemory};
-use crate::printf::{sqlite3_snprintf, PrintfArg, PrintfContext, SQLITE_PRINT_BUF_SIZE};
+use crate::printf::{
+    format_callback_values, sqlite3_snprintf, PrintfArg, PrintfContext, SQLITE_PRINT_BUF_SIZE,
+};
 use crate::rowset::RowSet;
 use crate::sqliteint::{
-    Affinity, DbError, DbResult, Encoding, Expr, ExprArguments, ExprLiteral, ExprOp, FuncDef,
-    FuncDestructor, FunctionContext, FunctionFinal, FunctionImplementation, IntegerParse, KeyInfo,
+    aggregate_step_required, function_host_unavailable, sql_extension_loading_denied, Affinity,
+    DbError, DbResult, Encoding, Expr, ExprArguments, ExprLiteral, ExprOp, FuncDef, FuncDestructor,
+    FunctionContext, FunctionFinal, FunctionImplementation, IntegerParse, KeyInfo,
     ResolvedCollation, ResultCode, StatementAuxData, Value, VariableNumber, SQLITE_FUNC_CONSTANT,
     SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_RUNONLY, SQLITE_FUNC_SLOCHNG,
 };
-use crate::sqlitelimit::{SQLITE_MAX_ALLOCATION_SIZE, SQLITE_MAX_LENGTH};
+use crate::sqlitelimit::{
+    SQLITE_MAX_ALLOCATION_SIZE, SQLITE_MAX_LENGTH, SQLITE_MAX_LIKE_PATTERN_LENGTH,
+};
 use crate::{utf, util};
 
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +84,11 @@ pub trait ValueEnvironment {
 
     fn connection_encoding(&self) -> Encoding {
         Encoding::Utf8
+    }
+
+    /// The current LIKE/GLOB pattern length limit for compile-time callback evaluation.
+    fn like_pattern_length_limit(&self) -> usize {
+        SQLITE_MAX_LIKE_PATTERN_LENGTH as usize
     }
 
     fn value_memory(&self) -> Option<ConnectionMemory> {
@@ -145,6 +156,10 @@ impl ValueEnvironment for ValueConnection {
 
     fn connection_encoding(&self) -> Encoding {
         self.encoding
+    }
+
+    fn value_memory(&self) -> Option<ConnectionMemory> {
+        self.memory.clone()
     }
 }
 
@@ -438,6 +453,16 @@ impl<'a> FunctionValue<'a> {
         let mut copy = Mem::for_connection(self.0.connection.clone());
         copy.shallow_copy_from(self.0)?;
         Ok(copy)
+    }
+
+    pub(crate) fn printf_text(self) -> DbResult<Option<Cow<'a, [u8]>>> {
+        if self.0.text && self.0.terminated && self.0.encoding == Encoding::Utf8 {
+            return Ok(Some(Cow::Borrowed(self.0.bytes())));
+        }
+        match self.copy_cell()?.value_text(Encoding::Utf8)? {
+            Some(bytes) => Ok(Some(Cow::Owned(copy_bytes(bytes)?))),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn to_sql_result(self) -> DbResult<Value> {
@@ -1623,15 +1648,37 @@ pub struct ScalarInvocation<'a> {
     pub determinism: Option<DeterminismRequirement>,
 }
 
+/// Live connection operations borrowed for a callback, not retained in a value cell.
+pub trait FunctionHost {
+    fn like_pattern_length_limit(&self) -> usize;
+    /// Use the engine's PRNG with its configured VFS entropy provider.
+    fn random_bytes(&mut self, output: &mut [u8]) -> DbResult<()>;
+    fn last_insert_rowid(&self) -> DbResult<i64>;
+    fn changes(&self) -> DbResult<i64>;
+    fn total_changes(&self) -> DbResult<i64>;
+    /// Report authorization for SQL load_extension(), not for the public C API.
+    fn extension_loading_allowed(&self) -> bool;
+    fn load_extension(&mut self, path: &[u8], entry: Option<&[u8]>) -> DbResult<()>;
+}
+
+/// Observable outputs of one aggregate step, including when the callback fails.
+#[must_use]
+pub struct AggregateStepOutcome {
+    pub skip_accumulator_load: bool,
+    pub result: DbResult<()>,
+}
+
 struct CallbackContext<'a, 'value, 'invocation> {
     out: &'a mut Mem<'value>,
     state: &'a mut Option<Box<dyn Any + Send>>,
     invocation: ScalarInvocation<'invocation>,
+    host: Option<&'invocation mut dyn FunctionHost>,
     environment: &'a dyn ValueEnvironment,
     args: &'a [FunctionValue<'a>],
     collation: Option<ResolvedCollation<'a>>,
     encoding: Encoding,
     error: Option<CallbackError>,
+    skip_accumulator_load: Option<bool>,
 }
 
 enum CallbackError {
@@ -1670,11 +1717,13 @@ impl<'a, 'value> CallbackContext<'a, 'value, '_> {
             out,
             state,
             invocation: ScalarInvocation::default(),
+            host: None,
             environment,
             args: &[],
             collation: None,
             encoding: environment.connection_encoding(),
             error: None,
+            skip_accumulator_load: None,
         }
     }
 
@@ -1746,8 +1795,79 @@ impl<'a, 'value> CallbackContext<'a, 'value, '_> {
 }
 
 impl FunctionContext for CallbackContext<'_, '_, '_> {
+    fn connection_encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    fn like_pattern_length_limit(&self) -> usize {
+        match &self.host {
+            Some(host) => host.like_pattern_length_limit(),
+            None => self.environment.like_pattern_length_limit(),
+        }
+    }
+
     fn result_length_limit(&self) -> usize {
         self.environment.length_limit()
+    }
+
+    fn format_sql(&mut self, format: &[u8], args: &[FunctionValue<'_>]) -> DbResult<Vec<u8>> {
+        format_callback_values(
+            self.environment.value_memory().as_ref(),
+            self.result_length_limit(),
+            format,
+            args,
+        )
+    }
+
+    fn random_bytes(&mut self, output: &mut [u8]) -> DbResult<()> {
+        self.host
+            .as_deref_mut()
+            .ok_or_else(function_host_unavailable)?
+            .random_bytes(output)
+    }
+
+    fn last_insert_rowid(&self) -> DbResult<i64> {
+        self.host
+            .as_deref()
+            .ok_or_else(function_host_unavailable)?
+            .last_insert_rowid()
+    }
+
+    fn changes(&self) -> DbResult<i64> {
+        self.host
+            .as_deref()
+            .ok_or_else(function_host_unavailable)?
+            .changes()
+    }
+
+    fn total_changes(&self) -> DbResult<i64> {
+        self.host
+            .as_deref()
+            .ok_or_else(function_host_unavailable)?
+            .total_changes()
+    }
+
+    fn extension_loading_allowed(&self) -> bool {
+        self.host
+            .as_deref()
+            .is_some_and(FunctionHost::extension_loading_allowed)
+    }
+
+    fn load_extension(&mut self, path: &[u8], entry: Option<&[u8]>) -> DbResult<()> {
+        let host = self
+            .host
+            .as_deref_mut()
+            .filter(|host| host.extension_loading_allowed())
+            .ok_or_else(sql_extension_loading_denied)?;
+        host.load_extension(util::terminated(path), entry.map(util::terminated))
+    }
+
+    fn skip_accumulator_load(&mut self) {
+        if let Some(skip) = &mut self.skip_accumulator_load {
+            *skip = true;
+        } else {
+            self.set_error(aggregate_step_required());
+        }
     }
 
     fn set_result(&mut self, value: Value) {
@@ -1933,6 +2053,29 @@ impl Mem<'_> {
         collation: Option<ResolvedCollation<'_>>,
         invocation: ScalarInvocation<'_>,
     ) -> DbResult<()> {
+        self.call_scalar_inner(function, args, collation, invocation, None)
+    }
+
+    /// Run a scalar with live connection capabilities alongside statement services.
+    pub fn call_scalar_with_host<'invocation>(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+        collation: Option<ResolvedCollation<'_>>,
+        invocation: ScalarInvocation<'invocation>,
+        host: &'invocation mut dyn FunctionHost,
+    ) -> DbResult<()> {
+        self.call_scalar_inner(function, args, collation, invocation, Some(host))
+    }
+
+    fn call_scalar_inner<'invocation>(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+        collation: Option<ResolvedCollation<'_>>,
+        invocation: ScalarInvocation<'invocation>,
+        host: Option<&'invocation mut dyn FunctionHost>,
+    ) -> DbResult<()> {
         let FunctionImplementation::Scalar(callback) = &function.implementation else {
             return Err(error(ResultCode::MISUSE, "scalar callback required"));
         };
@@ -1943,6 +2086,7 @@ impl Mem<'_> {
         ctx.args = args;
         ctx.collation = collation;
         ctx.invocation = invocation;
+        ctx.host = host;
         callback(&mut ctx, args);
         ctx.finish()
     }
@@ -1961,6 +2105,42 @@ impl Mem<'_> {
             Some(&mut aggregate.state)
         } else {
             None
+        }
+    }
+
+    /// Run xStep and expose its skip signal separately from any callback error.
+    pub fn call_aggregate_step(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+        collation: Option<ResolvedCollation<'_>>,
+        host: Option<&mut dyn FunctionHost>,
+    ) -> AggregateStepOutcome {
+        let rejected = |message| AggregateStepOutcome {
+            skip_accumulator_load: false,
+            result: Err(error(ResultCode::MISUSE, message)),
+        };
+        let FunctionImplementation::Aggregate { step, finalize, .. } = &function.implementation
+        else {
+            return rejected("aggregate callback required");
+        };
+        if self.is_null() {
+            self.set_null();
+            self.cell = Cell::Aggregate(Aggregate::new(self, finalize, None));
+        }
+        let Cell::Aggregate(aggregate) = &mut self.cell else {
+            return rejected("aggregate accumulator required");
+        };
+        let mut out = Mem::for_connection(aggregate.connection.clone());
+        let mut ctx = CallbackContext::new(&mut out, &mut aggregate.state, &aggregate.connection);
+        ctx.args = args;
+        ctx.collation = collation;
+        ctx.host = host;
+        ctx.skip_accumulator_load = Some(false);
+        step(&mut ctx, args);
+        AggregateStepOutcome {
+            skip_accumulator_load: ctx.skip_accumulator_load == Some(true),
+            result: ctx.finish(),
         }
     }
 
@@ -3286,6 +3466,239 @@ mod tests {
         }
     }
 
+    struct TestFunctionHost {
+        like_limit: usize,
+        counters: [i64; 3],
+        authorized: bool,
+        loads: usize,
+        random_fails: bool,
+    }
+
+    impl FunctionHost for TestFunctionHost {
+        fn like_pattern_length_limit(&self) -> usize {
+            self.like_limit
+        }
+
+        fn random_bytes(&mut self, output: &mut [u8]) -> DbResult<()> {
+            if self.random_fails {
+                return Err(error(ResultCode::IOERR, "entropy provider failed"));
+            }
+            for (index, byte) in output.iter_mut().enumerate() {
+                *byte = (self.like_limit + index) as u8;
+            }
+            Ok(())
+        }
+
+        fn last_insert_rowid(&self) -> DbResult<i64> {
+            Ok(self.counters[0])
+        }
+
+        fn changes(&self) -> DbResult<i64> {
+            Ok(self.counters[1])
+        }
+
+        fn total_changes(&self) -> DbResult<i64> {
+            Ok(self.counters[2])
+        }
+
+        fn extension_loading_allowed(&self) -> bool {
+            self.authorized
+        }
+
+        fn load_extension(&mut self, path: &[u8], entry: Option<&[u8]>) -> DbResult<()> {
+            assert_eq!(path, b"extension-\xff");
+            assert_eq!(entry, Some(b"init".as_slice()));
+            self.loads += 1;
+            Err(DbError::from_bytes(
+                ResultCode::CANTOPEN,
+                b"cannot open \xff".as_slice(),
+            ))
+        }
+    }
+
+    #[test]
+    fn scalar_host_services_are_live_scoped_and_fail_closed() {
+        let probe = scalar(
+            b"host_probe",
+            Arc::new(|ctx, _| {
+                assert_eq!(ctx.connection_encoding(), Encoding::Utf16Be);
+                let mut random = [0; 2];
+                if let Err(error) = ctx.random_bytes(&mut random) {
+                    assert_eq!(random, [0; 2]);
+                    ctx.set_error(error);
+                    return;
+                }
+                let limit = ctx.like_pattern_length_limit();
+                assert_eq!(random, [limit as u8, (limit + 1) as u8]);
+                let rowid = ctx.last_insert_rowid().unwrap();
+                assert_eq!(ctx.changes().unwrap(), rowid + 1);
+                assert_eq!(ctx.total_changes().unwrap(), rowid + 2);
+                ctx.set_result(Value::Integer(rowid + limit as i64));
+            }),
+        );
+        let mut out = Mem::with_connection_encoding(ValueSettings::default(), Encoding::Utf16Be);
+        let mut host = TestFunctionHost {
+            like_limit: 7,
+            counters: [-10, -9, -8],
+            authorized: false,
+            loads: 0,
+            random_fails: false,
+        };
+        for (limit, rowid) in [(7, -10), (18, 20)] {
+            host.like_limit = limit;
+            host.counters = [rowid, rowid + 1, rowid + 2];
+            out.call_scalar_with_host(&probe, &[], None, ScalarInvocation::default(), &mut host)
+                .unwrap();
+            assert_eq!(out.int_value(), rowid + limit as i64);
+        }
+        host.random_fails = true;
+        assert_eq!(
+            out.call_scalar_with_host(&probe, &[], None, ScalarInvocation::default(), &mut host)
+                .unwrap_err(),
+            error(ResultCode::IOERR, "entropy provider failed")
+        );
+        assert_eq!(
+            out.call_scalar(&probe, &[], None).unwrap_err(),
+            function_host_unavailable()
+        );
+
+        let load = scalar(
+            b"load",
+            Arc::new(|ctx, _| {
+                let allowed = ctx.extension_loading_allowed();
+                let failure = ctx
+                    .load_extension(b"extension-\xff\0ignored", Some(b"init\0ignored"))
+                    .unwrap_err();
+                assert_eq!(allowed, failure.code == ResultCode::CANTOPEN);
+                ctx.set_error(failure);
+            }),
+        );
+        for allowed in [false, true] {
+            host.authorized = allowed;
+            let failure = out
+                .call_scalar_with_host(&load, &[], None, ScalarInvocation::default(), &mut host)
+                .unwrap_err();
+            if allowed {
+                assert_eq!(failure.code, ResultCode::CANTOPEN);
+                assert_eq!(failure.message_bytes(), b"cannot open \xff");
+            } else {
+                assert_eq!(failure, sql_extension_loading_denied());
+            }
+            assert_eq!(host.loads, usize::from(allowed));
+        }
+        assert_eq!(
+            out.call_scalar(&load, &[], None).unwrap_err(),
+            sql_extension_loading_denied()
+        );
+    }
+
+    #[test]
+    fn callback_format_uses_sql_coercions_and_the_live_length_limit() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        const EXPECTED: &[u8] = b"  42|9223372036854775807|2.5|'a''\xff'|NULL";
+        let limit = ValueLengthLimit::new(EXPECTED.len() + 1);
+        let render = scalar(
+            b"format",
+            Arc::new({
+                let limit = limit.clone();
+                move |ctx, args| {
+                    let format = b"%n%*d|%d|%g|%Q|%Q\0ignored";
+                    assert_eq!(ctx.format_sql(format, args).unwrap(), EXPECTED);
+                    limit.set(EXPECTED.len());
+                    let failure = ctx.format_sql(format, args).unwrap_err();
+                    ctx.set_error(failure);
+                }
+            }),
+        );
+        let settings = ValueSettings::default();
+        let utf8 = |text: &[u8]| Value::Text {
+            bytes: text.to_vec(),
+            encoding: Encoding::Utf8,
+        };
+        let inputs = [
+            utf8(b"4"),
+            utf8(b"42x"),
+            Value::Integer(i64::MAX),
+            Value::Text {
+                bytes: b"\x002\x00.\x005".to_vec(),
+                encoding: Encoding::Utf16Be,
+            },
+            utf8(b"a'\xff\0tail"),
+        ]
+        .map(|value| Mem::from_value(value, settings));
+        let args = inputs.each_ref().map(Mem::callback_value);
+        let mut out = Mem::with_connection_length_limit(settings, Encoding::Utf8, limit);
+        assert_eq!(
+            out.call_scalar(&render, &args, None).unwrap_err(),
+            too_big()
+        );
+        assert_eq!(inputs[3].encoding(), Encoding::Utf16Be);
+    }
+
+    #[test]
+    fn callback_format_oom_uses_the_connection_budget() {
+        let heap = Heap::new(true);
+        heap.hard_heap_limit(32);
+        let db = DbMemory::new(heap, Arc::default());
+        let mut out = Mem::default().with_memory(db.memory());
+        let render = scalar(
+            b"format",
+            Arc::new(|ctx, args| {
+                assert!(ctx.format_sql(b"", args).unwrap().is_empty());
+                let failure = ctx.format_sql(b"%064d", args).unwrap_err();
+                ctx.set_error(failure);
+            }),
+        );
+        assert_eq!(
+            out.call_scalar(&render, &[], None).unwrap_err().code,
+            ResultCode::NOMEM
+        );
+        assert!(db.memory().malloc_failed());
+    }
+
+    #[test]
+    fn aggregate_step_skip_is_per_row_and_survives_callback_error() {
+        let function = FuncDef {
+            name: Arc::from(b"aggregate".as_slice()),
+            arity: 1,
+            encoding: Encoding::Utf8,
+            flags: 0,
+            implementation: FunctionImplementation::Aggregate {
+                step: Arc::new(|ctx, args| match args[0].int_value() {
+                    0 => ctx.skip_accumulator_load(),
+                    -1 => {
+                        ctx.skip_accumulator_load();
+                        ctx.set_error(error(ResultCode::ERROR, "failed after skip"));
+                    }
+                    value => *ctx.aggregate_state() = Some(Box::new(value)),
+                }),
+                finalize: Arc::new(|ctx| {
+                    let value = ctx.aggregate_state().take().unwrap();
+                    ctx.set_result(Value::Integer(*value.downcast::<i64>().unwrap()));
+                }),
+                window: None,
+            },
+            destructor: None,
+        };
+        let mut accumulator = Mem::default();
+        for (input, skip) in [(0, true), (-1, true), (42, false), (0, true)] {
+            let value = Mem::from_value(Value::Integer(input), ValueSettings::default());
+            let outcome =
+                accumulator.call_aggregate_step(&function, &[value.callback_value()], None, None);
+            assert_eq!(outcome.skip_accumulator_load, skip);
+            if input == -1 {
+                assert_eq!(
+                    outcome.result.unwrap_err(),
+                    error(ResultCode::ERROR, "failed after skip")
+                );
+            } else {
+                outcome.result.unwrap();
+            }
+        }
+        accumulator.finalize(&function).unwrap();
+        assert_eq!(accumulator.int_value(), 42);
+    }
+
     #[test]
     fn callback_text_origin_distinguishes_byte_equal_results_and_follows_aliases() {
         let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
@@ -3832,6 +4245,7 @@ mod tests {
         function: FuncDef,
         length_limit: ValueLengthLimit,
         encoding: Encoding,
+        like_limit: usize,
     }
 
     impl ValueEnvironment for FunctionEnv {
@@ -3844,6 +4258,10 @@ mod tests {
 
         fn connection_encoding(&self) -> Encoding {
             self.encoding
+        }
+
+        fn like_pattern_length_limit(&self) -> usize {
+            self.like_limit
         }
     }
 
@@ -3867,12 +4285,15 @@ mod tests {
                 encoding: Encoding::Utf8,
                 flags: SQLITE_FUNC_CONSTANT,
                 implementation: FunctionImplementation::Scalar(Arc::new(|ctx, _| {
+                    assert_eq!(ctx.connection_encoding(), Encoding::Utf16Be);
+                    assert_eq!(ctx.like_pattern_length_limit(), 11);
                     ctx.set_result(Value::Integer(7));
                 })),
                 destructor: None,
             },
             length_limit: ValueLengthLimit::new(4),
-            encoding: Encoding::Utf8,
+            encoding: Encoding::Utf16Be,
+            like_limit: 11,
         };
         let key = KeyInfo::Index {
             encoding: Encoding::Utf8,

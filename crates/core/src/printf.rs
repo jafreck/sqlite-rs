@@ -4,9 +4,9 @@ use crate::global::SQLITE3_CONFIG;
 use crate::malloc::{global_heap, malloc_init, Allocation, ConnectionMemory};
 use crate::sqliteint::{
     AccumulatedString, Allocator, DbError, DbResult, Expr, ExprFlags, ExprLiteral, ExprOrigin,
-    FpDecode, FpSpecial, LogSink, PrintfArguments, RCStr, ResultCode, SelectFlags, SourceArguments,
-    SourceBinding, SrcItem, StrAccum, Token, Value, SQLITE_PRINTF_INTERNAL, SQLITE_PRINTF_MALLOCED,
-    SQLITE_PRINTF_SQLFUNC,
+    FpDecode, FpSpecial, FunctionValue, LogSink, PrintfArguments, RCStr, ResultCode, SelectFlags,
+    SourceArguments, SourceBinding, SrcItem, StrAccum, Token, Value, SQLITE_PRINTF_INTERNAL,
+    SQLITE_PRINTF_MALLOCED, SQLITE_PRINTF_SQLFUNC,
 };
 use crate::sqlitelimit::{SQLITE_MAX_ALLOCATION_SIZE, SQLITE_MAX_LENGTH};
 use std::ops::{Deref, DerefMut};
@@ -621,19 +621,27 @@ fn text_prefix(bytes: &[u8], precision: Option<usize>, chars: bool) -> &[u8] {
     &bytes[..end]
 }
 
-struct Arguments<'a, 'b> {
-    mode: FormatArguments<'a, 'b>,
-    next: usize,
+enum Arguments<'a, 'b> {
+    Native(std::slice::Iter<'a, PrintfArg<'b>>),
+    Sql(&'a mut PrintfArguments<'b>, &'a dyn SqlPrintfValues),
+    Callback(std::slice::Iter<'a, FunctionValue<'b>>),
+}
+
+impl<'a, 'b> From<FormatArguments<'a, 'b>> for Arguments<'a, 'b> {
+    fn from(mode: FormatArguments<'a, 'b>) -> Self {
+        match mode {
+            FormatArguments::Native(args) => Self::Native(args.iter()),
+            FormatArguments::Sql(args, ops) => Self::Sql(args, ops),
+        }
+    }
 }
 
 impl<'a, 'b> Arguments<'a, 'b> {
     fn native(&mut self) -> DbResult<&'a PrintfArg<'b>> {
-        let FormatArguments::Native(args) = &self.mode else {
+        let Self::Native(args) = self else {
             return Err(bad_argument());
         };
-        let arg = args.get(self.next).ok_or_else(bad_argument)?;
-        self.next += 1;
-        Ok(arg)
+        args.next().ok_or_else(bad_argument)
     }
 
     fn sql_arg(args: &mut PrintfArguments<'b>) -> Option<&'b Value> {
@@ -643,15 +651,14 @@ impl<'a, 'b> Arguments<'a, 'b> {
     }
 
     fn is_sql(&self) -> bool {
-        matches!(self.mode, FormatArguments::Sql(..))
+        !matches!(self, Self::Native(_))
     }
 
     fn integer(&mut self) -> DbResult<i64> {
-        match &mut self.mode {
-            FormatArguments::Sql(args, ops) => {
-                Self::sql_arg(args).map_or(Ok(0), |v| ops.integer(v))
-            }
-            FormatArguments::Native(_) => match self.native()? {
+        match self {
+            Self::Sql(args, ops) => Self::sql_arg(args).map_or(Ok(0), |v| ops.integer(v)),
+            Self::Callback(args) => Ok(args.next().map_or(0, |v| v.int_value())),
+            Self::Native(_) => match self.native()? {
                 PrintfArg::Integer(n) => Ok(*n),
                 PrintfArg::Unsigned(n) => Ok(*n as i64),
                 _ => Err(bad_argument()),
@@ -660,9 +667,10 @@ impl<'a, 'b> Arguments<'a, 'b> {
     }
 
     fn real(&mut self) -> DbResult<f64> {
-        match &mut self.mode {
-            FormatArguments::Sql(args, ops) => Self::sql_arg(args).map_or(Ok(0.0), |v| ops.real(v)),
-            FormatArguments::Native(_) => match self.native()? {
+        match self {
+            Self::Sql(args, ops) => Self::sql_arg(args).map_or(Ok(0.0), |v| ops.real(v)),
+            Self::Callback(args) => args.next().map_or(Ok(0.0), |v| v.copy_cell()?.real_value()),
+            Self::Native(_) => match self.native()? {
                 PrintfArg::Real(n) => Ok(*n),
                 _ => Err(bad_argument()),
             },
@@ -670,11 +678,10 @@ impl<'a, 'b> Arguments<'a, 'b> {
     }
 
     fn text(&mut self) -> DbResult<Option<Cow<'b, [u8]>>> {
-        match &mut self.mode {
-            FormatArguments::Sql(args, ops) => {
-                Self::sql_arg(args).map_or(Ok(None), |v| ops.text(v))
-            }
-            FormatArguments::Native(_) => match self.native()? {
+        match self {
+            Self::Sql(args, ops) => Self::sql_arg(args).map_or(Ok(None), |v| ops.text(v)),
+            Self::Callback(args) => args.next().map_or(Ok(None), |v| v.printf_text()),
+            Self::Native(_) => match self.native()? {
                 PrintfArg::Text(bytes) => Ok(bytes.map(Cow::Borrowed)),
                 _ => Err(bad_argument()),
             },
@@ -1396,10 +1403,9 @@ fn owned_text(
 fn render(
     out: &mut Output<'_, impl AccumulatorAllocator>,
     format: &[u8],
-    mode: FormatArguments<'_, '_>,
+    mut args: Arguments<'_, '_>,
     context: &mut PrintfContext<'_>,
 ) -> DbResult<()> {
-    let mut args = Arguments { mode, next: 0 };
     if !args.is_sql() && out.acc.printf_flags() & SQLITE_PRINTF_SQLFUNC != 0 {
         return Err(bad_argument());
     }
@@ -1498,7 +1504,7 @@ fn render(
 fn render_checked(
     out: &mut Output<'_, impl AccumulatorAllocator>,
     format: &[u8],
-    args: FormatArguments<'_, '_>,
+    args: Arguments<'_, '_>,
     context: &mut PrintfContext<'_>,
 ) -> DbResult<()> {
     let prior = out.acc.error();
@@ -1529,7 +1535,41 @@ pub fn sqlite3_str_vappendf(
             "SQL printf requires the connection allocator",
         ));
     }
-    render_checked(&mut Output::new(acc), format, args, context)
+    render_checked(&mut Output::new(acc), format, args.into(), context)
+}
+
+pub(crate) fn format_callback_values(
+    memory: Option<&ConnectionMemory>,
+    length_limit: usize,
+    format: &[u8],
+    args: &[FunctionValue<'_>],
+) -> DbResult<Vec<u8>> {
+    let maximum = u32::try_from(length_limit).unwrap_or(u32::MAX);
+    let mut acc = StrAccum::new(maximum, SQLITE_PRINTF_SQLFUNC);
+    let mut out = Output {
+        memory,
+        ..Output::new(&mut acc)
+    };
+    render_checked(
+        &mut out,
+        format,
+        Arguments::Callback(args.iter()),
+        &mut PrintfContext::default(),
+    )
+    .and_then(|()| {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(out.len())?;
+        bytes.extend_from_slice(out.text());
+        Ok(bytes)
+    })
+    .inspect_err(|error| {
+        // format() publishes accumulator errors as callback errors, including sticky OOM.
+        if error.code == ResultCode::NOMEM {
+            if let Some(memory) = memory {
+                memory.oom_fault();
+            }
+        }
+    })
 }
 
 pub fn sqlite3_str_appendf(
@@ -1553,8 +1593,8 @@ fn mprintf(
         memory,
         ..Output::with_base(&mut acc, &mut base)
     };
-    let result =
-        render_checked(&mut out, format, FormatArguments::Native(args), context).and_then(|()| {
+    let result = render_checked(&mut out, format, Arguments::Native(args.iter()), context)
+        .and_then(|()| {
             if out.base.is_some() {
                 out.materialize().inspect_err(|_| {
                     if let Some(report) = &mut context.report_error {
@@ -1659,7 +1699,7 @@ pub fn sqlite3_vsnprintf(
     }
     let mut acc = StrAccum::new(0, 0);
     let mut out = Output::with_base(&mut acc, buffer);
-    let result = render_checked(&mut out, format, FormatArguments::Native(args), context);
+    let result = render_checked(&mut out, format, Arguments::Native(args.iter()), context);
     out.terminate();
     match result {
         Err(error) if error.code != ResultCode::TOOBIG => Err(error),
@@ -1703,7 +1743,7 @@ fn render_log_message(
     let mut buffer = [0; SQLITE_MAX_LOG_MESSAGE];
     let mut acc = StrAccum::new(0, 0);
     let mut out = Output::with_base(&mut acc, &mut buffer);
-    let result = render_checked(&mut out, format, FormatArguments::Native(args), context);
+    let result = render_checked(&mut out, format, Arguments::Native(args.iter()), context);
     log(code, c_bytes(out.text()));
     match result {
         Err(error) if error.code != ResultCode::TOOBIG => Err(error),

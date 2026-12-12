@@ -1095,10 +1095,70 @@ impl Drop for StatementAuxDataStore {
     }
 }
 
+pub(crate) fn function_host_unavailable() -> DbError {
+    DbError::new(
+        ResultCode::MISUSE,
+        "function context has no connection host",
+    )
+}
+
+pub(crate) fn sql_extension_loading_denied() -> DbError {
+    DbError::new(ResultCode::ERROR, "not authorized")
+}
+
+pub(crate) fn aggregate_step_required() -> DbError {
+    DbError::new(ResultCode::MISUSE, "aggregate step context required")
+}
+
 pub trait FunctionContext {
+    /// The database encoding, which need not match the argument or function encoding.
+    fn connection_encoding(&self) -> Encoding {
+        Encoding::Utf8
+    }
+
+    /// The current SQLITE_LIMIT_LIKE_PATTERN_LENGTH in bytes.
+    fn like_pattern_length_limit(&self) -> usize {
+        crate::sqlitelimit::SQLITE_MAX_LIKE_PATTERN_LENGTH as usize
+    }
+
     /// The current SQLITE_LIMIT_LENGTH in bytes. Standalone contexts use SQLite's default.
     fn result_length_limit(&self) -> usize {
         crate::sqlitelimit::SQLITE_MAX_LENGTH as usize
+    }
+
+    /// Render SQLite's SQL `format()` arguments as UTF-8 bytes using the current length limit.
+    fn format_sql(&mut self, format: &[u8], args: &[FunctionValue<'_>]) -> DbResult<Vec<u8>> {
+        crate::printf::format_callback_values(None, self.result_length_limit(), format, args)
+    }
+
+    /// Fill the buffer with bytes from SQLite's VFS-seeded PRNG.
+    fn random_bytes(&mut self, _output: &mut [u8]) -> DbResult<()> {
+        Err(function_host_unavailable())
+    }
+
+    fn last_insert_rowid(&self) -> DbResult<i64> {
+        Err(function_host_unavailable())
+    }
+
+    fn changes(&self) -> DbResult<i64> {
+        Err(function_host_unavailable())
+    }
+
+    fn total_changes(&self) -> DbResult<i64> {
+        Err(function_host_unavailable())
+    }
+
+    fn extension_loading_allowed(&self) -> bool {
+        false
+    }
+
+    fn load_extension(&mut self, _path: &[u8], _entry: Option<&[u8]>) -> DbResult<()> {
+        Err(sql_extension_loading_denied())
+    }
+
+    /// Signal that this aggregate step did not select the current row.
+    fn skip_accumulator_load(&mut self) {
+        self.set_error(aggregate_step_required());
     }
 
     /// Transfer ownership of the value to the output cell.
