@@ -1,7 +1,7 @@
 //! SQLite's byte-oriented formatter and string accumulator.
 
 use crate::global::SQLITE3_CONFIG;
-use crate::malloc::{global_heap, malloc_init, Allocation};
+use crate::malloc::{global_heap, malloc_init, Allocation, ConnectionMemory};
 use crate::sqliteint::{
     AccumulatedString, Allocator, DbError, DbResult, Expr, ExprFlags, ExprLiteral, ExprOrigin,
     FpDecode, FpSpecial, LogSink, PrintfArguments, RCStr, ResultCode, SelectFlags, SourceArguments,
@@ -60,7 +60,7 @@ pub struct PrintfContext<'a> {
     pub error_offset: Option<&'a mut ErrorOffset>,
     /// Reports accumulator errors; it does not promote scratch OOM to connection OOM.
     pub report_error: Option<&'a mut dyn FnMut(ResultCode)>,
-    /// Used by connection-private mprintf, which owns its temporary accumulator.
+    /// Used by `sqlite3_vmprintf_internal` and `sqlite3_mprintf_internal`.
     pub allocator: Option<&'a mut PrintfAllocator<'a>>,
 }
 
@@ -238,6 +238,7 @@ struct Output<'a, A> {
     acc: &'a mut StrAccum<A>,
     base: Option<&'a mut [u8]>,
     base_len: usize,
+    memory: Option<&'a ConnectionMemory>,
 }
 
 impl<'a, A: AccumulatorAllocator> Output<'a, A> {
@@ -246,6 +247,7 @@ impl<'a, A: AccumulatorAllocator> Output<'a, A> {
             acc,
             base: None,
             base_len: 0,
+            memory: None,
         }
     }
 
@@ -345,7 +347,10 @@ impl<'a, A: AccumulatorAllocator> Output<'a, A> {
         let old = std::mem::replace(&mut self.acc.buffer, FormattedString::empty());
         let allocation = match old.storage {
             StringStorage::Allocated(mut old) => {
-                if let Some(allocator) = self.acc.allocator.connection() {
+                if let Some(memory) = self.memory {
+                    memory.grow(&mut old, capacity)?;
+                    old
+                } else if let Some(allocator) = self.acc.allocator.connection() {
                     allocator.db_realloc_or_free(old, capacity)?
                 } else {
                     global_heap().reallocate(&mut old, capacity)?;
@@ -353,9 +358,12 @@ impl<'a, A: AccumulatorAllocator> Output<'a, A> {
                 }
             }
             StringStorage::Base(owned) => {
-                let mut new = match self.acc.allocator.connection() {
-                    Some(allocator) => allocator.db_malloc_raw(capacity)?,
-                    None => global_heap().allocate(capacity)?,
+                let mut new = if let Some(memory) = self.memory {
+                    memory.allocate(capacity)?
+                } else if let Some(allocator) = self.acc.allocator.connection() {
+                    allocator.db_malloc_raw(capacity)?
+                } else {
+                    global_heap().allocate(capacity)?
                 };
                 let base = self.base.take();
                 let text = base.as_deref().unwrap_or(&owned);
@@ -1535,12 +1543,16 @@ pub fn sqlite3_str_appendf(
 
 fn mprintf(
     mut acc: StrAccum<impl AccumulatorAllocator>,
+    memory: Option<&ConnectionMemory>,
     format: &[u8],
     args: &[PrintfArg<'_>],
     context: &mut PrintfContext<'_>,
 ) -> DbResult<FormattedString> {
     let mut base = [0; SQLITE_PRINT_BUF_SIZE];
-    let mut out = Output::with_base(&mut acc, &mut base);
+    let mut out = Output {
+        memory,
+        ..Output::with_base(&mut acc, &mut base)
+    };
     let result =
         render_checked(&mut out, format, FormatArguments::Native(args), context).and_then(|()| {
             if out.base.is_some() {
@@ -1555,7 +1567,9 @@ fn mprintf(
             Ok(())
         });
     if acc.error() == Some(ResultCode::NOMEM) {
-        if let Some(allocator) = acc.allocator.connection() {
+        if let Some(memory) = memory {
+            memory.oom_fault();
+        } else if let Some(allocator) = acc.allocator.connection() {
             allocator.oom_fault();
         }
     }
@@ -1570,6 +1584,7 @@ pub fn sqlite3_vmprintf(
     malloc_init()?;
     mprintf(
         StrAccum::new(SQLITE_MAX_LENGTH as u32, 0),
+        None,
         format,
         args,
         context,
@@ -1599,9 +1614,28 @@ pub fn sqlite3_vmprintf_internal(
     })?;
     mprintf(
         sqlite3_str_accum_init_with_allocator(None, maximum, SQLITE_PRINTF_INTERNAL, allocator),
+        None,
         format,
         args,
         &mut diagnostics,
+    )
+}
+
+/// Format with internal conversions using the connection's memory handle.
+/// `context.allocator` is not used; diagnostic callbacks and offsets still apply.
+pub fn sqlite3_vmprintf_for_connection(
+    memory: &ConnectionMemory,
+    maximum: u32,
+    format: &[u8],
+    args: &[PrintfArg<'_>],
+    context: &mut PrintfContext<'_>,
+) -> DbResult<FormattedString> {
+    mprintf(
+        StrAccum::new(maximum, SQLITE_PRINTF_INTERNAL),
+        Some(memory),
+        format,
+        args,
+        context,
     )
 }
 
@@ -2150,6 +2184,81 @@ mod tests {
     }
 
     #[test]
+    fn connection_handle_formats_internal_tokens_in_lookaside() {
+        let mut db = DbMemory::new(Heap::new(true), Arc::default());
+        db.configure_lookaside(64, 2).unwrap();
+        let sql = b"select bad";
+        let token = Token {
+            bytes: &sql[7..],
+            offset: 7,
+        };
+        let mut offset = ErrorOffset::Searching;
+        let text = sqlite3_vmprintf_for_connection(
+            &db.memory(),
+            128,
+            b"near %T",
+            &[PrintfArg::Token(Some(token))],
+            &mut PrintfContext {
+                sql: Some(sql),
+                error_offset: Some(&mut offset),
+                ..PrintfContext::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(&*text, b"near bad");
+        assert_eq!(text.storage()[text.len()], 0);
+        assert_eq!(offset, ErrorOffset::Located(7));
+        assert_eq!(db.lookaside_status(false).0, 1);
+        drop(text);
+        assert_eq!(db.lookaside_status(false).0, 0);
+    }
+
+    #[test]
+    fn connection_handle_grows_output_within_the_formatter_and_heap_limits() {
+        let heap = Heap::new(true);
+        let mut db = DbMemory::new(heap.clone(), Arc::default());
+        db.configure_lookaside(128, 2).unwrap();
+        let backing = heap.status().value(SQLITE_STATUS_MEMORY_USED);
+        let memory = db.memory();
+        let prefix = [b'a'; SQLITE_PRINT_BUF_SIZE];
+        let suffix = [b'b'; 128];
+        let args = [
+            PrintfArg::Text(Some(&prefix)),
+            PrintfArg::Text(Some(&suffix)),
+        ];
+        let mut context = PrintfContext::default();
+        assert_eq!(
+            sqlite3_vmprintf_for_connection(&memory, 128, b"%s%s", &args, &mut context)
+                .unwrap_err()
+                .code,
+            ResultCode::TOOBIG
+        );
+        assert!(!memory.malloc_failed());
+        assert_eq!(db.lookaside_status(false), (0, 1));
+
+        let text =
+            sqlite3_vmprintf_for_connection(&memory, 512, b"%s%s", &args, &mut context).unwrap();
+        assert_eq!(&text[..prefix.len()], &prefix);
+        assert_eq!(&text[prefix.len()..], &suffix);
+        assert_eq!(text.storage()[text.len()], 0);
+        assert_eq!(db.lookaside_status(false).0, 0);
+        assert!(heap.status().value(SQLITE_STATUS_MEMORY_USED) > backing);
+        drop(text);
+        assert_eq!(heap.status().value(SQLITE_STATUS_MEMORY_USED), backing);
+
+        heap.hard_heap_limit(1);
+        assert_eq!(
+            sqlite3_vmprintf_for_connection(&memory, 512, b"%s%s", &args, &mut context)
+                .unwrap_err()
+                .code,
+            ResultCode::NOMEM
+        );
+        assert!(db.malloc_failed());
+        assert_eq!(db.lookaside_status(false).0, 0);
+        assert_eq!(heap.status().value(SQLITE_STATUS_MEMORY_USED), backing);
+    }
+
+    #[test]
     fn finish_materializes_connection_base_in_lookaside_under_heap_limit() {
         let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
         malloc_init().unwrap();
@@ -2177,7 +2286,8 @@ mod tests {
     fn scratch_oom_faults_connection_only_at_internal_mprintf_boundary() {
         let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
         let _limit = RejectGlobalAllocations::new();
-        let mut db = DbMemory::new(Heap::new(true), Arc::default());
+        let interrupt = Arc::default();
+        let mut db = DbMemory::new(Heap::new(true), Arc::clone(&interrupt));
         db.configure_lookaside(64, 2).unwrap();
         let quoted = [b'\''; SQLITE_PRINT_BUF_SIZE];
         let args = [PrintfArg::Text(Some(&quoted))];
@@ -2210,6 +2320,37 @@ mod tests {
             ResultCode::NOMEM
         );
         assert!(db.malloc_failed());
+
+        db.allocator().oom_clear();
+        db.set_vm_depth(1);
+        let memory = db.memory();
+        let mut reports = Vec::new();
+        let mut report = |code| reports.push(code);
+        let mut context = PrintfContext {
+            report_error: Some(&mut report),
+            ..PrintfContext::default()
+        };
+        assert_eq!(
+            sqlite3_vmprintf_for_connection(&memory, 512, b"%q", &args, &mut context)
+                .unwrap_err()
+                .code,
+            ResultCode::NOMEM
+        );
+        assert_eq!(reports, [ResultCode::NOMEM]);
+        assert!(memory.malloc_failed());
+        assert!(interrupt.load());
+        assert_eq!(
+            sqlite3_vmprintf_for_connection(
+                &memory,
+                512,
+                b"short",
+                &[],
+                &mut PrintfContext::default(),
+            )
+            .unwrap_err()
+            .code,
+            ResultCode::NOMEM
+        );
     }
 
     #[test]
