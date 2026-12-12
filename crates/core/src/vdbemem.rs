@@ -382,6 +382,18 @@ impl<'a> FunctionValue<'a> {
         matches!(mem.cell, Cell::Sql) && mem.number.is_none() && mem.text
     }
 
+    /// Borrows a materialized SQL BLOB without conversion or allocation.
+    /// Returns `None` for other storage classes or a BLOB with an implicit zero tail.
+    pub fn borrowed_blob(self) -> Option<&'a [u8]> {
+        let mem = self.0;
+        (matches!(mem.cell, Cell::Sql)
+            && mem.number.is_none()
+            && !mem.text
+            && mem.blob
+            && mem.zero_tail.is_none())
+        .then(|| mem.bytes())
+    }
+
     pub fn is_no_change(self) -> bool {
         self.0.is_no_change()
     }
@@ -3053,6 +3065,78 @@ mod tests {
             mem.cast(Affinity::Text, Encoding::Utf8).unwrap();
             assert!(mem.callback_value().is_text());
         }
+    }
+
+    #[test]
+    fn callback_borrowed_blob_returns_logical_bytes_even_when_empty() {
+        let mut original = Mem::default();
+        original
+            .set_str(
+                Some(ByteSource::Owned(b"a\0b".to_vec())),
+                ByteLength::Exact(2),
+                None,
+                false,
+            )
+            .unwrap();
+        let mut borrowed = Mem::default();
+        borrowed.shallow_copy_from(&original).unwrap();
+        for mem in [&original, &borrowed] {
+            assert_eq!(
+                mem.callback_value().borrowed_blob(),
+                Some(b"a\0".as_slice())
+            );
+        }
+
+        let empty = Mem::from_value(Value::Blob(Vec::new()), ValueSettings::default());
+        assert_eq!(empty.callback_value().borrowed_blob(), Some(b"".as_slice()));
+    }
+
+    #[test]
+    fn callback_borrowed_blob_rejects_non_blob_storage_classes() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        for value in [
+            Value::Null,
+            Value::NoChange,
+            Value::Integer(42),
+            Value::Real(4.25),
+        ] {
+            let mem = Mem::from_value(value, ValueSettings::default());
+            assert_eq!(mem.callback_value().borrowed_blob(), None);
+        }
+
+        let mut blob = Mem::from_value(Value::Blob(b"42".to_vec()), ValueSettings::default());
+        assert_eq!(
+            blob.value_text(Encoding::Utf8).unwrap(),
+            Some(b"42".as_slice())
+        );
+        assert!(blob.callback_value().is_text());
+        assert_eq!(blob.callback_value().borrowed_blob(), None);
+    }
+
+    #[test]
+    fn callback_borrowed_blob_requires_zero_tails_to_be_materialized() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let mut mem = Mem::from_value(Value::ZeroBlob(3), ValueSettings::default());
+        assert_eq!(mem.callback_value().borrowed_blob(), None);
+
+        let mut prefix = Mem::from_value(
+            Value::BlobWithZeros {
+                prefix: vec![b'a'],
+                tail: 2,
+            },
+            ValueSettings::default(),
+        );
+        assert_eq!(prefix.callback_value().borrowed_blob(), None);
+        prefix.expand_blob().unwrap();
+        assert_eq!(
+            prefix.callback_value().borrowed_blob(),
+            Some(b"a\0\0".as_slice())
+        );
+
+        mem.set_zero_blob(0);
+        assert_eq!(mem.callback_value().borrowed_blob(), None);
+        mem.expand_blob().unwrap();
+        assert_eq!(mem.callback_value().borrowed_blob(), Some(b"".as_slice()));
     }
 
     fn scalar(name: &[u8], implementation: FunctionStep) -> FuncDef {
