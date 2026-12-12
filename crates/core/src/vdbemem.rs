@@ -439,6 +439,16 @@ impl<'a> FunctionValue<'a> {
         copy.shallow_copy_from(self.0)?;
         Ok(copy)
     }
+
+    pub(crate) fn to_sql_result(self) -> DbResult<Value> {
+        if matches!(self.0.cell, Cell::Pointer(_)) {
+            return Err(error(
+                ResultCode::MISUSE,
+                "function context cannot forward a pointer value",
+            ));
+        }
+        self.copy_cell()?.into_value()
+    }
 }
 
 const TOO_BIG_MESSAGE: &[u8] = b"string or blob too big\0";
@@ -1742,6 +1752,18 @@ impl FunctionContext for CallbackContext<'_, '_, '_> {
 
     fn set_result(&mut self, value: Value) {
         self.publish_owned_result(value);
+    }
+
+    fn set_result_value(&mut self, value: FunctionValue<'_>) {
+        let result = self.out.copy_from(value.0).and_then(|()| {
+            if self.out.text {
+                self.out.change_encoding(self.encoding)?;
+            }
+            self.check_result_size()
+        });
+        if let Err(error) = result {
+            self.result_setter_failed(error);
+        }
     }
 
     fn set_result_text_with_origin(
@@ -3590,6 +3612,87 @@ mod tests {
         assert!(bound_null.callback_value().is_from_bind());
         bound_null.set_null();
         assert!(!bound_null.callback_value().is_from_bind());
+    }
+
+    #[test]
+    fn forwarded_callback_pointer_is_a_nonowning_alias() {
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let mut input = Mem::default();
+        input
+            .set_pointer(
+                42i64,
+                b"id",
+                Some(FuncDestructor::new({
+                    let destroyed = destroyed.clone();
+                    move || {
+                        destroyed.fetch_add(1, Ordering::Relaxed);
+                    }
+                })),
+            )
+            .unwrap();
+        let forward = scalar(
+            b"forward",
+            Arc::new(|ctx, args| ctx.set_result_value(args[0])),
+        );
+        let mut out = Mem::default();
+        let mut alias = Mem::default();
+        out.call_scalar(&forward, &[input.callback_value()], None)
+            .unwrap();
+        alias
+            .call_scalar(&forward, &[out.callback_value()], None)
+            .unwrap();
+        out.set_null();
+        assert_eq!(destroyed.load(Ordering::Relaxed), 0);
+        assert!(alias.is_null());
+        assert_eq!(alias.subtype(), Some(b'p'));
+        assert_eq!(alias.with_pointer(b"id", |id: &i64| *id), Some(42));
+        assert_eq!(alias.with_pointer(b"other", |id: &i64| *id), None);
+
+        drop(input);
+        assert_eq!(destroyed.load(Ordering::Relaxed), 1);
+        assert_eq!(alias.with_pointer(b"id", |id: &i64| *id), None);
+        drop(alias);
+        assert_eq!(destroyed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn forwarded_callback_text_keeps_subtype_and_checks_size_after_conversion() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let forward = scalar(
+            b"forward",
+            Arc::new(|ctx, args| ctx.set_result_value(args[0])),
+        );
+        let text = b"forwarded text exceeds the next limit";
+        let utf16le: Vec<_> = text.iter().flat_map(|&byte| [byte, 0]).collect();
+        let mut input = Mem::from_value(
+            Value::Text {
+                bytes: utf16le.clone(),
+                encoding: Encoding::Utf16Le,
+            },
+            ValueSettings::default(),
+        );
+        input.set_subtype(Some(74));
+        let limit = ValueLengthLimit::new(text.len());
+        let mut out = Mem::with_connection_length_limit(
+            ValueSettings::default(),
+            Encoding::Utf8,
+            limit.clone(),
+        );
+
+        out.call_scalar(&forward, &[input.callback_value()], None)
+            .unwrap();
+        assert_eq!(out.bytes(), text);
+        assert_eq!(out.encoding(), Encoding::Utf8);
+        assert_eq!(out.subtype(), Some(74));
+        assert_eq!(input.bytes(), utf16le);
+        assert_eq!(input.encoding(), Encoding::Utf16Le);
+
+        limit.set(text.len() - 1);
+        assert_eq!(
+            out.call_scalar(&forward, &[input.callback_value()], None)
+                .unwrap_err(),
+            too_big()
+        );
     }
 
     #[test]

@@ -1103,6 +1103,21 @@ pub trait FunctionContext {
 
     /// Transfer ownership of the value to the output cell.
     fn set_result(&mut self, value: Value);
+    /// Forward a callback value with its subtype. A Mem-backed result aliases
+    /// a pointer payload without extending the source's ownership.
+    /// The default supports SQL values only and reports MISUSE for pointers.
+    fn set_result_value(&mut self, value: FunctionValue<'_>) {
+        match value.to_sql_result() {
+            Ok(result) => {
+                self.set_result(result);
+                if let Some(subtype) = value.subtype() {
+                    self.set_result_subtype(subtype);
+                }
+            }
+            Err(error) if error.code == ResultCode::NOMEM => self.set_error_nomem(),
+            Err(error) => self.set_error(error),
+        }
+    }
     /// Publish owned text and return its origin if its bytes and encoding are retained.
     /// Contexts without origin tracking still publish the text, but return `None`.
     fn set_result_text_with_origin(
@@ -1426,6 +1441,36 @@ impl FunctionRegistry {
     pub fn create_func(
         &mut self,
         builtins: &FuncDefHash,
+        mut definition: FuncDef,
+        encodings: FunctionEncoding,
+        active_statements: bool,
+        prefer_builtin: bool,
+        expire_statements: impl FnMut(),
+    ) -> DbResult<()> {
+        definition.flags = (definition.flags
+            & (SQLITE_FUNC_CONSTANT
+                | SQLITE_FUNC_DIRECT
+                | SQLITE_SUBTYPE
+                | SQLITE_FUNC_UNSAFE
+                | SQLITE_RESULT_SUBTYPE
+                | SQLITE_SELFORDER1))
+            ^ SQLITE_FUNC_UNSAFE;
+        self.create_builtin_override(
+            builtins,
+            definition,
+            encodings,
+            active_statements,
+            prefer_builtin,
+            expire_statements,
+        )
+    }
+
+    /// Register a connection-local function, such as a built-in override,
+    /// with the replacement and invalidation rules of [`Self::create_func`].
+    /// `definition.flags` uses trusted internal flags, not public registration flags.
+    pub fn create_builtin_override(
+        &mut self,
+        builtins: &FuncDefHash,
         definition: FuncDef,
         encodings: FunctionEncoding,
         active_statements: bool,
@@ -1443,13 +1488,7 @@ impl FunctionRegistry {
             ));
         }
         let EncodingList { values, count } = EncodingList::new(encodings);
-        let extra_flags = definition.flags
-            & (SQLITE_FUNC_CONSTANT
-                | SQLITE_FUNC_DIRECT
-                | SQLITE_SUBTYPE
-                | SQLITE_FUNC_UNSAFE
-                | SQLITE_RESULT_SUBTYPE
-                | SQLITE_SELFORDER1);
+        let extra_flags = definition.flags & !SQLITE_FUNC_ENCMASK;
         let mut canonical_name = self
             .definitions
             .iter()
@@ -1492,7 +1531,7 @@ impl FunctionRegistry {
                 name: Arc::clone(canonical_name.as_ref().expect("canonical function name")),
                 arity: definition.arity,
                 encoding,
-                flags: (extra_flags ^ SQLITE_FUNC_UNSAFE) | u32::from(encoding as u8),
+                flags: extra_flags | u32::from(encoding as u8),
                 implementation: definition.implementation.clone(),
                 destructor: definition.destructor.clone(),
             };
@@ -5870,6 +5909,79 @@ mod tests {
         assert!(registry
             .application_functions()
             .all(|def| Arc::ptr_eq(&name, &def.name)));
+    }
+
+    #[test]
+    fn builtin_override_preserves_like_flags_without_bypassing_statement_invalidation() {
+        let mut builtins = FuncDefHash::default();
+        let mut builtin = scalar(b"like", 2, None);
+        let utf8_flag = u32::from(Encoding::Utf8 as u8);
+        let builtin_flags =
+            utf8_flag | SQLITE_FUNC_BUILTIN | SQLITE_FUNC_LIKE | SQLITE_FUNC_CONSTANT;
+        builtin.flags = builtin_flags;
+        builtins.insert(builtin).unwrap();
+        let override_def = |flags| {
+            let mut def = scalar(b"LIKE", 2, None);
+            def.flags = flags | u32::from(Encoding::Utf16Be as u8);
+            def
+        };
+        let flags = |registry: &FunctionRegistry| {
+            registry
+                .find_function(&builtins, b"like", 2, Encoding::Utf8, false)
+                .callable()
+                .unwrap()
+                .flags
+        };
+        let mut registry = FunctionRegistry::default();
+        let utf8 = FunctionEncoding::One(Encoding::Utf8);
+        let case_sensitive = SQLITE_FUNC_LIKE | SQLITE_FUNC_CASE;
+        let expirations = Cell::new(0);
+        let expire = || expirations.set(expirations.get() + 1);
+
+        assert_eq!(
+            registry
+                .create_builtin_override(
+                    &builtins,
+                    override_def(case_sensitive),
+                    utf8,
+                    true,
+                    false,
+                    expire
+                )
+                .unwrap_err()
+                .code,
+            ResultCode::BUSY
+        );
+        assert_eq!(expirations.get(), 0);
+        assert_eq!(flags(&registry), builtin_flags);
+
+        for (index, internal_flags) in [case_sensitive, SQLITE_FUNC_LIKE].into_iter().enumerate() {
+            registry
+                .create_builtin_override(
+                    &builtins,
+                    override_def(internal_flags),
+                    utf8,
+                    false,
+                    false,
+                    expire,
+                )
+                .unwrap();
+            assert_eq!(expirations.get(), index + 1);
+            assert_eq!(flags(&registry), utf8_flag | internal_flags);
+        }
+
+        registry
+            .create_func(
+                &builtins,
+                override_def(case_sensitive),
+                utf8,
+                false,
+                false,
+                expire,
+            )
+            .unwrap();
+        assert_eq!(expirations.get(), 3);
+        assert_eq!(flags(&registry), utf8_flag | SQLITE_FUNC_UNSAFE);
     }
 
     fn reverse_collation(name: &[u8], encoding: Encoding) -> CollSeq {
