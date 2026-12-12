@@ -5592,6 +5592,25 @@ pub trait SqlHost {
     /// ```
     fn column(&self, statement: StatementId, column: usize) -> DbResult<&Value>;
 
+    /// Borrows the BLOB representation of a zero-based column in the current row.
+    ///
+    /// Convert the live result cell in place, as in [`crate::vdbemem::Mem::value_blob`],
+    /// without executing additional SQL. Preserve existing TEXT/BLOB bytes, expand
+    /// implicit zero bytes, and render numbers without a byte representation as
+    /// UTF-8 using the connection's current precision. Return `None` for SQL NULL
+    /// (not for empty bytes) and propagate column access and conversion errors.
+    ///
+    /// ```compile_fail,E0499
+    /// use core::sqliteint::{DbResult, SqlHost, StatementId};
+    ///
+    /// fn stale_blob(host: &mut dyn SqlHost, stmt: StatementId) -> DbResult<Option<&[u8]>> {
+    ///     let bytes = host.column_blob(stmt, 0)?;
+    ///     host.reset(stmt)?;
+    ///     Ok(bytes)
+    /// }
+    /// ```
+    fn column_blob(&mut self, statement: StatementId, column: usize) -> DbResult<Option<&[u8]>>;
+
     /// Resets execution without clearing bindings and reports any execution error.
     fn reset(&mut self, statement: StatementId) -> DbResult<()>;
     /// Sets all bound parameters to SQL NULL.

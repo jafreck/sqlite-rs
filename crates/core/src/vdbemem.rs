@@ -1535,6 +1535,18 @@ impl<'a> Mem<'a> {
         self.change_encoding(encoding)
     }
 
+    /// Borrows the cell's BLOB representation without transcoding existing bytes.
+    /// Implicit zero bytes are expanded and fresh numeric values are rendered as UTF-8.
+    pub fn value_blob(&mut self) -> DbResult<Option<&[u8]>> {
+        if self.text || self.blob {
+            self.expand_blob()?;
+            self.blob = true;
+            Ok(Some(self.bytes()))
+        } else {
+            self.value_text(Encoding::Utf8)
+        }
+    }
+
     pub fn value_text(&mut self, encoding: Encoding) -> DbResult<Option<&[u8]>> {
         if self.is_null() {
             return Ok(None);
@@ -2798,6 +2810,37 @@ mod tests {
         mem.set_zero_blob(SQLITE_MAX_ALLOCATION_SIZE as i64 + 1);
         assert_eq!(mem.expand_blob().unwrap_err().code, ResultCode::NOMEM);
         assert!(mem.is_null());
+    }
+
+    #[test]
+    fn value_blob_preserves_bytes_distinguishes_null_and_expands_zero_tails() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let text = [0, b'A', 0, 0];
+        let mut mem = Mem::from_value(
+            Value::Text {
+                bytes: text.to_vec(),
+                encoding: Encoding::Utf16Be,
+            },
+            ValueSettings::default(),
+        );
+        assert_eq!(mem.value_blob().unwrap(), Some(text.as_slice()));
+        assert_eq!(mem.encoding(), Encoding::Utf16Be);
+
+        let mut mem = Mem::from_value(
+            Value::BlobWithZeros {
+                prefix: vec![0xff, 0x01],
+                tail: 2,
+            },
+            ValueSettings::default(),
+        );
+        assert_eq!(mem.value_blob().unwrap(), Some(&[0xff, 0x01, 0, 0][..]));
+        mem.set_zero_blob(0);
+        assert_eq!(mem.value_blob().unwrap(), Some(&[][..]));
+        mem.set_null();
+        assert_eq!(mem.value_blob().unwrap(), None);
+
+        mem.set_zero_blob(i64::MAX);
+        assert_eq!(mem.value_blob().unwrap_err().code, ResultCode::NOMEM);
     }
 
     #[test]
@@ -4189,6 +4232,27 @@ mod tests {
         assert_eq!(
             mem.value_text(Encoding::Utf8).unwrap(),
             Some(&b"1.23457"[..])
+        );
+    }
+
+    #[test]
+    fn value_blob_formats_live_numbers_as_utf8_and_reuses_existing_bytes() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let digits = ValueFloatDigits::new(17);
+        let mut mem = Mem::with_connection_encoding(ValueSettings::default(), Encoding::Utf16Le)
+            .with_live_float_digits(digits.clone());
+        mem.set_double(1.234567890123);
+        digits.set(3);
+        assert_eq!(mem.value_blob().unwrap(), Some(b"1.23".as_slice()));
+        digits.set(6);
+        assert_eq!(mem.value_blob().unwrap(), Some(b"1.23".as_slice()));
+        mem.set_double(1.234567890123);
+        assert_eq!(mem.value_blob().unwrap(), Some(b"1.23457".as_slice()));
+
+        mem.set_int64(i64::MIN);
+        assert_eq!(
+            mem.value_blob().unwrap(),
+            Some(b"-9223372036854775808".as_slice())
         );
     }
 
