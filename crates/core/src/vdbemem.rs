@@ -376,6 +376,12 @@ impl<'a> FunctionValue<'a> {
         self.0.is_null()
     }
 
+    /// Reports whether the cell's SQL storage class is TEXT, without conversion or allocation.
+    pub fn is_text(self) -> bool {
+        let mem = self.0;
+        matches!(mem.cell, Cell::Sql) && mem.number.is_none() && mem.text
+    }
+
     pub fn is_no_change(self) -> bool {
         self.0.is_no_change()
     }
@@ -2983,6 +2989,34 @@ mod tests {
                 assert_eq!(error.message_bytes(), b"reported, not allocated");
                 assert_eq!(mem.int_value(), 42);
             }
+        }
+    }
+
+    #[test]
+    fn callback_is_text_distinguishes_borrowed_text_from_blob() {
+        let text = Value::Text {
+            bytes: b"42".to_vec(),
+            encoding: Encoding::Utf8,
+        };
+        for (value, expected) in [(text, true), (Value::Blob(b"42".to_vec()), false)] {
+            let original = Mem::from_value(value, ValueSettings::default());
+            let mut borrowed = Mem::default();
+            borrowed.shallow_copy_from(&original).unwrap();
+            assert_eq!(borrowed.callback_value().is_text(), expected);
+        }
+        assert!(!Mem::default().callback_value().is_text());
+    }
+
+    #[test]
+    fn callback_is_text_does_not_count_cached_numeric_text() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        for value in [Value::Integer(42), Value::IntReal(42), Value::Real(4.25)] {
+            let mut mem = Mem::from_value(value, ValueSettings::default());
+            assert!(mem.value_text(Encoding::Utf8).unwrap().is_some());
+            assert!(!mem.callback_value().is_text());
+
+            mem.cast(Affinity::Text, Encoding::Utf8).unwrap();
+            assert!(mem.callback_value().is_text());
         }
     }
 
