@@ -11,7 +11,7 @@ use crate::rowset::RowSet;
 use crate::sqliteint::{
     Affinity, DbError, DbResult, Encoding, Expr, ExprArguments, ExprLiteral, ExprOp, FuncDef,
     FuncDestructor, FunctionContext, FunctionFinal, FunctionImplementation, IntegerParse, KeyInfo,
-    ResolvedCollation, ResultCode, Value, VariableNumber, SQLITE_FUNC_CONSTANT,
+    ResolvedCollation, ResultCode, StatementAuxData, Value, VariableNumber, SQLITE_FUNC_CONSTANT,
     SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_RUNONLY, SQLITE_FUNC_SLOCHNG,
 };
 use crate::sqlitelimit::{SQLITE_MAX_ALLOCATION_SIZE, SQLITE_MAX_LENGTH};
@@ -1554,6 +1554,7 @@ pub fn set_array_int64(values: &mut [Mem<'_>], index: usize, value: i64) {
 struct CallbackContext<'a, 'value> {
     out: &'a mut Mem<'value>,
     state: &'a mut Option<Box<dyn Any + Send>>,
+    statement_aux_data: Option<&'a mut dyn StatementAuxData>,
     environment: &'a dyn ValueEnvironment,
     args: &'a [FunctionValue<'a>],
     collation: Option<ResolvedCollation<'a>>,
@@ -1596,6 +1597,7 @@ impl<'a, 'value> CallbackContext<'a, 'value> {
         Self {
             out,
             state,
+            statement_aux_data: None,
             environment,
             args: &[],
             collation: None,
@@ -1704,6 +1706,13 @@ impl FunctionContext for CallbackContext<'_, '_> {
         self.set_error(oom());
     }
 
+    fn statement_aux_data(&mut self) -> Option<&mut dyn StatementAuxData> {
+        match &mut self.statement_aux_data {
+            Some(store) => Some(&mut **store),
+            None => None,
+        }
+    }
+
     fn aggregate_state(&mut self) -> &mut Option<Box<dyn Any + Send>> {
         self.state
     }
@@ -1755,6 +1764,27 @@ impl Mem<'_> {
         args: &[FunctionValue<'_>],
         collation: Option<ResolvedCollation<'_>>,
     ) -> DbResult<()> {
+        self.call_scalar_inner(function, args, collation, None)
+    }
+
+    /// Run a scalar callback with a borrowed store owned by the executing statement.
+    pub fn call_scalar_with_aux_data(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+        collation: Option<ResolvedCollation<'_>>,
+        statement_aux_data: &mut dyn StatementAuxData,
+    ) -> DbResult<()> {
+        self.call_scalar_inner(function, args, collation, Some(statement_aux_data))
+    }
+
+    fn call_scalar_inner(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+        collation: Option<ResolvedCollation<'_>>,
+        statement_aux_data: Option<&mut dyn StatementAuxData>,
+    ) -> DbResult<()> {
         let FunctionImplementation::Scalar(callback) = &function.implementation else {
             return Err(error(ResultCode::MISUSE, "scalar callback required"));
         };
@@ -1764,6 +1794,9 @@ impl Mem<'_> {
         let mut ctx = CallbackContext::new(self, &mut state, &connection);
         ctx.args = args;
         ctx.collation = collation;
+        if let Some(store) = statement_aux_data {
+            ctx.statement_aux_data = Some(store);
+        }
         callback(&mut ctx, args);
         ctx.finish()
     }
@@ -2241,7 +2274,9 @@ fn value_from_function(
 mod tests {
     use super::*;
     use crate::malloc::{DbMemory, Heap, GLOBAL_HEAP_TEST};
-    use crate::sqliteint::{ExprOrigin, KeyCollation, KeyField, WindowCallbacks};
+    use crate::sqliteint::{
+        ExprOrigin, FunctionStep, KeyCollation, KeyField, StatementAuxDataStore, WindowCallbacks,
+    };
     use crate::status::SQLITE_STATUS_MEMORY_USED;
     use std::cell::Cell as Count;
 
@@ -3020,41 +3055,104 @@ mod tests {
         }
     }
 
-    #[test]
-    fn callback_arguments_retain_pointer_subtype_and_bound_origin() {
-        let destroyed = Arc::new(AtomicUsize::new(0));
-        let scalar = |implementation| FuncDef {
-            name: b"scalar".as_slice().into(),
+    fn scalar(name: &[u8], implementation: FunctionStep) -> FuncDef {
+        FuncDef {
+            name: Arc::from(name),
             arity: -1,
             encoding: Encoding::Utf8,
             flags: 0,
             implementation: FunctionImplementation::Scalar(implementation),
             destructor: None,
-        };
-        let produce = scalar(Arc::new({
-            let destroyed = destroyed.clone();
-            move |ctx, _| {
+        }
+    }
+
+    #[test]
+    fn scalar_statement_aux_data_is_shared_across_callbacks_but_not_executions() {
+        const KEY: i32 = -1;
+        let seed = scalar(
+            b"seed",
+            Arc::new(|ctx, _| {
+                ctx.statement_aux_data()
+                    .unwrap()
+                    .insert(KEY, Box::new(41i64))
+                    .unwrap();
+            }),
+        );
+        let bump = scalar(
+            b"bump",
+            Arc::new(|ctx, _| {
+                let Some(store) = ctx.statement_aux_data() else {
+                    ctx.set_result(Value::Integer(-1));
+                    return;
+                };
+                if let Some(value) = store.get_mut(KEY) {
+                    let count = value.downcast_mut::<i64>().unwrap();
+                    *count += 1;
+                    let result = *count;
+                    ctx.set_result(Value::Integer(result));
+                }
+            }),
+        );
+        let mut store = StatementAuxDataStore::default();
+        let mut other_store = StatementAuxDataStore::default();
+        let mut first = Mem::default();
+        let mut result = Mem::default();
+        first
+            .call_scalar_with_aux_data(&seed, &[], None, &mut store)
+            .unwrap();
+        for expected in [42, 43] {
+            result
+                .call_scalar_with_aux_data(&bump, &[], None, &mut store)
+                .unwrap();
+            assert_eq!(result.int_value(), expected);
+        }
+        result
+            .call_scalar_with_aux_data(&bump, &[], None, &mut other_store)
+            .unwrap();
+        assert!(result.is_null());
+        result.call_scalar(&bump, &[], None).unwrap();
+        assert_eq!(result.int_value(), -1);
+
+        store.clear();
+        result
+            .call_scalar_with_aux_data(&bump, &[], None, &mut store)
+            .unwrap();
+        assert!(result.is_null());
+    }
+
+    #[test]
+    fn callback_arguments_retain_pointer_subtype_and_bound_origin() {
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let produce = scalar(
+            b"produce",
+            Arc::new({
                 let destroyed = destroyed.clone();
-                ctx.set_result_pointer(
-                    Box::new(42i64),
-                    b"id",
-                    Some(FuncDestructor::new(move || {
-                        destroyed.fetch_add(1, Ordering::Relaxed);
-                    })),
-                );
-            }
-        }));
-        let consume = scalar(Arc::new(|ctx, args| {
-            assert!(args[0].is_null());
-            assert_eq!(ctx.argument_subtype(0), Some(b'p'));
-            assert_eq!(args[0].with_pointer(b"other", |id: &i64| *id), None);
-            assert_eq!(args[1].int_value(), args[2].int_value());
-            assert!(args[1].is_from_bind());
-            assert!(!args[2].is_from_bind());
-            ctx.set_result(Value::Integer(
-                args[0].with_pointer(b"id", |id: &i64| *id).unwrap(),
-            ));
-        }));
+                move |ctx, _| {
+                    let destroyed = destroyed.clone();
+                    ctx.set_result_pointer(
+                        Box::new(42i64),
+                        b"id",
+                        Some(FuncDestructor::new(move || {
+                            destroyed.fetch_add(1, Ordering::Relaxed);
+                        })),
+                    );
+                }
+            }),
+        );
+        let consume = scalar(
+            b"consume",
+            Arc::new(|ctx, args| {
+                assert!(args[0].is_null());
+                assert_eq!(ctx.argument_subtype(0), Some(b'p'));
+                assert_eq!(args[0].with_pointer(b"other", |id: &i64| *id), None);
+                assert_eq!(args[1].int_value(), args[2].int_value());
+                assert!(args[1].is_from_bind());
+                assert!(!args[2].is_from_bind());
+                ctx.set_result(Value::Integer(
+                    args[0].with_pointer(b"id", |id: &i64| *id).unwrap(),
+                ));
+            }),
+        );
         let mut pointer = Mem::default();
         pointer.call_scalar(&produce, &[], None).unwrap();
         let mut bound = Mem::default();

@@ -6,6 +6,7 @@ use crate::malloc::Allocation;
 use crate::printf::{AccumulatorAllocator, FormattedString, RcString};
 use crate::util::DecodedBlob;
 pub use crate::util::VList;
+use std::any::Any;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
@@ -1031,6 +1032,69 @@ impl Drop for FuncDestructor {
     }
 }
 
+/// Internal auxiliary data shared by function opcodes in one statement execution.
+pub trait StatementAuxData {
+    /// Borrow the state at a negative key for in-place mutation or downcasting.
+    /// Nonnegative keys are reserved for opcode-local argument data and are not found here.
+    fn get_mut(&mut self, key: i32) -> Option<&mut (dyn Any + Send)>;
+
+    /// Store owned state at a negative key, dropping any previous value on replacement.
+    /// An error (MISUSE for a nonnegative key or NOMEM on allocation failure)
+    /// drops the incoming value and leaves existing state intact.
+    /// Callbacks can report NOMEM with [`FunctionContext::set_error_nomem`].
+    fn insert(&mut self, key: i32, value: Box<dyn Any + Send>) -> DbResult<()>;
+}
+
+/// A statement-owned store. Reuse it across calls and clear it when execution halts or resets.
+#[derive(Default)]
+pub struct StatementAuxDataStore {
+    entries: Vec<(i32, Box<dyn Any + Send>)>,
+}
+
+impl StatementAuxDataStore {
+    pub fn clear(&mut self) {
+        // SQLite releases the most recently inserted keys first.
+        while let Some((_, value)) = self.entries.pop() {
+            drop(value);
+        }
+    }
+
+    fn entry_mut(&mut self, key: i32) -> Option<&mut Box<dyn Any + Send>> {
+        self.entries
+            .iter_mut()
+            .find(|(entry_key, _)| *entry_key == key)
+            .map(|(_, value)| value)
+    }
+}
+
+impl StatementAuxData for StatementAuxDataStore {
+    fn get_mut(&mut self, key: i32) -> Option<&mut (dyn Any + Send)> {
+        self.entry_mut(key).map(Box::as_mut)
+    }
+
+    fn insert(&mut self, key: i32, value: Box<dyn Any + Send>) -> DbResult<()> {
+        if key >= 0 {
+            return Err(DbError::new(
+                ResultCode::MISUSE,
+                "statement auxiliary data key must be negative",
+            ));
+        }
+        if let Some(entry) = self.entry_mut(key) {
+            *entry = value;
+        } else {
+            self.entries.try_reserve(1)?;
+            self.entries.push((key, value));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StatementAuxDataStore {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 pub trait FunctionContext {
     /// Transfer ownership of the value to the output cell.
     fn set_result(&mut self, value: Value);
@@ -1049,6 +1113,10 @@ pub trait FunctionContext {
     fn set_error(&mut self, error: DbError);
     /// Clear the result and record a sticky allocation failure.
     fn set_error_nomem(&mut self);
+    /// Borrow the statement's auxiliary data if this invocation has a statement store.
+    fn statement_aux_data(&mut self) -> Option<&mut dyn StatementAuxData> {
+        None
+    }
     fn aggregate_state(&mut self) -> &mut Option<Box<dyn std::any::Any + Send>>;
     fn collation(&self) -> Option<ResolvedCollation<'_>>;
 }
@@ -5637,6 +5705,33 @@ mod tests {
             })),
             destructor,
         }
+    }
+
+    #[test]
+    fn statement_aux_data_releases_owned_values_on_replacement_and_cleanup() {
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let tracked = |id| {
+            let released = Arc::clone(&released);
+            Box::new(FuncDestructor::new(move || {
+                released.lock().unwrap().push(id);
+            }))
+        };
+        let mut store = StatementAuxDataStore::default();
+        store.insert(-1, tracked(1)).unwrap();
+        store.insert(-2, tracked(2)).unwrap();
+        assert_eq!(
+            store.insert(0, tracked(0)).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(released.lock().unwrap().as_slice(), &[0]);
+        store.insert(-1, tracked(3)).unwrap();
+        assert_eq!(released.lock().unwrap().as_slice(), &[0, 1]);
+
+        store.clear();
+        assert_eq!(released.lock().unwrap().as_slice(), &[0, 1, 2, 3]);
+        store.insert(-1, tracked(4)).unwrap();
+        drop(store);
+        assert_eq!(released.lock().unwrap().as_slice(), &[0, 1, 2, 3, 4]);
     }
 
     #[test]
