@@ -314,6 +314,7 @@ macro_rules! ids {
 
 ids!(
     AggInfoId,
+    BlobId,
     BtreeId,
     ConnectionId,
     CteUseId,
@@ -5334,6 +5335,103 @@ pub trait VirtualTableHost {
     fn is_shadow_table_of(&self, table: TableId, name: &[u8]) -> bool;
     fn mark_all_shadow_tables_of(&mut self, table: TableId);
     fn json_vtab_register(&mut self, name: &[u8]) -> DbResult<Option<ModuleId>>;
+}
+
+flags!(PrepareFlags: u32 {
+    PERSISTENT = 0x01, NO_VTAB = 0x04, FROM_DDL = 0x20,
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOutcome {
+    Row,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Executes SQL and incremental BLOB I/O on the calling connection, in its
+/// current transaction. Statement and BLOB IDs belong to the connection that
+/// issued them. Errors retain their extended SQLite codes and diagnostics.
+///
+/// This port complements [`VirtualTableHost`], which still owns virtual-table
+/// registration and lifecycle hooks.
+pub trait SqlHost {
+    /// Prepares the first statement in `sql`, or returns `None` if there is no
+    /// statement. [`PrepareFlags::PERSISTENT`] hints at reuse,
+    /// [`PrepareFlags::FROM_DDL`] applies schema-origin security checks, and
+    /// [`PrepareFlags::NO_VTAB`] forbids virtual-table access.
+    fn prepare(&mut self, sql: &[u8], flags: PrepareFlags) -> DbResult<Option<StatementId>>;
+    /// Binds a value at a one-based SQLite parameter index.
+    fn bind(
+        &mut self,
+        statement: StatementId,
+        parameter: VariableNumber,
+        value: &Value,
+    ) -> DbResult<()>;
+    fn step(&mut self, statement: StatementId) -> DbResult<StepOutcome>;
+
+    /// Borrows a zero-based column of the current [`StepOutcome::Row`].
+    ///
+    /// ```
+    /// use core::sqliteint::{DbResult, SqlHost, StatementId, StepOutcome};
+    ///
+    /// fn first_column_is_null(host: &mut dyn SqlHost, stmt: StatementId) -> DbResult<Option<bool>> {
+    ///     let is_null = match host.step(stmt)? {
+    ///         StepOutcome::Row => Some(host.column(stmt, 0)?.is_null()),
+    ///         StepOutcome::Done => None,
+    ///     };
+    ///     host.reset(stmt)?;
+    ///     Ok(is_null)
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0502
+    /// use core::sqliteint::{DbResult, SqlHost, StatementId};
+    ///
+    /// fn stale_column(host: &mut dyn SqlHost, stmt: StatementId) -> DbResult<bool> {
+    ///     let value = host.column(stmt, 0)?;
+    ///     host.reset(stmt)?;
+    ///     Ok(value.is_null())
+    /// }
+    /// ```
+    fn column(&self, statement: StatementId, column: usize) -> DbResult<&Value>;
+
+    /// Resets execution without clearing bindings and reports any execution error.
+    fn reset(&mut self, statement: StatementId) -> DbResult<()>;
+    /// Sets all bound parameters to SQL NULL.
+    fn clear_bindings(&mut self, statement: StatementId) -> DbResult<()>;
+    /// Releases the statement even when returning an error.
+    fn finalize(&mut self, statement: StatementId) -> DbResult<()>;
+
+    /// Returns the SQLite change count for the most recent completed DML.
+    fn changes(&self) -> i64;
+    fn last_insert_rowid(&self) -> i64;
+    /// Allows a virtual-table sync to restore the caller's rowid after shadow-table writes.
+    fn set_last_insert_rowid(&mut self, rowid: i64);
+
+    fn blob_open(
+        &mut self,
+        database: &[u8],
+        table: &[u8],
+        column: &[u8],
+        rowid: i64,
+        mode: BlobMode,
+    ) -> DbResult<BlobId>;
+    /// Moves to another row in the same column. On failure the BLOB is
+    /// aborted, but its handle must still be closed.
+    fn blob_reopen(&mut self, blob: BlobId, rowid: i64) -> DbResult<()>;
+    /// Returns the size in bytes, or zero for an aborted handle.
+    fn blob_size(&self, blob: BlobId) -> DbResult<usize>;
+    /// Reads exactly `output.len()` bytes at a byte offset; short reads are errors.
+    fn blob_read(&mut self, blob: BlobId, offset: usize, output: &mut [u8]) -> DbResult<()>;
+    /// Writes within the existing byte range; incremental writes cannot resize a BLOB.
+    fn blob_write(&mut self, blob: BlobId, offset: usize, input: &[u8]) -> DbResult<()>;
+    /// Releases the BLOB handle even when returning an error.
+    fn blob_close(&mut self, blob: BlobId) -> DbResult<()>;
 }
 
 pub trait PrintfHost {
