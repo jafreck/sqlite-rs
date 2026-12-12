@@ -1,0 +1,13 @@
+[package]
+name = "capi"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+core = { path = "../core" }
+vfs = { path = "../sqlite-vfs" }
+engine = { path = "../sqlite-engine" }
+fts3-fts4 = { path = "../sqlite-fts3" }
+fts5 = { path = "../sqlite-fts5" }
+rtree = { path = "../sqlite-rtree" }
+session = { path = "../sqlite-session" }

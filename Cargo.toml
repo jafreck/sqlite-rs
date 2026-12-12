@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/core",
+  "crates/sqlite-vfs",
+  "crates/sqlite-storage",
+  "crates/sqlite-syntax",
+  "crates/sqlite-vm",
+  "crates/sqlite-compiler",
+  "crates/sqlite-functions",
+  "crates/sqlite-fts3",
+  "crates/sqlite-fts5",
+  "crates/sqlite-rtree",
+  "crates/sqlite-session",
+  "crates/sqlite-engine",
+  "crates/sqlite-capi",
+]
+
+[workspace.package]
+edition = "2021"

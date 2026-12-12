@@ -1,0 +1,10 @@
+[package]
+name = "compiler"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+core = { path = "../core" }
+syntax = { path = "../sqlite-syntax" }
+vm = { path = "../sqlite-vm" }
+storage = { path = "../sqlite-storage" }

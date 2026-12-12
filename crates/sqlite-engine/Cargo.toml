@@ -1,0 +1,15 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+core = { path = "../core" }
+vfs = { path = "../sqlite-vfs" }
+storage = { path = "../sqlite-storage" }
+compiler = { path = "../sqlite-compiler" }
+vm = { path = "../sqlite-vm" }
+functions = { path = "../sqlite-functions" }
+fts3-fts4 = { path = "../sqlite-fts3" }
+fts5 = { path = "../sqlite-fts5" }
+rtree = { path = "../sqlite-rtree" }
