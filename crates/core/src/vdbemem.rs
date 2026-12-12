@@ -348,6 +348,19 @@ enum Cell {
     Aggregate(Aggregate),
 }
 
+/// Identity of a tracked text result, independent of its contents or SQL subtype.
+/// Cloning the token does not borrow or retain the text bytes.
+#[derive(Clone, Debug)]
+pub struct TextOrigin(Arc<()>);
+
+impl PartialEq for TextOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TextOrigin {}
+
 /// Unlike `Value`, a VM cell can cache a second representation and retain an
 /// allocation for its next value. Borrowed payloads cannot outlive their source.
 pub struct Mem<'a> {
@@ -362,6 +375,7 @@ pub struct Mem<'a> {
     encoding: Encoding,
     terminated: bool,
     subtype: Option<u8>,
+    text_origin: Option<TextOrigin>,
     from_bind: bool,
     connection: ValueConnection,
 }
@@ -380,6 +394,11 @@ impl<'a> FunctionValue<'a> {
     pub fn is_text(self) -> bool {
         let mem = self.0;
         matches!(mem.cell, Cell::Sql) && mem.number.is_none() && mem.text
+    }
+
+    /// Origin retained by this text cell and its aliases until the payload changes.
+    pub fn text_origin(self) -> Option<&'a TextOrigin> {
+        self.0.text_origin.as_ref()
     }
 
     /// Borrows a materialized SQL BLOB without conversion or allocation.
@@ -539,6 +558,7 @@ impl<'a> Mem<'a> {
             encoding: Encoding::Utf8,
             terminated: false,
             subtype: None,
+            text_origin: None,
             from_bind: false,
             connection,
         }
@@ -585,6 +605,7 @@ impl<'a> Mem<'a> {
         self.zero_tail = tail;
     }
 
+    /// Materialize the SQL value without cell metadata such as subtype or text origin.
     pub fn into_value(self) -> DbResult<Value> {
         Ok(match self.cell {
             Cell::Sql => {
@@ -687,6 +708,7 @@ impl<'a> Mem<'a> {
         self.zero_tail = None;
         self.terminated = false;
         self.subtype = None;
+        self.text_origin = None;
         self.from_bind = false;
     }
 
@@ -755,6 +777,7 @@ impl<'a> Mem<'a> {
             self.buffer.clear();
             self.len = 0;
             self.terminated = false;
+            self.text_origin = None;
         }
         Ok(())
     }
@@ -1016,6 +1039,7 @@ impl<'a> Mem<'a> {
                 self.buffer.resize(physical, 0);
                 self.terminated = true;
                 self.encoding = encoding;
+                self.text_origin = None;
             }
         }
         Ok(())
@@ -1051,6 +1075,7 @@ impl<'a> Mem<'a> {
             if encoding == Encoding::Utf8 && self.len & 1 != 0 {
                 self.len &= !1;
                 self.terminated = false;
+                self.text_origin = None;
             }
             let (bytes, len) = utf::translate(self.bytes(), self.encoding, encoding, |size| {
                 self.connection.allocate(size)
@@ -1068,6 +1093,7 @@ impl<'a> Mem<'a> {
             self.from_bind = false;
         }
         self.encoding = encoding;
+        self.text_origin = None;
         Ok(())
     }
 
@@ -1175,6 +1201,7 @@ impl<'a> Mem<'a> {
         self.encoding = from.encoding;
         self.terminated = from.terminated;
         self.subtype = from.subtype;
+        self.text_origin = from.text_origin.clone();
         self.from_bind = from.from_bind;
         Ok(())
     }
@@ -1318,6 +1345,7 @@ impl<'a> Mem<'a> {
         self.zero_tail = None;
         self.terminated = false;
         self.subtype = None;
+        self.text_origin = None;
         self.len = 0;
     }
 
@@ -1367,6 +1395,7 @@ impl<'a> Mem<'a> {
             self.replace_number(int.map_or(Number::Real(real), Number::Int));
         }
         self.text = false;
+        self.text_origin = None;
         self.blob = false;
         self.zero_tail = None;
         Ok(())
@@ -1424,6 +1453,7 @@ impl<'a> Mem<'a> {
                     self.apply_affinity(Affinity::Text, encoding)?;
                 }
                 self.subtype = None;
+                self.text_origin = None;
                 self.blob = true;
                 self.text = false;
                 self.number = None;
@@ -1439,6 +1469,7 @@ impl<'a> Mem<'a> {
                 if encoding != Encoding::Utf8 && self.len & 1 != 0 {
                     self.len &= !1;
                     self.terminated = false;
+                    self.text_origin = None;
                 }
                 self.change_encoding(encoding)?;
                 self.zero_terminate_if_able();
@@ -1619,7 +1650,7 @@ impl<'a, 'value> CallbackContext<'a, 'value> {
     }
 
     fn check_result_size(&self) -> DbResult<()> {
-        if self.out.too_big_for_limit(self.environment.length_limit()) {
+        if self.out.too_big_for_limit(self.result_length_limit()) {
             Err(too_big())
         } else {
             Ok(())
@@ -1635,8 +1666,17 @@ impl<'a, 'value> CallbackContext<'a, 'value> {
         Ok(())
     }
 
+    fn publish_owned_result(&mut self, value: Value) -> bool {
+        self.out.put_value(value);
+        if let Err(error) = self.normalize_result() {
+            self.result_setter_failed(error);
+            return false;
+        }
+        true
+    }
+
     fn write_transient_result(&mut self, bytes: &[u8], encoding: Option<Encoding>) -> DbResult<()> {
-        if bytes.len() > self.environment.length_limit() {
+        if bytes.len() > self.result_length_limit() {
             return Err(too_big());
         }
         self.out
@@ -1658,7 +1698,7 @@ impl<'a, 'value> CallbackContext<'a, 'value> {
                 Some(Encoding::Utf8),
                 false,
                 true,
-                self.environment.length_limit(),
+                self.result_length_limit(),
             ) {
                 Ok(()) => error,
                 Err(diagnostic_error) => diagnostic_error,
@@ -1671,16 +1711,33 @@ impl<'a, 'value> CallbackContext<'a, 'value> {
     }
 
     fn finish(self) -> DbResult<()> {
-        CallbackError::check(self.error, self.environment.length_limit(), self.out)
+        let length_limit = self.result_length_limit();
+        CallbackError::check(self.error, length_limit, self.out)
     }
 }
 
 impl FunctionContext for CallbackContext<'_, '_> {
+    fn result_length_limit(&self) -> usize {
+        self.environment.length_limit()
+    }
+
     fn set_result(&mut self, value: Value) {
-        self.out.put_value(value);
-        if let Err(error) = self.normalize_result() {
-            self.result_setter_failed(error);
+        self.publish_owned_result(value);
+    }
+
+    fn set_result_text_with_origin(
+        &mut self,
+        bytes: Vec<u8>,
+        encoding: Encoding,
+    ) -> Option<TextOrigin> {
+        if !self.publish_owned_result(Value::Text { bytes, encoding })
+            || self.out.encoding != encoding
+        {
+            return None;
         }
+        let origin = TextOrigin(Arc::new(()));
+        self.out.text_origin = Some(origin.clone());
+        Some(origin)
     }
 
     fn set_result_transient(&mut self, bytes: &[u8], encoding: Option<Encoding>) {
@@ -2733,7 +2790,9 @@ mod tests {
                 implementation: FunctionImplementation::Aggregate {
                     step: Arc::new(|_, _| {}),
                     finalize: Arc::new(move |ctx| {
+                        assert_eq!(ctx.result_length_limit(), 256);
                         limit.set(64);
+                        assert_eq!(ctx.result_length_limit(), 64);
                         ctx.set_result(value.clone());
                     }),
                     window: None,
@@ -3148,6 +3207,107 @@ mod tests {
             implementation: FunctionImplementation::Scalar(implementation),
             destructor: None,
         }
+    }
+
+    #[test]
+    fn callback_text_origin_distinguishes_byte_equal_results_and_follows_aliases() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        const KEY: i32 = -1;
+        const TEXT: &[u8] = b"\"rendered\"";
+        let render = scalar(
+            b"render",
+            Arc::new(|ctx, _| {
+                let origin = ctx
+                    .set_result_text_with_origin(TEXT.to_vec(), Encoding::Utf8)
+                    .unwrap();
+                ctx.statement_aux_data()
+                    .unwrap()
+                    .insert(KEY, Box::new(origin))
+                    .unwrap();
+                ctx.set_result_subtype(74);
+            }),
+        );
+        let mut store = StatementAuxDataStore::default();
+        let mut rendered = Mem::default();
+        rendered
+            .call_scalar_with_aux_data(&render, &[], None, &mut store)
+            .unwrap();
+        let origin = store
+            .get_mut(KEY)
+            .unwrap()
+            .downcast_ref::<TextOrigin>()
+            .unwrap()
+            .clone();
+        assert_eq!(rendered.callback_value().text_origin(), Some(&origin));
+
+        let mut equal = Mem::from_value(
+            Value::Text {
+                bytes: TEXT.to_vec(),
+                encoding: Encoding::Utf8,
+            },
+            ValueSettings::default(),
+        );
+        equal.set_subtype(Some(74));
+        assert_eq!(equal.callback_value().text_origin(), None);
+        equal
+            .call_scalar_with_aux_data(&render, &[], None, &mut store)
+            .unwrap();
+        assert_eq!(equal.bytes(), rendered.bytes());
+        assert_ne!(equal.callback_value().text_origin(), Some(&origin));
+
+        let mut alias = rendered.callback_value().copy_cell().unwrap();
+        assert_eq!(alias.callback_value().text_origin(), Some(&origin));
+        assert_eq!(alias.value_text(Encoding::Utf8).unwrap(), Some(TEXT));
+        assert_eq!(alias.callback_value().text_origin(), Some(&origin));
+        let mut copy = Mem::default();
+        copy.copy_from(&alias).unwrap();
+        assert_eq!(copy.callback_value().text_origin(), Some(&origin));
+        let mut moved = Mem::default();
+        moved.move_from(&mut copy);
+        moved.set_subtype(None);
+        assert_eq!(moved.callback_value().text_origin(), Some(&origin));
+        assert_eq!(copy.callback_value().text_origin(), None);
+
+        alias.change_encoding(Encoding::Utf16Le).unwrap();
+        assert_eq!(alias.callback_value().text_origin(), None);
+        assert_eq!(alias.callback_value().subtype(), Some(74));
+        moved
+            .set_text(
+                Some(ByteSource::Static(TEXT)),
+                ByteLength::Exact(TEXT.len()),
+            )
+            .unwrap();
+        assert_eq!(moved.callback_value().text_origin(), None);
+        assert_eq!(rendered.callback_value().text_origin(), Some(&origin));
+    }
+
+    #[test]
+    fn callback_text_origin_is_not_published_for_transcoded_or_oversized_text() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        const TEXT: &[u8] = b"transcoded result";
+        let encoded_len = TEXT.len() * 2;
+        let render = scalar(
+            b"render",
+            Arc::new(|ctx, _| {
+                assert_eq!(
+                    ctx.set_result_text_with_origin(TEXT.to_vec(), Encoding::Utf8),
+                    None
+                );
+            }),
+        );
+        let limit = ValueLengthLimit::new(encoded_len);
+        let mut out = Mem::with_connection_length_limit(
+            ValueSettings::default(),
+            Encoding::Utf16Le,
+            limit.clone(),
+        );
+        out.call_scalar(&render, &[], None).unwrap();
+        assert_eq!(out.bytes().len(), encoded_len);
+        assert_eq!(out.encoding(), Encoding::Utf16Le);
+        assert_eq!(out.callback_value().text_origin(), None);
+        limit.set(encoded_len - 1);
+        assert_eq!(out.call_scalar(&render, &[], None).unwrap_err(), too_big());
+        assert_eq!(out.callback_value().text_origin(), None);
     }
 
     #[test]

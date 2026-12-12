@@ -1096,8 +1096,23 @@ impl Drop for StatementAuxDataStore {
 }
 
 pub trait FunctionContext {
+    /// The current SQLITE_LIMIT_LENGTH in bytes. Standalone contexts use SQLite's default.
+    fn result_length_limit(&self) -> usize {
+        crate::sqlitelimit::SQLITE_MAX_LENGTH as usize
+    }
+
     /// Transfer ownership of the value to the output cell.
     fn set_result(&mut self, value: Value);
+    /// Publish owned text and return its origin if its bytes and encoding are retained.
+    /// Contexts without origin tracking still publish the text, but return `None`.
+    fn set_result_text_with_origin(
+        &mut self,
+        bytes: Vec<u8>,
+        encoding: Encoding,
+    ) -> Option<TextOrigin> {
+        self.set_result(Value::Text { bytes, encoding });
+        None
+    }
     /// Copy the bytes into the output cell, using its allocation budget.
     /// Pass an encoding for text or `None` for a blob.
     fn set_result_transient(&mut self, bytes: &[u8], encoding: Option<Encoding>);
@@ -1121,7 +1136,7 @@ pub trait FunctionContext {
     fn collation(&self) -> Option<ResolvedCollation<'_>>;
 }
 
-pub use crate::vdbemem::FunctionValue;
+pub use crate::vdbemem::{FunctionValue, TextOrigin};
 
 pub type FunctionStep = Arc<dyn Fn(&mut dyn FunctionContext, &[FunctionValue<'_>]) + Send + Sync>;
 pub type FunctionFinal = Arc<dyn Fn(&mut dyn FunctionContext) + Send + Sync>;
