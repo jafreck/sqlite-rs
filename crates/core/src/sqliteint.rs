@@ -5619,6 +5619,21 @@ pub enum StepOutcome {
 /// the source to read shadow or content tables without reusing this override
 /// for those statements.
 pub trait ScopedVtabSource {
+    /// Open the cursor at VM cursor open (`xOpen`), before any `rewind`.
+    ///
+    /// The default is for sources that need no setup. On error the source
+    /// must clean up partial setup itself; the host will not call `close`.
+    fn open(&mut self, _host: &mut dyn SqlHost) -> DbResult<()> {
+        Ok(())
+    }
+
+    /// Release the cursor at VM cursor close (`xClose`).
+    ///
+    /// The host calls this exactly once for each successful `open`, even if
+    /// the cursor was never rewound. The default is for sources that need no
+    /// cleanup.
+    fn close(&mut self, _host: &mut dyn SqlHost) {}
+
     /// Position at the first row of the scan, or return [`StepOutcome::Done`].
     fn rewind(&mut self, host: &mut dyn SqlHost) -> DbResult<StepOutcome>;
     /// Advance from the current row, or return [`StepOutcome::Done`] at EOF.
@@ -5682,8 +5697,15 @@ pub trait SqlHost {
     /// row access. Column and auxiliary callbacks use the engine's live
     /// [`FunctionContext`], including its result limits.
     ///
+    /// Call [`ScopedVtabSource::open`] when the VM opens the cursor, not on
+    /// each rewind, and propagate an open error. Call [`ScopedVtabSource::close`]
+    /// when that cursor is closed, including during halt or terminal error
+    /// cleanup before emitting the statement's PROFILE trace event. Yielding
+    /// a row or suspending for a retry is not a cursor close.
+    ///
     /// The host must not retain the source after this call, even on a row or
-    /// error. The caller lends it again when resuming the statement.
+    /// error. The caller lends the same source again when resuming the
+    /// statement or finalizing it with [`Self::finalize_with_vtab_source`].
     /// Hosts without this capability return [`ResultCode::MISUSE`] rather
     /// than stepping the statement against a different source.
     fn step_with_vtab_source(
@@ -5809,6 +5831,29 @@ pub trait SqlHost {
     fn clear_bindings(&mut self, statement: StatementId) -> DbResult<()>;
     /// Releases the statement even when returning an error.
     fn finalize(&mut self, statement: StatementId) -> DbResult<()>;
+
+    /// Finalizes a scoped statement with the same table and source used to step it.
+    ///
+    /// Hosts supporting scoped sources must implement this alongside
+    /// [`Self::step_with_vtab_source`]. Reject a mismatched statement or table
+    /// without invoking source callbacks. For a matching statement, close any
+    /// still-open scoped cursor with [`ScopedVtabSource::close`] and release
+    /// the statement even when returning an execution error. Do not close a
+    /// cursor again if stepping already closed it. Do not retain the borrow.
+    ///
+    /// The compatibility default returns [`ResultCode::MISUSE`] without
+    /// calling [`Self::finalize`] or modifying the statement or source.
+    fn finalize_with_vtab_source(
+        &mut self,
+        _statement: StatementId,
+        _table: VirtualTableId,
+        _source: &mut dyn ScopedVtabSource,
+    ) -> DbResult<()> {
+        Err(DbError::new(
+            ResultCode::MISUSE,
+            "SQL host does not support finalizing statements with scoped virtual-table sources",
+        ))
+    }
 
     /// Returns the SQLite change count for the most recent completed DML.
     fn changes(&self) -> i64;
@@ -6127,10 +6172,20 @@ mod tests {
         }
 
         let statement = StatementId(1);
+        let table = VirtualTableId(2);
         let mut host = LegacyHost(Ok(Value::Null));
         let host: &mut dyn SqlHost = &mut host;
+        let source: &mut dyn ScopedVtabSource = &mut UnusedSource;
+        source.open(host).unwrap();
+        source.close(host);
         assert_eq!(
-            host.step_with_vtab_source(statement, VirtualTableId(2), &mut UnusedSource)
+            host.step_with_vtab_source(statement, table, source)
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            host.finalize_with_vtab_source(statement, table, source)
                 .unwrap_err()
                 .code,
             ResultCode::MISUSE
