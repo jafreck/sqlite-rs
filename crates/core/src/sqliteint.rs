@@ -6,6 +6,7 @@ use crate::malloc::Allocation;
 use crate::printf::{AccumulatorAllocator, FormattedString, RcString};
 use crate::util::DecodedBlob;
 pub use crate::util::VList;
+use crate::vdbemem::{Mem, ValueSettings};
 use std::any::Any;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -3714,6 +3715,12 @@ pub trait PreUpdateValues {
     /// Returned values remain valid alongside other reads for the entire callback.
     fn old(&self, column: u16) -> DbResult<&Value>;
     fn new_value(&self, column: u16) -> DbResult<&Value>;
+
+    /// Return a callback-scoped cell that can be converted without changing the row.
+    /// Providers backed by cells can override this to preserve metadata such as binding origin.
+    fn new_cell(&self, column: u16) -> DbResult<Mem<'_>> {
+        Mem::try_from_value(self.new_value(column)?, ValueSettings::default())
+    }
 }
 
 pub struct PreUpdate<'a> {
@@ -6864,20 +6871,33 @@ mod tests {
                 Ok(&self.old[usize::from(column)])
             }
             fn new_value(&self, column: u16) -> DbResult<&Value> {
-                Ok(&self.new[usize::from(column)])
+                self.new
+                    .get(usize::from(column))
+                    .ok_or_else(|| DbError::new(ResultCode::RANGE, "column out of range"))
             }
         }
+        let text = Value::Text {
+            bytes: b"a\0\0\0b\0".to_vec(),
+            encoding: Encoding::Utf16Le,
+        };
         let rows = Rows {
-            old: [Value::Integer(1), Value::Integer(7)],
-            new: [Value::Integer(2), Value::Integer(7)],
+            old: [Value::Integer(1), text.clone()],
+            new: [Value::Integer(2), text.clone()],
         };
         let callback = |event: PreUpdate<'_>| {
             let old = event.values.old(0)?;
             let new = event.values.new_value(0)?;
             let other_old = event.values.old(1)?;
             let other_new = event.values.new_value(1)?;
+            let mut new_cell = event.values.new_cell(1)?;
+            assert_eq!(new_cell.value_text(Encoding::Utf8)?, Some(&b"a\0b"[..]));
             assert_eq!((old, new), (&Value::Integer(1), &Value::Integer(2)));
             assert_eq!(other_old, other_new);
+            assert_eq!(other_new, &text);
+            assert_eq!(
+                event.values.new_cell(event.column_count).err(),
+                event.values.new_value(event.column_count).err()
+            );
             Ok::<_, DbError>(())
         };
         callback(PreUpdate {
@@ -6892,6 +6912,40 @@ mod tests {
             values: &rows,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn preupdate_new_cell_dispatch_preserves_binding_metadata() {
+        struct BoundRow(Value, Mem<'static>);
+
+        impl PreUpdateValues for BoundRow {
+            fn old(&self, _column: u16) -> DbResult<&Value> {
+                Err(DbError::new(ResultCode::MISUSE, "INSERT has no old row"))
+            }
+
+            fn new_value(&self, column: u16) -> DbResult<&Value> {
+                if column == 0 {
+                    Ok(&self.0)
+                } else {
+                    Err(DbError::new(ResultCode::RANGE, "column out of range"))
+                }
+            }
+
+            fn new_cell(&self, column: u16) -> DbResult<Mem<'_>> {
+                self.new_value(column)?;
+                self.1.callback_value().copy_cell()
+            }
+        }
+
+        let value = Value::Integer(42);
+        let row = BoundRow(
+            value.clone(),
+            Mem::from_bound_value(value, ValueSettings::default()),
+        );
+        let provider: &dyn PreUpdateValues = &row;
+        let cell = provider.new_cell(0).unwrap();
+        assert!(cell.is_from_bind());
+        assert_eq!(&cell.into_value().unwrap(), provider.new_value(0).unwrap());
     }
 
     #[test]

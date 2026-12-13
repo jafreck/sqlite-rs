@@ -671,6 +671,27 @@ impl<'a> Mem<'a> {
         mem
     }
 
+    pub(crate) fn try_from_value(value: &Value, settings: ValueSettings) -> DbResult<Self> {
+        let value = match value {
+            Value::Null => Value::Null,
+            Value::NoChange => Value::NoChange,
+            Value::Integer(value) => Value::Integer(*value),
+            Value::IntReal(value) => Value::IntReal(*value),
+            Value::Real(value) => Value::Real(*value),
+            Value::Text { bytes, encoding } => Value::Text {
+                bytes: copy_bytes(bytes)?,
+                encoding: *encoding,
+            },
+            Value::Blob(bytes) => Value::Blob(copy_bytes(bytes)?),
+            Value::ZeroBlob(tail) => Value::ZeroBlob(*tail),
+            Value::BlobWithZeros { prefix, tail } => Value::BlobWithZeros {
+                prefix: copy_bytes(prefix)?,
+                tail: *tail,
+            },
+        };
+        Ok(Self::from_value(value, settings))
+    }
+
     pub fn from_bound_value(value: Value, settings: ValueSettings) -> Self {
         let mut mem = Self::from_value(value, settings);
         mem.mark_from_bind();
