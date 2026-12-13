@@ -1246,6 +1246,16 @@ impl<'a> Mem<'a> {
         self.set_number(Number::IntReal(value));
     }
 
+    /// Retag an integer as `IntReal` without discarding its cached text or metadata.
+    /// Returns `false` without changing non-integer cells.
+    pub fn retag_int_as_int_real(&mut self) -> bool {
+        let Some(Number::Int(value)) = self.number else {
+            return false;
+        };
+        self.number = Some(Number::IntReal(value));
+        true
+    }
+
     pub fn set_double(&mut self, value: f64) {
         if value.is_nan() {
             self.set_null();
@@ -2898,6 +2908,45 @@ mod tests {
 
         mem.soft_null();
         assert_eq!(mem.cached_text(), None);
+    }
+
+    #[test]
+    fn retag_int_as_int_real_preserves_cached_text_and_metadata() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let mut mem = Mem::default();
+        mem.set_int64(42);
+        let text: &[u8] = &[0, b'4', 0, b'2'];
+        assert_eq!(mem.value_text(Encoding::Utf16Be).unwrap(), Some(text));
+        mem.set_subtype(Some(b'x'));
+        mem.mark_from_bind();
+
+        assert!(mem.retag_int_as_int_real());
+        assert_eq!(mem.value_ref().unwrap(), ValueRef::IntReal(42));
+        assert!(!mem.retag_int_as_int_real());
+        assert_eq!(mem.value_ref().unwrap(), ValueRef::IntReal(42));
+        assert_eq!(mem.cached_text(), Some((text, Encoding::Utf16Be)));
+        assert_eq!(mem.value_text(Encoding::Utf16Be).unwrap(), Some(text));
+        assert_eq!(mem.subtype(), Some(b'x'));
+        assert!(mem.is_from_bind());
+    }
+
+    #[test]
+    fn retag_int_as_int_real_does_not_coerce_non_integers() {
+        for (value, expected) in [
+            (Value::Null, ValueRef::Null),
+            (Value::Real(4.25), ValueRef::Real(4.25)),
+            (
+                Value::Text {
+                    bytes: b"42".to_vec(),
+                    encoding: Encoding::Utf8,
+                },
+                ValueRef::Text(b"42", Encoding::Utf8),
+            ),
+        ] {
+            let mut mem = Mem::from_value(value, ValueSettings::default());
+            assert!(!mem.retag_int_as_int_real());
+            assert_eq!(mem.value_ref().unwrap(), expected);
+        }
     }
 
     #[test]
