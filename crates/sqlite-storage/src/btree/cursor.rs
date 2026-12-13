@@ -256,6 +256,13 @@ impl BtCursor {
         self.with_positioned_state(tree, guard, |shared, data| payload_size(shared, data))
     }
 
+    /// Return the number of payload bytes on the current page, without reading overflow pages.
+    pub fn local_payload_size(&mut self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<u32> {
+        self.with_positioned_state(tree, guard, |shared, data| {
+            with_local_payload(shared, data, |bytes| bytes.len() as u32)
+        })
+    }
+
     /// Copy an in-bounds range of the current row's payload, without restoring
     /// a moved cursor or lending a view of a pinned page to the caller.
     pub fn read_payload(
@@ -1743,6 +1750,46 @@ mod tests {
             ResultCode::MISUSE
         );
         close_cursor(&tree, &guard, empty).unwrap();
+        close_cursor(&tree, &guard, cursor).unwrap();
+    }
+
+    #[test]
+    fn local_payload_size_does_not_follow_overflow() {
+        if !isolated("local_payload_size_does_not_follow_overflow") {
+            return;
+        }
+        let mut overflow_cell = Vec::new();
+        varint(&mut overflow_cell, 600);
+        varint(&mut overflow_cell, 2);
+        overflow_cell.extend_from_slice(&[0x42; 92]);
+        overflow_cell.extend_from_slice(&2u32.to_be_bytes()); // Missing overflow page.
+        let (locks, tree) = read_tree(shared(&[page(
+            1,
+            13,
+            0,
+            &[table_cell(1, b"local"), overflow_cell],
+        )]));
+        let guard = tree.enter(&locks).unwrap();
+        let mut cursor = open_cursor_locked(&tree, &guard, 1, 0, None).unwrap();
+        assert_eq!(
+            cursor.local_payload_size(&tree, &guard).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(cursor.first(&tree, &guard).unwrap(), CursorPosition::Row);
+        assert_eq!(cursor.local_payload_size(&tree, &guard).unwrap(), 5);
+        assert_eq!(
+            cursor.next(&tree, &guard, 0, None).unwrap(),
+            CursorPosition::Row
+        );
+        assert_eq!(cursor.local_payload_size(&tree, &guard).unwrap(), 92);
+        assert_eq!(cursor.payload_size(&tree, &guard).unwrap(), 600);
+        assert_eq!(
+            cursor
+                .read_payload(&tree, &guard, 92, &mut [0])
+                .unwrap_err()
+                .code,
+            ResultCode::CORRUPT
+        );
         close_cursor(&tree, &guard, cursor).unwrap();
     }
 
