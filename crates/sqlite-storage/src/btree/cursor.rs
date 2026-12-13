@@ -293,6 +293,11 @@ impl BtCursor {
         self.with_positioned_state(tree, guard, |shared, data| payload_size(shared, data))
     }
 
+    /// Return the database-file byte offset of the current row's payload start.
+    pub fn payload_offset(&mut self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<u64> {
+        self.with_positioned_state(tree, guard, |shared, data| offset(shared, data))
+    }
+
     /// Return the number of payload bytes on the current page, without reading overflow pages.
     pub fn local_payload_size(&mut self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<u32> {
         self.with_positioned_state(tree, guard, |shared, data| {
@@ -1714,6 +1719,10 @@ mod tests {
                 ResultCode::MISUSE
             );
             assert_eq!(
+                cursor.payload_offset(&tree, &guard).unwrap_err(),
+                cursor.payload_size(&tree, &guard).unwrap_err()
+            );
+            assert_eq!(
                 cursor.first(&other, &guard).unwrap_err().code,
                 ResultCode::MISUSE
             );
@@ -1748,6 +1757,10 @@ mod tests {
         assert_eq!(cursor.row_count_estimate(&tree, &guard).unwrap(), -1);
         assert_eq!(cursor.first(&tree, &guard).unwrap(), CursorPosition::Row);
         assert_eq!(cursor.integer_key(&tree, &guard).unwrap(), 3);
+        assert_eq!(
+            cursor.payload_offset(&tree, &guard).unwrap(),
+            2 * WIDTH as u64 - 5
+        );
         assert_eq!(
             cursor.next(&tree, &guard, 0, None).unwrap(),
             CursorPosition::Row
@@ -1865,14 +1878,26 @@ mod tests {
             cursor.local_payload_size(&tree, &guard).unwrap_err().code,
             ResultCode::MISUSE
         );
+        assert_eq!(
+            cursor.payload_offset(&tree, &guard).unwrap_err().code,
+            ResultCode::MISUSE
+        );
         assert_eq!(cursor.first(&tree, &guard).unwrap(), CursorPosition::Row);
         assert_eq!(cursor.local_payload_size(&tree, &guard).unwrap(), 5);
+        assert_eq!(
+            cursor.payload_offset(&tree, &guard).unwrap(),
+            WIDTH as u64 - 5
+        );
         assert_eq!(
             cursor.next(&tree, &guard, 0, None).unwrap(),
             CursorPosition::Row
         );
         assert_eq!(cursor.local_payload_size(&tree, &guard).unwrap(), 92);
         assert_eq!(cursor.payload_size(&tree, &guard).unwrap(), 600);
+        assert_eq!(
+            cursor.payload_offset(&tree, &guard).unwrap(),
+            WIDTH as u64 - 7 - 92 - 4
+        );
         assert_eq!(
             cursor
                 .read_payload(&tree, &guard, 92, &mut [0])
