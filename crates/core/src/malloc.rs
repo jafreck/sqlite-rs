@@ -591,6 +591,10 @@ impl Allocation {
     pub fn size(&self) -> usize {
         self.bytes.len()
     }
+
+    pub(crate) fn is_lookaside(&self) -> bool {
+        matches!(self.owner, Some(AllocationOwner::Slot { .. }))
+    }
 }
 
 impl std::fmt::Debug for Allocation {
@@ -1026,7 +1030,7 @@ impl ConnectionMemory {
         if self.malloc_failed() {
             return Err(no_memory());
         }
-        if matches!(allocation.owner, Some(AllocationOwner::Slot { .. })) {
+        if allocation.is_lookaside() {
             let mut replacement = self.allocate(bytes)?;
             replacement.as_mut()[..allocation.size()].copy_from_slice(allocation.as_ref());
             *allocation = replacement;

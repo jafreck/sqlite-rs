@@ -167,7 +167,7 @@ pub fn sqlite3_str_accum_set_error(
     }
 }
 
-enum StringStorage {
+pub(crate) enum StringStorage {
     Base(Vec<u8>),
     Allocated(Allocation),
 }
@@ -188,6 +188,10 @@ impl FormattedString {
             storage: StringStorage::Base(base),
             len: 0,
         }
+    }
+
+    pub(crate) fn into_storage(self) -> StringStorage {
+        self.storage
     }
 
     fn storage(&self) -> &[u8] {
@@ -541,6 +545,26 @@ pub fn sqlite3_str_length<A>(acc: Option<&StrAccum<A>>) -> usize {
 
 pub fn sqlite3_str_value<A>(acc: Option<&StrAccum<A>>) -> Option<&[u8]> {
     acc.map(StrAccum::text).filter(|bytes| !bytes.is_empty())
+}
+
+impl<A: AccumulatorAllocator> StrAccum<A> {
+    /// Detach the NUL-terminated buffer without allocating or copying.
+    /// Returns `None` if no buffer was installed. On success the builder has
+    /// no backing buffer, but keeps its allocator, length limit, and format flags.
+    /// A sticky error is returned without detaching any partial output.
+    pub fn take_text(&mut self) -> DbResult<Option<FormattedString>> {
+        let mut out = Output::new(self);
+        out.status()?;
+        if out.capacity() == 0 {
+            return Ok(None);
+        }
+        out.terminate();
+        self.printf_flags &= !SQLITE_PRINTF_MALLOCED;
+        Ok(Some(std::mem::replace(
+            &mut self.buffer,
+            FormattedString::empty(),
+        )))
+    }
 }
 
 pub fn sqlite3_str_truncate<A>(acc: Option<&mut StrAccum<A>>, len: i32) {
@@ -2221,6 +2245,33 @@ mod tests {
         assert!(heap.status().value(SQLITE_STATUS_MEMORY_USED) > backing);
         drop(text);
         assert_eq!(heap.status().value(SQLITE_STATUS_MEMORY_USED), backing);
+    }
+
+    #[test]
+    fn take_text_detaches_owned_base_without_allocating_or_clearing_errors() {
+        let heap = Heap::new(true);
+        heap.hard_heap_limit(1);
+        let mut db = DbMemory::new(heap, Arc::default());
+        let mut allocator = db.allocator();
+        let mut acc = sqlite3_str_accum_init_with_allocator(
+            Some(vec![b'x'; 8]),
+            8,
+            SQLITE_PRINTF_INTERNAL,
+            &mut allocator,
+        );
+        acc.append(b"a\0b").unwrap();
+        let text = acc.take_text().unwrap().unwrap();
+        assert_eq!(&*text, b"a\0b");
+        assert_eq!(&text.storage()[..4], b"a\0b\0");
+        assert!(acc.take_text().unwrap().is_none());
+        assert_eq!(acc.printf_flags(), SQLITE_PRINTF_INTERNAL);
+
+        assert_eq!(
+            acc.append(b"12345678").unwrap_err().code,
+            ResultCode::TOOBIG
+        );
+        assert_eq!(acc.take_text().unwrap_err().code, ResultCode::TOOBIG);
+        assert_eq!(&*text, b"a\0b");
     }
 
     #[test]

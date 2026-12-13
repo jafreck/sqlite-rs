@@ -8,7 +8,8 @@ use std::sync::{Arc, Weak};
 
 use crate::malloc::{global_heap, Allocation, ConnectionMemory};
 use crate::printf::{
-    format_callback_values, sqlite3_snprintf, PrintfArg, PrintfContext, SQLITE_PRINT_BUF_SIZE,
+    format_callback_values, sqlite3_snprintf, FormattedString, PrintfArg, PrintfContext,
+    StringStorage, SQLITE_PRINT_BUF_SIZE,
 };
 use crate::rowset::RowSet;
 use crate::sqliteint::{
@@ -181,12 +182,22 @@ pub enum ByteSource<'a> {
     },
 }
 
-impl ByteSource<'_> {
+enum ByteInput<'a> {
+    Standard(ByteSource<'a>),
+    OwnedExternal {
+        destructor: FuncDestructor,
+        bytes: Vec<u8>,
+    },
+}
+
+impl ByteInput<'_> {
     fn bytes(&self) -> &[u8] {
         match self {
-            Self::Transient(bytes) | Self::External { bytes, .. } => bytes,
-            Self::Static(bytes) => bytes,
-            Self::Owned(bytes) => bytes,
+            Self::Standard(ByteSource::Transient(bytes) | ByteSource::External { bytes, .. }) => {
+                bytes
+            }
+            Self::Standard(ByteSource::Static(bytes)) => bytes,
+            Self::Standard(ByteSource::Owned(bytes)) | Self::OwnedExternal { bytes, .. } => bytes,
         }
     }
 }
@@ -203,10 +214,38 @@ enum Storage<'a> {
     Borrowed(&'a [u8]),
     Static(&'static [u8]),
     External {
-        bytes: &'a [u8],
-        class: TypeId,
         _destructor: FuncDestructor,
+        bytes: ExternalBytes<'a>,
     },
+}
+
+enum ExternalBytes<'a> {
+    Borrowed { bytes: &'a [u8], class: TypeId },
+    Owned(Vec<u8>),
+    Shared(Arc<CellBuffer>),
+}
+
+impl<'a> ExternalBytes<'a> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed { bytes, .. } => bytes,
+            Self::Owned(bytes) => bytes,
+            Self::Shared(buffer) => buffer,
+        }
+    }
+
+    // Share only the payload, not the owning cell's destructor.
+    fn share(&mut self) -> Storage<'a> {
+        match self {
+            Self::Borrowed { bytes, .. } => Storage::Borrowed(bytes),
+            Self::Owned(bytes) => {
+                let buffer = Arc::new(CellBuffer::Adopted(std::mem::take(bytes)));
+                *self = Self::Shared(Arc::clone(&buffer));
+                Storage::Shared(buffer)
+            }
+            Self::Shared(buffer) => Storage::Shared(Arc::clone(buffer)),
+        }
+    }
 }
 
 enum CellBuffer {
@@ -235,10 +274,12 @@ impl CellBuffer {
         if size > self.capacity() {
             if preserve {
                 if let Self::Allocated(allocation, _) = self {
-                    return match &connection.memory {
-                        Some(memory) => memory.grow(allocation, size),
-                        None => global_heap().reallocate(allocation, size),
-                    };
+                    if let Some(memory) = &connection.memory {
+                        return memory.grow(allocation, size);
+                    }
+                    if !allocation.is_lookaside() {
+                        return global_heap().reallocate(allocation, size);
+                    }
                 }
             } else {
                 *self = Self::new();
@@ -704,10 +745,22 @@ impl<'a> Mem<'a> {
                 }
                 let bytes = match self.storage {
                     Storage::Owned => self.buffer.into_vec(self.len),
-                    Storage::Shared(buffer) => match Arc::try_unwrap(buffer) {
+                    Storage::Shared(buffer)
+                    | Storage::External {
+                        bytes: ExternalBytes::Shared(buffer),
+                        ..
+                    } => match Arc::try_unwrap(buffer) {
                         Ok(buffer) => buffer.into_vec(self.len),
                         Err(buffer) => copy_bytes(&buffer[..self.len]),
                     },
+                    Storage::External {
+                        _destructor: destructor,
+                        bytes: ExternalBytes::Owned(mut bytes),
+                    } => {
+                        drop(destructor);
+                        bytes.truncate(self.len);
+                        Ok(bytes)
+                    }
                     _ => copy_bytes(self.bytes()),
                 }
                 .inspect_err(|_| self.connection.record_oom())?;
@@ -802,8 +855,8 @@ impl<'a> Mem<'a> {
         match &self.storage {
             Storage::Owned => &self.buffer,
             Storage::Shared(buffer) => buffer,
-            Storage::Borrowed(bytes) | Storage::External { bytes, .. } => bytes,
-            Storage::Static(bytes) => bytes,
+            Storage::Borrowed(bytes) | Storage::Static(bytes) => bytes,
+            Storage::External { bytes, .. } => bytes.as_slice(),
         }
     }
 
@@ -934,8 +987,8 @@ impl<'a> Mem<'a> {
             self.buffer.clear();
             let bytes: &[u8] = match &storage {
                 Storage::Shared(buffer) => buffer,
-                Storage::Borrowed(bytes) | Storage::External { bytes, .. } => bytes,
-                Storage::Static(bytes) => bytes,
+                Storage::Borrowed(bytes) | Storage::Static(bytes) => bytes,
+                Storage::External { bytes, .. } => bytes.as_slice(),
                 Storage::Owned => unreachable!(),
             };
             self.buffer.extend_from_slice(&bytes[..keep]);
@@ -1054,7 +1107,7 @@ impl<'a> Mem<'a> {
         keep_bom: bool,
     ) -> DbResult<()> {
         self.set_bytes(
-            source,
+            source.map(ByteInput::Standard),
             length,
             encoding,
             keep_bom,
@@ -1065,7 +1118,7 @@ impl<'a> Mem<'a> {
 
     pub fn set_text(&mut self, source: Option<ByteSource<'a>>, length: ByteLength) -> DbResult<()> {
         self.set_bytes(
-            source,
+            source.map(ByteInput::Standard),
             length,
             Some(Encoding::Utf8),
             false,
@@ -1074,9 +1127,51 @@ impl<'a> Mem<'a> {
         )
     }
 
+    /// Move a formatted result into the cell as UTF-8 TEXT without copying
+    /// its bytes or transferring them to the cell's allocator.
+    pub fn adopt_formatted_text(&mut self, text: FormattedString) -> DbResult<()> {
+        let len = text.len();
+        if len > self.connection.length_limit() {
+            drop(text);
+            self.set_null();
+            return Err(too_big());
+        }
+        self.reset();
+        self.buffer = match text.into_storage() {
+            StringStorage::Base(bytes) if bytes.is_empty() => {
+                self.storage = Storage::Static(b"\0");
+                CellBuffer::new()
+            }
+            StringStorage::Base(bytes) => CellBuffer::Adopted(bytes),
+            StringStorage::Allocated(allocation) => CellBuffer::Allocated(allocation, len + 1),
+        };
+        self.finish_byte_set(len, Some(Encoding::Utf8), true, false)
+    }
+
+    /// Install owned text or BLOB bytes with the same length and BOM rules as
+    /// [`Self::set_str`]. The destructor follows the owning cell on moves and
+    /// runs when the input is rejected or the cell releases or detaches it.
+    pub fn set_owned_bytes_with_destructor(
+        &mut self,
+        bytes: Vec<u8>,
+        length: ByteLength,
+        encoding: Option<Encoding>,
+        keep_bom: bool,
+        destructor: FuncDestructor,
+    ) -> DbResult<()> {
+        self.set_bytes(
+            Some(ByteInput::OwnedExternal { destructor, bytes }),
+            length,
+            encoding,
+            keep_bom,
+            false,
+            self.connection.length_limit(),
+        )
+    }
+
     fn set_bytes(
         &mut self,
-        source: Option<ByteSource<'a>>,
+        source: Option<ByteInput<'a>>,
         length: ByteLength,
         encoding: Option<Encoding>,
         keep_bom: bool,
@@ -1124,7 +1219,7 @@ impl<'a> Mem<'a> {
             ));
         }
         match source {
-            ByteSource::Transient(bytes) => {
+            ByteInput::Standard(ByteSource::Transient(bytes)) => {
                 let padding = if terminated || text_fast_path {
                     terminator_len(enc, len)
                 } else {
@@ -1132,24 +1227,30 @@ impl<'a> Mem<'a> {
                 };
                 self.copy_transient_bytes(&bytes[..len], padding)?;
             }
-            ByteSource::Owned(bytes) => {
+            ByteInput::Standard(ByteSource::Owned(bytes)) => {
                 self.reset();
                 self.buffer = CellBuffer::Adopted(bytes);
             }
-            ByteSource::Static(bytes) => {
+            ByteInput::Standard(ByteSource::Static(bytes)) => {
                 self.reset();
                 self.storage = Storage::Static(bytes);
             }
-            ByteSource::External {
+            ByteInput::Standard(ByteSource::External {
                 bytes,
                 class,
                 destructor,
-            } => {
+            }) => {
                 self.reset();
                 self.storage = Storage::External {
-                    bytes,
-                    class,
                     _destructor: destructor,
+                    bytes: ExternalBytes::Borrowed { bytes, class },
+                };
+            }
+            ByteInput::OwnedExternal { destructor, bytes } => {
+                self.reset();
+                self.storage = Storage::External {
+                    _destructor: destructor,
+                    bytes: ExternalBytes::Owned(bytes),
                 };
             }
         }
@@ -1190,7 +1291,13 @@ impl<'a> Mem<'a> {
 
     pub fn is_of_class(&self, expected: TypeId) -> bool {
         (self.text || self.blob)
-            && matches!(self.storage, Storage::External { class, .. } if class == expected)
+            && matches!(
+                self.storage,
+                Storage::External {
+                    bytes: ExternalBytes::Borrowed { class, .. },
+                    ..
+                } if class == expected
+            )
     }
 
     pub fn handle_bom(&mut self) -> DbResult<()> {
@@ -1375,14 +1482,12 @@ impl<'a> Mem<'a> {
                 let buffer = std::mem::replace(&mut from.buffer, CellBuffer::new());
                 from.storage = Storage::Shared(Arc::new(buffer));
             }
-            self.storage = match &from.storage {
+            self.storage = match &mut from.storage {
                 Storage::Owned => Storage::Owned,
                 Storage::Shared(buffer) => Storage::Shared(Arc::clone(buffer)),
                 Storage::Static(bytes) => Storage::Static(bytes),
-                // The slice already outlives both cells; the destructor stays with its owner.
-                Storage::Borrowed(bytes) | Storage::External { bytes, .. } => {
-                    Storage::Borrowed(bytes)
-                }
+                Storage::Borrowed(bytes) => Storage::Borrowed(bytes),
+                Storage::External { bytes, .. } => bytes.share(),
             };
         }
         Ok(())
@@ -1982,7 +2087,7 @@ impl<'a, 'value> CallbackContext<'a, 'value, '_> {
         }
         let fallback = if error.code == ResultCode::TOOBIG {
             match self.out.set_bytes(
-                Some(ByteSource::Static(TOO_BIG_MESSAGE)),
+                Some(ByteInput::Standard(ByteSource::Static(TOO_BIG_MESSAGE))),
                 ByteLength::NulTerminated,
                 Some(Encoding::Utf8),
                 false,
@@ -2947,9 +3052,10 @@ fn value_from_function(
 mod tests {
     use super::*;
     use crate::malloc::{DbMemory, Heap, GLOBAL_HEAP_TEST};
+    use crate::printf::sqlite3_str_accum_init_with_allocator;
     use crate::sqliteint::{
         ArgumentAuxDataStore, ExprOrigin, FunctionStep, KeyCollation, KeyField,
-        StatementAuxDataStore, WindowCallbacks,
+        StatementAuxDataStore, StrAccum, WindowCallbacks,
     };
     use crate::status::SQLITE_STATUS_MEMORY_USED;
     use std::cell::Cell as Count;
@@ -3434,6 +3540,134 @@ mod tests {
         drop(copy);
         assert_eq!(count.load(Ordering::Relaxed), 2);
         mem.set_int64(5);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn formatted_text_keeps_its_lookaside_slot_until_the_cell_grows() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let heap = Heap::new(true);
+        let mut db = DbMemory::new(heap.clone(), Arc::default());
+        db.configure_lookaside(64, 2).unwrap();
+        let backing = heap.status().value(SQLITE_STATUS_MEMORY_USED);
+        heap.hard_heap_limit(backing);
+        let text = {
+            let mut allocator = db.allocator();
+            let mut acc = sqlite3_str_accum_init_with_allocator(None, 8, 0, &mut allocator);
+            acc.append(b"a\0\xff").unwrap();
+            let text = acc.take_text().unwrap().unwrap();
+            assert!(!acc.is_malloced());
+            acc.append(b"next").unwrap();
+            assert_eq!(acc.text(), b"next");
+            text
+        };
+        assert_eq!(db.lookaside_status(false), (1, 2));
+        let mut mem = Mem::default();
+        mem.set_int64(42);
+        mem.adopt_formatted_text(text).unwrap();
+        assert_eq!(
+            mem.value_ref().unwrap(),
+            ValueRef::Text(b"a\0\xff", Encoding::Utf8)
+        );
+        assert_eq!(
+            mem.terminated_text(Encoding::Utf8).unwrap(),
+            Some(&b"a\0\xff\0"[..])
+        );
+        assert_eq!(db.lookaside_status(false).0, 1);
+        assert_eq!(heap.status().value(SQLITE_STATUS_MEMORY_USED), backing);
+
+        mem.grow(128, true).unwrap();
+        assert_eq!(
+            mem.terminated_text(Encoding::Utf8).unwrap(),
+            Some(&b"a\0\xff\0"[..])
+        );
+        assert_eq!(db.lookaside_status(false).0, 0);
+    }
+
+    #[test]
+    fn formatted_text_adoption_distinguishes_empty_text_from_an_oversize_result() {
+        let limit = ValueLengthLimit::new(0);
+        let mut mem =
+            Mem::with_connection_length_limit(ValueSettings::default(), Encoding::Utf8, limit);
+        mem.adopt_formatted_text(StrAccum::new(4, 0).finish().unwrap().bytes)
+            .unwrap();
+        assert_eq!(
+            mem.value_ref().unwrap(),
+            ValueRef::Text(b"", Encoding::Utf8)
+        );
+        assert_eq!(
+            mem.terminated_text(Encoding::Utf8).unwrap(),
+            Some(&b"\0"[..])
+        );
+
+        let mut acc = StrAccum::from_buffer(vec![0; 4], 4, 0);
+        acc.append(b"a").unwrap();
+        let error = mem
+            .adopt_formatted_text(acc.take_text().unwrap().unwrap())
+            .unwrap_err();
+        assert_eq!(error.code, ResultCode::TOOBIG);
+        assert!(mem.is_null());
+    }
+
+    #[test]
+    fn owned_byte_destructor_moves_with_the_cell_but_is_not_shared() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut source = Mem::default();
+        source
+            .set_owned_bytes_with_destructor(
+                b"a\0b!".to_vec(),
+                ByteLength::Exact(3),
+                None,
+                false,
+                FuncDestructor::new({
+                    let dropped = Arc::clone(&dropped);
+                    move || {
+                        dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+            )
+            .unwrap();
+        let mut alias = Mem::default();
+        alias.copy_shared_from(&mut source).unwrap();
+        assert!(std::ptr::eq(source.bytes(), alias.bytes()));
+        let mut moved = Mem::default();
+        moved.move_from(&mut source);
+        drop(source);
+        moved.soft_null();
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+
+        moved.release();
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(alias.into_value().unwrap(), Value::Blob(b"a\0b".to_vec()));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn owned_byte_destructors_run_in_set_str_error_order() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let destructor = |expected| {
+            let count = Arc::clone(&count);
+            FuncDestructor::new(move || assert_eq!(count.fetch_add(1, Ordering::Relaxed), expected))
+        };
+        let mut mem = Mem::new(ValueSettings {
+            length_limit: 2,
+            ..ValueSettings::default()
+        });
+        let mut set_text = |bytes, length, expected| {
+            mem.set_owned_bytes_with_destructor(
+                bytes,
+                length,
+                Some(Encoding::Utf8),
+                false,
+                destructor(expected),
+            )
+        };
+        set_text(b"ok\0".to_vec(), ByteLength::NulTerminated, 2).unwrap();
+        let error = set_text(b"xy".to_vec(), ByteLength::NulTerminated, 0).unwrap_err();
+        assert_eq!(error.code, ResultCode::MISUSE);
+        let error = set_text(b"big".to_vec(), ByteLength::Exact(3), 1).unwrap_err();
+        assert_eq!(error.code, ResultCode::TOOBIG);
+        assert!(mem.is_null());
         assert_eq!(count.load(Ordering::Relaxed), 3);
     }
 
