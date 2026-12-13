@@ -677,6 +677,12 @@ impl<'a> Mem<'a> {
         })
     }
 
+    /// Borrow existing text bytes and their encoding without conversion or allocation.
+    /// This includes text cached alongside a numeric representation.
+    pub fn cached_text(&self) -> Option<(&[u8], Encoding)> {
+        (matches!(self.cell, Cell::Sql) && self.text).then(|| (self.bytes(), self.encoding))
+    }
+
     /// Materialize the SQL value without cell metadata such as subtype or text origin.
     pub fn into_value(self) -> DbResult<Value> {
         Ok(match self.cell {
@@ -2852,8 +2858,10 @@ mod tests {
             mem.value_ref().unwrap(),
             ValueRef::Text(&[0, 0xff], Encoding::Utf16Be)
         );
+        assert_eq!(mem.cached_text(), Some((&[0, 0xff][..], Encoding::Utf16Be)));
 
         mem.set_value(Value::ZeroBlob(u64::MAX));
+        assert_eq!(mem.cached_text(), None);
         assert_eq!(
             mem.value_ref().unwrap(),
             ValueRef::Blob {
@@ -2872,6 +2880,24 @@ mod tests {
             ResultCode::MISUSE
         );
         assert!(mem.rowset_mut().is_some());
+    }
+
+    #[test]
+    fn cached_text_borrows_existing_numeric_rendering() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let mut mem = Mem::default();
+        mem.set_int64(42);
+        assert_eq!(mem.cached_text(), None);
+
+        mem.value_text(Encoding::Utf16Be).unwrap();
+        assert_eq!(
+            mem.cached_text(),
+            Some((&[0, b'4', 0, b'2'][..], Encoding::Utf16Be))
+        );
+        assert_eq!(mem.value_ref().unwrap(), ValueRef::Integer(42));
+
+        mem.soft_null();
+        assert_eq!(mem.cached_text(), None);
     }
 
     #[test]
