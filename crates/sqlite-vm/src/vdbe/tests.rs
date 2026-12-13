@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    collections::VecDeque,
     num::NonZeroU16,
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
@@ -8,8 +9,8 @@ use std::{
 use core::malloc::{ConnectionMemory, DbMemory, Heap};
 use core::sqliteint::{
     ArgumentAuxData, BuiltinFunction, CollationComparator, DbMask, Encoding, FuncDef,
-    FunctionImplementation, InterruptFlag, KeyCollation, KeyField, KeyInfo, ResolvedCollation,
-    Schema, SortFlags, Value, VirtualTableId, OPFLAG_PERMUTE,
+    FunctionImplementation, FunctionValue, InterruptFlag, KeyCollation, KeyField, KeyInfo,
+    ResolvedCollation, Schema, SortFlags, Value, VirtualTableId, OPFLAG_PERMUTE,
 };
 use core::vdbemem::ValueSettings;
 
@@ -51,6 +52,8 @@ struct Host {
     errors: Vec<(Pc, DbError)>,
     schemas: [Schema; 3],
     schema_resets: Vec<DbId>,
+    internal_scalar_calls: Vec<(Vec<u8>, Vec<i64>)>,
+    internal_scalar_results: VecDeque<DbResult<Option<Value>>>,
     collation_lookups: Vec<(Vec<u8>, Encoding)>,
     abort_events: Vec<AbortEvent>,
     transaction_open: bool,
@@ -116,6 +119,21 @@ impl VmHost for Host {
 
     fn sorter_host(&mut self) -> DbResult<&mut dyn SorterHost> {
         Ok(self)
+    }
+
+    fn invoke_internal_scalar(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+    ) -> DbResult<Option<Value>> {
+        assert!(self.locked);
+        self.internal_scalar_calls.push((
+            function.name.to_vec(),
+            args.iter().map(|arg| arg.int_value()).collect(),
+        ));
+        self.internal_scalar_results
+            .pop_front()
+            .expect("unexpected internal scalar call")
     }
 
     fn finish_statement(&mut self, halt: HaltContext<'_>) -> HaltOutcome {
@@ -491,6 +509,134 @@ fn scalar_callbacks_borrow_only_their_own_collation() {
         ]
     );
     assert!(matches!(vm.step(&mut host).unwrap(), Step::Done));
+}
+
+#[test]
+fn internal_scalars_use_the_admitted_host_or_delegate_to_the_callback() {
+    use Opcode::*;
+    let mut build = builder(
+        ProgramLayout {
+            registers: 6,
+            result_columns: 4,
+            ..ProgramLayout::default()
+        },
+        &[
+            (Integer, 71, 5, 0),
+            (Integer, 23, 6, 0),
+            (Integer, -1, 2, 0),
+            (Function, 0, 5, 1),
+            (PureFunc, 0, 0, 2),
+            (Function, 0, 5, 3),
+            (Function, 0, 5, 4),
+            (ResultRow, 1, 4, 0),
+            (Halt, 0, 0, 0),
+        ],
+    );
+    build.metadata.lock_mask.set(DbId::MAIN);
+    let handled = FunctionImplementation::Scalar(Arc::new(|_, _| {
+        panic!("handled internal scalars must not call the registered callback");
+    }));
+    let fallback = FunctionImplementation::Scalar(Arc::new(|ctx, args| {
+        ctx.set_result(Value::Integer(args[0].int_value() - args[1].int_value()));
+    }));
+    for (pc, name, arity, flavor, implementation) in [
+        (
+            3,
+            &b"host_text"[..],
+            2,
+            BuiltinFunction::Internal,
+            handled.clone(),
+        ),
+        (4, &b"host_null"[..], 0, BuiltinFunction::Internal, handled),
+        (
+            5,
+            &b"fallback"[..],
+            2,
+            BuiltinFunction::Internal,
+            fallback.clone(),
+        ),
+        (
+            6,
+            &b"ordinary"[..],
+            2,
+            BuiltinFunction::Volatile {
+                needs_collation: false,
+            },
+            fallback,
+        ),
+    ] {
+        build.instruction_mut(Pc(pc)).unwrap().p4 = P4::Function(Arc::new(FuncDef::builtin(
+            Arc::from(name),
+            arity,
+            flavor,
+            implementation,
+        )));
+    }
+
+    let mut host = Host {
+        internal_scalar_results: [
+            Ok(Some(Value::Text {
+                bytes: vec![0, b'o', 0, b'k'],
+                encoding: Encoding::Utf16Be,
+            })),
+            Ok(Some(Value::Null)),
+            Ok(None),
+        ]
+        .into(),
+        ..Host::default()
+    };
+    let mut vm = VmState::new(Arc::new(build.finish().unwrap()), &host).unwrap();
+    let Step::Row(row) = vm.step(&mut host).unwrap() else {
+        panic!("expected scalar results");
+    };
+    assert_eq!(row[0].cached_text(), Some((&b"ok"[..], Encoding::Utf8)));
+    assert!(row[1].is_null());
+    assert_eq!(row[2].as_integer(), Some(48));
+    assert_eq!(row[3].as_integer(), Some(48));
+    assert_eq!(
+        host.internal_scalar_calls,
+        [
+            (b"host_text".to_vec(), vec![71, 23]),
+            (b"host_null".to_vec(), vec![]),
+            (b"fallback".to_vec(), vec![71, 23]),
+        ]
+    );
+    assert!(!host.locked);
+    assert!(matches!(vm.step(&mut host), Ok(Step::Done)));
+}
+
+#[test]
+fn internal_scalar_errors_abort_at_the_call() {
+    let mut build = builder(scalar_layout(), &[(Opcode::Function, 0, 0, 1)]);
+    build.metadata.lock_mask.set(DbId::MAIN);
+    build.instruction_mut(Pc(0)).unwrap().p4 = P4::Function(Arc::new(FuncDef::builtin(
+        Arc::from(&b"host_error"[..]),
+        0,
+        BuiltinFunction::Internal,
+        FunctionImplementation::Scalar(Arc::new(|_, _| panic!("must not fall back on error"))),
+    )));
+    let program = Arc::new(build.finish().unwrap());
+    let host_error = DbError::new(ResultCode::CONSTRAINT_TRIGGER, "internal scalar failed");
+    for (result, expected) in [
+        (Err(host_error.clone()), host_error),
+        (
+            Ok(Some(Value::ZeroBlob(128))),
+            DbError::new(ResultCode::TOOBIG, "string or blob too big"),
+        ),
+    ] {
+        let mut host = Host {
+            internal_scalar_results: [result].into(),
+            ..Host::default()
+        };
+        let mut vm = VmState::new(program.clone(), &host).unwrap();
+        *vm.register_mut(Register(1)).unwrap() = Mem::new(ValueSettings {
+            length_limit: 64,
+            ..ValueSettings::default()
+        });
+        assert_eq!(vm.step(&mut host).err(), Some(expected.clone()));
+        assert_eq!(host.errors, [(Pc(0), expected)]);
+        assert!(!host.locked);
+    }
 }
 
 #[test]

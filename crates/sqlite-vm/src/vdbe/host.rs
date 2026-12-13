@@ -3,8 +3,8 @@ use std::{borrow::Cow, num::NonZeroU32};
 use core::malloc::ConnectionMemory;
 use core::sqliteint::{
     BusyHandler, CheckpointMode, CheckpointOutcome, ConflictAction, DbError, DbId, DbMask,
-    DbResult, Encoding, FunctionContext, InterruptFlag, ResolvedCollation, ResultCode, SavepointOp,
-    Schema, Table, TableId, VirtualTableId,
+    DbResult, Encoding, FuncDef, FunctionContext, FunctionValue, InterruptFlag, ResolvedCollation,
+    ResultCode, SavepointOp, Schema, Table, TableId, Value, VirtualTableId,
 };
 use core::vdbemem::FunctionHost;
 use storage::btmutex::{BtreeGuard, BtreeId};
@@ -467,6 +467,16 @@ pub trait VmHost {
 
     fn function_context(&mut self) -> DbResult<&mut dyn FunctionContext> {
         Err(missing("function context"))
+    }
+
+    /// Invoke an internal scalar in the VM's current admission scope.
+    /// `Ok(None)` delegates to the registered callback; `Ok(Some(Value::Null))` returns SQL NULL.
+    fn invoke_internal_scalar(
+        &mut self,
+        _function: &FuncDef,
+        _args: &[FunctionValue<'_>],
+    ) -> DbResult<Option<Value>> {
+        Ok(None)
     }
 
     /// Lend the requested collation and any live function and VFS clock

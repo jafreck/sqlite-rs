@@ -6,7 +6,7 @@ use std::sync::Arc;
 use core::sqliteint::{
     ArgumentAuxDataStore, CheckpointMode, ConflictAction, CursorId, DbError, DbResult, Encoding,
     FuncDef, FunctionImplementation, NameFlags, Pc, Register, ResultCode, Value, VirtualTableId,
-    OPFLAG_NOCHNG, SQLITE_FUNC_NEEDCOLL, SQLITE_MAX_DB,
+    OPFLAG_NOCHNG, SQLITE_FUNC_INTERNAL, SQLITE_FUNC_NEEDCOLL, SQLITE_MAX_DB,
 };
 use core::util::get_varint32;
 use core::vdbemem::{DeterminismRequirement, FunctionHost, Mem, ScalarInvocation, ValueRef};
@@ -251,6 +251,35 @@ fn function_collation<'a>(
 fn scalar(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> DbResult<Flow> {
     let (function, argc) = op.scalar_call()?;
     let mask = op.p1.as_i32()? as u32;
+    if function.flags & SQLITE_FUNC_INTERNAL != 0
+        && matches!(function.implementation, FunctionImplementation::Scalar(_))
+    {
+        let handled = vm.with_function_frame(|frame, _, _, _| -> DbResult<bool> {
+            let (output, args) = callback_registers(frame.registers, op, argc as usize)?;
+            let mut views = Vec::new();
+            views.try_reserve_exact(args.len())?;
+            views.extend(args.iter().map(Mem::callback_value));
+            let Some(value) = host.invoke_internal_scalar(function, &views)? else {
+                return Ok(false);
+            };
+            output.call_scoped_callback(
+                |ctx, _| {
+                    ctx.set_result(value);
+                    Ok(())
+                },
+                &[],
+                None,
+                ScalarInvocation::default(),
+                None,
+                None,
+            )?;
+            Ok(true)
+        })?;
+        if handled {
+            return Ok(Flow::Next);
+        }
+    }
+
     let (collation, mut function_host, mut clock) =
         host.function_services(function_collation(vm, function)?)?;
     let flags = NameFlags(u32::from(op.p5));
