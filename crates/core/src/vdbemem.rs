@@ -1724,33 +1724,43 @@ impl<'a> Mem<'a> {
         Ok(())
     }
 
+    /// Coerces numeric TEXT, leaving unparseable text and other storage classes unchanged.
+    /// Decimal and exponent forms stay REAL unless `try_for_int` permits integer
+    /// affinity. A cached BLOB survives unless that extra integer conversion succeeds.
+    pub fn apply_numeric_affinity(&mut self, try_for_int: bool) -> DbResult<()> {
+        if !self.text || self.number.is_some() {
+            return Ok(());
+        }
+        let (real, rc) = self.real_value_rc()?;
+        if rc <= 0 || rc & 0x10 != 0 {
+            return Ok(());
+        }
+        let closest = real_to_i64(real);
+        let integer = if rc & 2 != 0 {
+            None
+        } else if real_same_as_int(real, closest) {
+            Some(closest)
+        } else if let IntegerParse::Exact(int) = self.parse_int() {
+            Some(int)
+        } else {
+            None
+        };
+        self.number = Some(integer.map_or(Number::Real(real), Number::Int));
+        if integer.is_none() && try_for_int {
+            self.integer_affinity(true);
+        }
+        // The input text need not be the canonical rendering of the number.
+        self.text = false;
+        Ok(())
+    }
+
     pub fn apply_affinity(&mut self, affinity: Affinity, encoding: Encoding) -> DbResult<()> {
         match affinity {
             Affinity::Numeric | Affinity::Integer | Affinity::Real | Affinity::FlexNum => {
                 match self.number {
                     Some(Number::Int(_)) => {}
                     Some(_) if affinity != Affinity::FlexNum => self.integer_affinity(false),
-                    None if self.text => {
-                        let (real, rc) = self.real_value_rc()?;
-                        if rc <= 0 || rc & 0x10 != 0 {
-                            return Ok(());
-                        }
-                        let closest = real_to_i64(real);
-                        let integer = if rc & 2 != 0 {
-                            None
-                        } else if real_same_as_int(real, closest) {
-                            Some(closest)
-                        } else if let IntegerParse::Exact(int) = self.parse_int() {
-                            Some(int)
-                        } else {
-                            None
-                        };
-                        self.number = Some(integer.map_or(Number::Real(real), Number::Int));
-                        if integer.is_none() {
-                            self.integer_affinity(true);
-                        }
-                        self.text = false;
-                    }
+                    None => self.apply_numeric_affinity(true)?,
                     _ => {}
                 }
             }
@@ -3389,6 +3399,57 @@ mod tests {
             assert_eq!(mem.int_value(), 42);
         }
         assert_eq!(Mem::default().as_integer(), None);
+    }
+
+    #[test]
+    fn numeric_affinity_preserves_real_syntax_without_extra_integer_conversion() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        for (text, without_try, with_try) in [
+            (
+                b"9007199254740993".as_slice(),
+                ValueRef::Integer(9_007_199_254_740_993),
+                ValueRef::Integer(9_007_199_254_740_993),
+            ),
+            (b"48.00", ValueRef::Real(48.0), ValueRef::Integer(48)),
+            (b"4.8e1", ValueRef::Real(48.0), ValueRef::Integer(48)),
+        ] {
+            for (try_for_int, expected) in [(false, without_try), (true, with_try)] {
+                let mut mem = Mem::from_value(
+                    Value::Text {
+                        bytes: text.to_vec(),
+                        encoding: Encoding::Utf8,
+                    },
+                    ValueSettings::default(),
+                );
+                mem.apply_numeric_affinity(try_for_int).unwrap();
+                assert_eq!(mem.value_ref().unwrap(), expected);
+                assert_eq!(mem.cached_text(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_affinity_keeps_cached_blob_unless_real_is_promoted_to_integer() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let integer = b"+0042".as_slice();
+        let decimal = b"+0042.0".as_slice();
+        let fractional = b"+0042.5".as_slice();
+        for (text, try_for_int, expected, expected_blob) in [
+            (integer, true, ValueRef::Integer(42), integer),
+            (decimal, false, ValueRef::Real(42.0), decimal),
+            (decimal, true, ValueRef::Integer(42), b"42"),
+            (fractional, true, ValueRef::Real(42.5), fractional),
+        ] {
+            let mut mem = blob(text);
+            mem.apply_numeric_affinity(try_for_int).unwrap();
+            assert!(matches!(mem.value_ref().unwrap(), ValueRef::Blob { .. }));
+            assert_eq!(mem.value_text(Encoding::Utf8).unwrap(), Some(text));
+
+            mem.apply_numeric_affinity(try_for_int).unwrap();
+            assert_eq!(mem.value_ref().unwrap(), expected);
+            assert_eq!(mem.cached_text(), None);
+            assert_eq!(mem.value_blob().unwrap(), Some(expected_blob));
+        }
     }
 
     #[test]
