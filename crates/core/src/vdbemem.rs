@@ -199,6 +199,7 @@ pub enum ByteLength {
 
 enum Storage<'a> {
     Owned,
+    Shared(Arc<CellBuffer>),
     Borrowed(&'a [u8]),
     Static(&'static [u8]),
     External {
@@ -356,6 +357,7 @@ impl Pointer {
 
 enum Cell {
     Null,
+    ClearedNull,
     NoChange,
     Sql,
     Pointer(Pointer),
@@ -376,8 +378,24 @@ impl PartialEq for TextOrigin {
 
 impl Eq for TextOrigin {}
 
+/// The stored SQL value without coercion or materialization of an implicit zero tail.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ValueRef<'a> {
+    Null,
+    NoChange,
+    Integer(i64),
+    IntReal(i64),
+    Real(f64),
+    Text(&'a [u8], Encoding),
+    Blob {
+        prefix: &'a [u8],
+        zero_tail: u64,
+        encoding: Encoding,
+    },
+}
+
 /// Unlike `Value`, a VM cell can cache a second representation and retain an
-/// allocation for its next value. Borrowed payloads cannot outlive their source.
+/// allocation for its next value. Borrowed payloads cannot outlive their backing data.
 pub struct Mem<'a> {
     cell: Cell,
     number: Option<Number>,
@@ -601,7 +619,7 @@ impl<'a> Mem<'a> {
 
     pub fn from_value(value: Value, settings: ValueSettings) -> Self {
         let mut mem = Self::new(settings);
-        mem.put_value(value);
+        mem.set_value(value);
         mem
     }
 
@@ -611,13 +629,14 @@ impl<'a> Mem<'a> {
         mem
     }
 
-    fn put_value(&mut self, value: Value) {
+    /// Replace the cell value without changing its connection settings.
+    pub fn set_value(&mut self, value: Value) {
         self.reset();
         match value {
             Value::Null => {}
             Value::NoChange => self.set_no_change(),
             Value::Integer(value) => self.set_int64(value),
-            Value::IntReal(value) => self.set_number(Number::IntReal(value)),
+            Value::IntReal(value) => self.set_int_real(value),
             Value::Real(value) => self.set_double(value),
             Value::Text { bytes, encoding } => {
                 self.install_owned(bytes, true, encoding, None);
@@ -640,6 +659,28 @@ impl<'a> Mem<'a> {
         self.zero_tail = tail;
     }
 
+    /// Borrow the value's existing representation. Pointer values appear as SQL NULL.
+    pub fn value_ref(&self) -> DbResult<ValueRef<'_>> {
+        Ok(match self.cell {
+            Cell::Null | Cell::ClearedNull | Cell::Pointer(_) => ValueRef::Null,
+            Cell::NoChange => ValueRef::NoChange,
+            Cell::Sql => match self.number {
+                Some(Number::Int(value)) => ValueRef::Integer(value),
+                Some(Number::IntReal(value)) => ValueRef::IntReal(value),
+                Some(Number::Real(value)) => ValueRef::Real(value),
+                None if self.text => ValueRef::Text(self.bytes(), self.encoding),
+                None => ValueRef::Blob {
+                    prefix: self.bytes(),
+                    zero_tail: self.zero_tail.unwrap_or(0),
+                    encoding: self.encoding,
+                },
+            },
+            Cell::RowSet(_) | Cell::Aggregate(_) => {
+                return Err(error(ResultCode::MISUSE, "VM resource is not a SQL value"));
+            }
+        })
+    }
+
     /// Materialize the SQL value without cell metadata such as subtype or text origin.
     pub fn into_value(self) -> DbResult<Value> {
         Ok(match self.cell {
@@ -651,10 +692,13 @@ impl<'a> Mem<'a> {
                         Number::Real(value) => Value::Real(value),
                     });
                 }
-                let bytes = if matches!(self.storage, Storage::Owned) {
-                    self.buffer.into_vec(self.len)
-                } else {
-                    copy_bytes(self.bytes())
+                let bytes = match self.storage {
+                    Storage::Owned => self.buffer.into_vec(self.len),
+                    Storage::Shared(buffer) => match Arc::try_unwrap(buffer) {
+                        Ok(buffer) => buffer.into_vec(self.len),
+                        Err(buffer) => copy_bytes(&buffer[..self.len]),
+                    },
+                    _ => copy_bytes(self.bytes()),
                 }
                 .inspect_err(|_| self.connection.record_oom())?;
                 if self.text {
@@ -675,7 +719,7 @@ impl<'a> Mem<'a> {
                     Value::Blob(bytes)
                 }
             }
-            Cell::Null | Cell::Pointer(_) => Value::Null,
+            Cell::Null | Cell::ClearedNull | Cell::Pointer(_) => Value::Null,
             Cell::NoChange => Value::NoChange,
             Cell::RowSet(_) | Cell::Aggregate(_) => {
                 return Err(error(ResultCode::MISUSE, "VM resource is not a SQL value"));
@@ -687,6 +731,10 @@ impl<'a> Mem<'a> {
         self.encoding
     }
 
+    pub fn length_limit(&self) -> usize {
+        self.connection.length_limit()
+    }
+
     pub fn subtype(&self) -> Option<u8> {
         self.subtype
     }
@@ -696,7 +744,20 @@ impl<'a> Mem<'a> {
     }
 
     pub fn is_null(&self) -> bool {
-        matches!(self.cell, Cell::Null | Cell::NoChange | Cell::Pointer(_))
+        matches!(
+            self.cell,
+            Cell::Null | Cell::ClearedNull | Cell::NoChange | Cell::Pointer(_)
+        )
+    }
+
+    pub fn is_cleared_null(&self) -> bool {
+        matches!(self.cell, Cell::ClearedNull)
+    }
+
+    /// Set a NULL that does not compare equal to other NULLs under SQLITE_NULLEQ.
+    pub fn set_cleared_null(&mut self) {
+        self.set_null();
+        self.cell = Cell::ClearedNull;
     }
 
     pub fn is_no_change(&self) -> bool {
@@ -721,8 +782,9 @@ impl<'a> Mem<'a> {
     }
 
     fn data(&self) -> &[u8] {
-        match self.storage {
+        match &self.storage {
             Storage::Owned => &self.buffer,
+            Storage::Shared(buffer) => buffer,
             Storage::Borrowed(bytes) | Storage::External { bytes, .. } => bytes,
             Storage::Static(bytes) => bytes,
         }
@@ -734,17 +796,25 @@ impl<'a> Mem<'a> {
 
     pub fn set_null(&mut self) {
         self.cell = Cell::Null;
+        self.soft_null();
         self.storage = Storage::Owned;
         self.buffer.clear();
+        self.subtype = None;
+        self.from_bind = false;
+    }
+
+    /// Make the SQL value NULL without releasing its backing storage.
+    pub fn soft_null(&mut self) {
+        if !self.is_null() {
+            self.cell = Cell::Null;
+        }
         self.len = 0;
         self.number = None;
         self.text = false;
         self.blob = false;
         self.zero_tail = None;
         self.terminated = false;
-        self.subtype = None;
         self.text_origin = None;
-        self.from_bind = false;
     }
 
     fn reset(&mut self) {
@@ -759,7 +829,7 @@ impl<'a> Mem<'a> {
         ) || matches!(self.storage, Storage::External { .. })
         {
             self.reset();
-        } else if self.buffer.capacity() != 0 {
+        } else if self.buffer.capacity() != 0 || matches!(self.storage, Storage::Shared(_)) {
             let number = self.number;
             let subtype = self.subtype;
             let from_bind = self.from_bind;
@@ -774,7 +844,9 @@ impl<'a> Mem<'a> {
     }
 
     pub fn release_malloc(&mut self) {
-        if matches!(self.storage, Storage::Owned) && self.buffer.capacity() != 0 {
+        if matches!(self.storage, Storage::Shared(_))
+            || (matches!(self.storage, Storage::Owned) && self.buffer.capacity() != 0)
+        {
             self.release();
         }
     }
@@ -801,9 +873,10 @@ impl<'a> Mem<'a> {
         if !matches!(self.storage, Storage::Owned) {
             let storage = std::mem::replace(&mut self.storage, Storage::Owned);
             self.buffer.clear();
-            let bytes = match &storage {
-                Storage::Borrowed(bytes) | Storage::External { bytes, .. } => *bytes,
-                Storage::Static(bytes) => *bytes,
+            let bytes: &[u8] = match &storage {
+                Storage::Shared(buffer) => buffer,
+                Storage::Borrowed(bytes) | Storage::External { bytes, .. } => bytes,
+                Storage::Static(bytes) => bytes,
                 Storage::Owned => unreachable!(),
             };
             self.buffer.extend_from_slice(&bytes[..keep]);
@@ -1142,6 +1215,10 @@ impl<'a> Mem<'a> {
         self.set_number(Number::Int(value));
     }
 
+    pub fn set_int_real(&mut self, value: i64) {
+        self.set_number(Number::IntReal(value));
+    }
+
     pub fn set_double(&mut self, value: f64) {
         if value.is_nan() {
             self.set_null();
@@ -1217,10 +1294,33 @@ impl<'a> Mem<'a> {
         Ok(())
     }
 
+    /// Copy a register without borrowing it or duplicating its byte payload.
+    /// Owned bytes are shared until a register needs to modify them.
+    pub fn copy_shared_from(&mut self, from: &mut Self) -> DbResult<()> {
+        self.copy_metadata(from)?;
+        if self.text || self.blob {
+            if matches!(from.storage, Storage::Owned) && !from.buffer.is_empty() {
+                let buffer = std::mem::replace(&mut from.buffer, CellBuffer::new());
+                from.storage = Storage::Shared(Arc::new(buffer));
+            }
+            self.storage = match &from.storage {
+                Storage::Owned => Storage::Owned,
+                Storage::Shared(buffer) => Storage::Shared(Arc::clone(buffer)),
+                Storage::Static(bytes) => Storage::Static(bytes),
+                // The slice already outlives both cells; the destructor stays with its owner.
+                Storage::Borrowed(bytes) | Storage::External { bytes, .. } => {
+                    Storage::Borrowed(bytes)
+                }
+            };
+        }
+        Ok(())
+    }
+
     fn copy_metadata(&mut self, from: &Mem<'_>) -> DbResult<()> {
         self.set_null();
         self.cell = match &from.cell {
             Cell::Null => Cell::Null,
+            Cell::ClearedNull => Cell::ClearedNull,
             Cell::NoChange => Cell::NoChange,
             Cell::Sql => Cell::Sql,
             Cell::Pointer(pointer) => Cell::Pointer(pointer.borrow()),
@@ -1766,7 +1866,7 @@ impl<'a, 'value> CallbackContext<'a, 'value, '_> {
     }
 
     fn publish_owned_result(&mut self, value: Value) -> bool {
-        self.out.put_value(value);
+        self.out.set_value(value);
         if let Err(error) = self.normalize_result() {
             self.result_setter_failed(error);
             return false;
@@ -2189,7 +2289,7 @@ impl Mem<'_> {
         let mut empty = None;
         let state = match &mut self.cell {
             Cell::Aggregate(aggregate) => &mut aggregate.state,
-            Cell::Null => &mut empty,
+            Cell::Null | Cell::ClearedNull => &mut empty,
             _ => return Err(error(ResultCode::MISUSE, "aggregate accumulator required")),
         };
         if self.connection.memory.is_some() && out.connection.memory.is_none() {
@@ -2560,7 +2660,7 @@ fn stat4_expr(
             return Ok(None);
         };
         let mut mem = Mem::from_environment(env);
-        mem.put_value(value);
+        mem.set_value(value);
         mem.mark_from_bind();
         mem.apply_affinity(affinity, encoding)?;
         return Ok(Some(mem));
@@ -2637,6 +2737,156 @@ mod tests {
         )
         .unwrap();
         mem
+    }
+
+    #[test]
+    fn value_ref_reads_the_stored_type_and_logical_bytes_without_conversion() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let mut mem = Mem::default();
+        mem.set_int_real(i64::MAX);
+        mem.value_text(Encoding::Utf8).unwrap();
+        assert_eq!(mem.value_ref().unwrap(), ValueRef::IntReal(i64::MAX));
+
+        mem.set_str(
+            Some(ByteSource::Static(&[0, 0xff, 0, 0])),
+            ByteLength::NulTerminated,
+            Some(Encoding::Utf16Be),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            mem.value_ref().unwrap(),
+            ValueRef::Text(&[0, 0xff], Encoding::Utf16Be)
+        );
+
+        mem.set_value(Value::ZeroBlob(u64::MAX));
+        assert_eq!(
+            mem.value_ref().unwrap(),
+            ValueRef::Blob {
+                prefix: &[],
+                zero_tail: u64::MAX,
+                encoding: Encoding::Utf8,
+            }
+        );
+        mem.set_no_change();
+        assert_eq!(mem.value_ref().unwrap(), ValueRef::NoChange);
+        mem.set_rowset();
+        assert_eq!(mem.value_ref().unwrap_err().code, ResultCode::MISUSE);
+        let mut copy = Mem::default();
+        assert_eq!(
+            copy.copy_shared_from(&mut mem).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert!(mem.rowset_mut().is_some());
+    }
+
+    #[test]
+    fn cleared_null_survives_cell_copies_but_not_value_replacement() {
+        let mut source = Mem::default();
+        source.set_cleared_null();
+        source.soft_null();
+        assert!(source.is_null());
+        assert_eq!(source.value_ref().unwrap(), ValueRef::Null);
+
+        let mut copy = Mem::default();
+        copy.copy_shared_from(&mut source).unwrap();
+        assert!(copy.is_cleared_null());
+        copy.set_int_real(7);
+        assert!(!copy.is_cleared_null());
+        assert_eq!(copy.value_ref().unwrap(), ValueRef::IntReal(7));
+
+        copy.copy_from(&source).unwrap();
+        assert!(copy.is_cleared_null());
+        copy.set_value(Value::Null);
+        assert!(!copy.is_cleared_null());
+        assert_eq!(copy.into_value().unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn shared_blob_copy_preserves_lazy_tail_and_detaches_on_write() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let mut source = Mem::from_bound_value(
+            Value::BlobWithZeros {
+                prefix: b"a\0".to_vec(),
+                tail: 3,
+            },
+            ValueSettings::default(),
+        );
+        source.set_subtype(Some(42));
+        source.change_encoding(Encoding::Utf16Le).unwrap();
+        let limit = ValueLengthLimit::new(4);
+        let mut copy = Mem::with_connection_length_limit(
+            ValueSettings::default(),
+            Encoding::Utf16Be,
+            limit.clone(),
+        );
+        copy.copy_shared_from(&mut source).unwrap();
+        assert!(std::ptr::eq(source.bytes(), copy.bytes()));
+        assert_eq!(
+            copy.value_ref().unwrap(),
+            ValueRef::Blob {
+                prefix: b"a\0",
+                zero_tail: 3,
+                encoding: Encoding::Utf16Le,
+            }
+        );
+        assert_eq!(copy.subtype(), Some(42));
+        assert!(copy.is_from_bind());
+        assert!(copy.too_big());
+        limit.set(5);
+        assert!(!copy.too_big());
+
+        let mut alias = Mem::default();
+        alias.copy_shared_from(&mut copy).unwrap();
+        copy.expand_blob().unwrap();
+        assert_eq!(copy.value_blob().unwrap(), Some(b"a\0\0\0\0".as_slice()));
+        assert_eq!(source.value_ref().unwrap(), alias.value_ref().unwrap());
+        source.set_null();
+        assert_eq!(
+            alias.into_value().unwrap(),
+            Value::BlobWithZeros {
+                prefix: b"a\0".to_vec(),
+                tail: 3,
+            }
+        );
+
+        copy.set_value(Value::Integer(10));
+        assert_eq!(copy.length_limit(), 5);
+        assert_eq!(copy.connection.connection_encoding(), Encoding::Utf16Be);
+    }
+
+    #[test]
+    fn soft_null_hides_external_bytes_without_running_the_destructor() {
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let mut source = Mem::default();
+        source
+            .set_text(
+                Some(ByteSource::External {
+                    bytes: b"payload",
+                    class: TypeId::of::<u32>(),
+                    destructor: FuncDestructor::new({
+                        let destroyed = Arc::clone(&destroyed);
+                        move || {
+                            destroyed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }),
+                }),
+                ByteLength::Exact(7),
+            )
+            .unwrap();
+        let mut alias = Mem::default();
+        alias.copy_shared_from(&mut source).unwrap();
+        source.soft_null();
+        assert_eq!(source.value_ref().unwrap(), ValueRef::Null);
+        assert_eq!(source.value_blob().unwrap(), None);
+        assert_eq!(
+            alias.value_ref().unwrap(),
+            ValueRef::Text(b"payload", Encoding::Utf8)
+        );
+        drop(alias);
+        assert_eq!(destroyed.load(Ordering::Relaxed), 0);
+        source.set_value(Value::Null);
+        assert_eq!(destroyed.load(Ordering::Relaxed), 1);
     }
 
     #[test]
