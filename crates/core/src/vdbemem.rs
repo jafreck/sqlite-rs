@@ -13,11 +13,12 @@ use crate::printf::{
 };
 use crate::rowset::RowSet;
 use crate::sqliteint::{
-    aggregate_step_required, function_host_unavailable, sql_extension_loading_denied, Affinity,
-    ArgumentAuxData, DbError, DbResult, Encoding, Expr, ExprArguments, ExprLiteral, ExprOp,
-    FuncDef, FuncDestructor, FunctionContext, FunctionFinal, FunctionImplementation, IntegerParse,
-    KeyInfo, ResolvedCollation, ResultCode, StatementAuxData, Value, VariableNumber,
-    SQLITE_FUNC_CONSTANT, SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_RUNONLY, SQLITE_FUNC_SLOCHNG,
+    aggregate_step_required, function_host_unavailable, mutable_function_arguments_required,
+    sql_extension_loading_denied, Affinity, ArgumentAuxData, DbError, DbResult, Encoding, Expr,
+    ExprArguments, ExprLiteral, ExprOp, FuncDef, FuncDestructor, FunctionContext, FunctionFinal,
+    FunctionImplementation, FunctionStep, IntegerParse, KeyInfo, MutableFunctionStep,
+    ResolvedCollation, ResultCode, StatementAuxData, Value, VariableNumber, SQLITE_FUNC_CONSTANT,
+    SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_RUNONLY, SQLITE_FUNC_SLOCHNG,
 };
 use crate::sqlitelimit::{
     SQLITE_MAX_ALLOCATION_SIZE, SQLITE_MAX_LENGTH, SQLITE_MAX_LIKE_PATTERN_LENGTH,
@@ -532,6 +533,13 @@ impl<'a> FunctionValue<'a> {
         }
         self.copy_cell()?.into_value()
     }
+}
+
+/// Callback services plus exclusive access to the executing VM's argument cells.
+/// Argument borrows cannot outlive the invocation.
+pub trait MutableFunctionContext<'value>: FunctionContext {
+    fn arguments(&self) -> &[Mem<'value>];
+    fn arguments_mut(&mut self) -> &mut [Mem<'value>];
 }
 
 const TOO_BIG_MESSAGE: &[u8] = b"string or blob too big\0";
@@ -1992,14 +2000,48 @@ pub struct AggregateStepOutcome {
     pub result: DbResult<()>,
 }
 
-struct CallbackContext<'a, 'value, 'invocation> {
+enum StepArguments<'args, 'value> {
+    Shared(&'args [FunctionValue<'args>]),
+    Live(&'args mut [Mem<'value>]),
+}
+
+enum MutableStepRequest {
+    Unavailable,
+    Ready,
+    Pending(MutableFunctionStep),
+}
+
+trait ArgumentSubtypes {
+    fn subtype_at(&self, index: usize) -> Option<u8>;
+}
+
+impl ArgumentSubtypes for () {
+    fn subtype_at(&self, _index: usize) -> Option<u8> {
+        None
+    }
+}
+
+impl ArgumentSubtypes for &[FunctionValue<'_>] {
+    fn subtype_at(&self, index: usize) -> Option<u8> {
+        self.get(index).and_then(|arg| arg.subtype())
+    }
+}
+
+impl ArgumentSubtypes for &mut [Mem<'_>] {
+    fn subtype_at(&self, index: usize) -> Option<u8> {
+        self.get(index).and_then(Mem::subtype)
+    }
+}
+
+struct CallbackContext<'a, 'value, 'invocation, Args = ()> {
     out: &'a mut Mem<'value>,
     state: &'a mut Option<Box<dyn Any + Send>>,
     invocation: ScalarInvocation<'invocation>,
     host: Option<&'invocation mut dyn FunctionHost>,
     argument_aux_data: Option<&'invocation mut dyn ArgumentAuxData>,
     environment: &'a dyn ValueEnvironment,
-    args: &'a [FunctionValue<'a>],
+    args: Args,
+    mutable_step_request: MutableStepRequest,
     collation: Option<ResolvedCollation<'a>>,
     encoding: Encoding,
     error: Option<CallbackError>,
@@ -2045,11 +2087,68 @@ impl<'a, 'value> CallbackContext<'a, 'value, '_> {
             host: None,
             argument_aux_data: None,
             environment,
-            args: &[],
+            args: (),
+            mutable_step_request: MutableStepRequest::Unavailable,
             collation: None,
             encoding: environment.connection_encoding(),
             error: None,
             skip_accumulator_load: None,
+        }
+    }
+
+    fn run_step(mut self, step: &FunctionStep, args: StepArguments<'_, '_>) -> Self {
+        match args {
+            StepArguments::Shared(args) => {
+                let mut ctx = self.with_args(args);
+                step(&mut ctx, args);
+                ctx.with_args(())
+            }
+            StepArguments::Live(args) => {
+                let mut views = Vec::new();
+                if views.try_reserve_exact(args.len()).is_err() {
+                    self.set_error(oom());
+                    return self;
+                }
+                views.extend(args.iter().map(Mem::callback_value));
+                let mut ctx = self.with_args(views.as_slice());
+                ctx.mutable_step_request = MutableStepRequest::Ready;
+                step(&mut ctx, &views);
+                // The registration adapter requests the real callback. End the
+                // immutable argument borrows before lending the same cells mutably.
+                let mut ctx = ctx.with_args(());
+                let request = std::mem::replace(
+                    &mut ctx.mutable_step_request,
+                    MutableStepRequest::Unavailable,
+                );
+                if let MutableStepRequest::Pending(step) = request {
+                    let mut ctx = ctx.with_args(args);
+                    step(&mut ctx);
+                    ctx.with_args(())
+                } else {
+                    ctx
+                }
+            }
+        }
+    }
+}
+
+impl<'a, 'value, 'invocation, Args: ArgumentSubtypes>
+    CallbackContext<'a, 'value, 'invocation, Args>
+{
+    fn with_args<T>(self, args: T) -> CallbackContext<'a, 'value, 'invocation, T> {
+        CallbackContext {
+            out: self.out,
+            state: self.state,
+            invocation: self.invocation,
+            host: self.host,
+            argument_aux_data: self.argument_aux_data,
+            environment: self.environment,
+            args,
+            mutable_step_request: self.mutable_step_request,
+            collation: self.collation,
+            encoding: self.encoding,
+            error: self.error,
+            skip_accumulator_load: self.skip_accumulator_load,
         }
     }
 
@@ -2120,7 +2219,7 @@ impl<'a, 'value> CallbackContext<'a, 'value, '_> {
     }
 }
 
-impl FunctionContext for CallbackContext<'_, '_, '_> {
+impl<Args: ArgumentSubtypes> FunctionContext for CallbackContext<'_, '_, '_, Args> {
     fn connection_encoding(&self) -> Encoding {
         self.encoding
     }
@@ -2255,7 +2354,16 @@ impl FunctionContext for CallbackContext<'_, '_, '_> {
     }
 
     fn argument_subtype(&self, index: usize) -> Option<u8> {
-        self.args.get(index).and_then(|arg| arg.subtype())
+        self.args.subtype_at(index)
+    }
+
+    fn request_mutable_step(&mut self, step: &MutableFunctionStep) {
+        match self.mutable_step_request {
+            MutableStepRequest::Ready => {
+                self.mutable_step_request = MutableStepRequest::Pending(Arc::clone(step));
+            }
+            _ => self.set_error(mutable_function_arguments_required()),
+        }
     }
 
     fn set_error(&mut self, error: DbError) {
@@ -2317,6 +2425,16 @@ impl FunctionContext for CallbackContext<'_, '_, '_> {
 
     fn collation(&self) -> Option<ResolvedCollation<'_>> {
         self.collation
+    }
+}
+
+impl<'value> MutableFunctionContext<'value> for CallbackContext<'_, '_, '_, &mut [Mem<'value>]> {
+    fn arguments(&self) -> &[Mem<'value>] {
+        self.args
+    }
+
+    fn arguments_mut(&mut self) -> &mut [Mem<'value>] {
+        self.args
     }
 }
 
@@ -2394,7 +2512,7 @@ impl Mem<'_> {
     ) -> DbResult<()> {
         self.call_scalar_inner(
             function,
-            args,
+            StepArguments::Shared(args),
             collation,
             ScopedCallbackOptions {
                 invocation,
@@ -2414,7 +2532,7 @@ impl Mem<'_> {
     ) -> DbResult<()> {
         self.call_scalar_inner(
             function,
-            args,
+            StepArguments::Shared(args),
             collation,
             ScopedCallbackOptions {
                 invocation,
@@ -2439,7 +2557,7 @@ impl Mem<'_> {
     ) -> DbResult<()> {
         self.call_scalar_inner(
             function,
-            args,
+            StepArguments::Shared(args),
             collation,
             ScopedCallbackOptions {
                 invocation,
@@ -2465,7 +2583,32 @@ impl Mem<'_> {
     ) -> DbResult<()> {
         self.call_scalar_inner(
             function,
-            args,
+            StepArguments::Shared(args),
+            collation,
+            ScopedCallbackOptions {
+                invocation,
+                host,
+                argument_aux_data,
+                retain_result_payload: true,
+            },
+        )
+    }
+
+    /// Run a VDBE scalar with exclusive, disjoint argument registers.
+    /// Existing callbacks receive read-only views; opted-in callbacks can mutate
+    /// the cells directly. The argument slice must not include the result register.
+    pub fn call_vdbe_scalar_mut<'invocation>(
+        &mut self,
+        function: &FuncDef,
+        args: &mut [Mem<'_>],
+        collation: Option<ResolvedCollation<'_>>,
+        invocation: ScalarInvocation<'invocation>,
+        host: Option<&'invocation mut dyn FunctionHost>,
+        argument_aux_data: Option<&'invocation mut dyn ArgumentAuxData>,
+    ) -> DbResult<()> {
+        self.call_scalar_inner(
+            function,
+            StepArguments::Live(args),
             collation,
             ScopedCallbackOptions {
                 invocation,
@@ -2479,7 +2622,7 @@ impl Mem<'_> {
     fn call_scalar_inner(
         &mut self,
         function: &FuncDef,
-        args: &[FunctionValue<'_>],
+        args: StepArguments<'_, '_>,
         collation: Option<ResolvedCollation<'_>>,
         options: ScopedCallbackOptions<'_>,
     ) -> DbResult<()> {
@@ -2487,11 +2630,7 @@ impl Mem<'_> {
             return Err(error(ResultCode::MISUSE, "scalar callback required"));
         };
         self.call_scoped_callback_inner(
-            |ctx, args| {
-                callback(ctx, args);
-                Ok(())
-            },
-            args,
+            |ctx| ctx.run_step(callback, args).finish(),
             collation,
             options,
         )
@@ -2511,8 +2650,11 @@ impl Mem<'_> {
         argument_aux_data: Option<&'invocation mut dyn ArgumentAuxData>,
     ) -> DbResult<()> {
         self.call_scoped_callback_inner(
-            callback,
-            args,
+            |ctx| {
+                let mut ctx = ctx.with_args(args);
+                let result = callback(&mut ctx, args);
+                ctx.finish().and(result)
+            },
             collation,
             ScopedCallbackOptions {
                 invocation,
@@ -2525,8 +2667,7 @@ impl Mem<'_> {
 
     fn call_scoped_callback_inner(
         &mut self,
-        callback: impl FnOnce(&mut dyn FunctionContext, &[FunctionValue<'_>]) -> DbResult<()>,
-        args: &[FunctionValue<'_>],
+        callback: impl FnOnce(CallbackContext<'_, '_, '_>) -> DbResult<()>,
         collation: Option<ResolvedCollation<'_>>,
         options: ScopedCallbackOptions<'_>,
     ) -> DbResult<()> {
@@ -2538,13 +2679,11 @@ impl Mem<'_> {
             self.set_null();
         }
         let mut ctx = CallbackContext::new(self, &mut state, &connection);
-        ctx.args = args;
         ctx.collation = collation;
         ctx.invocation = options.invocation;
         ctx.host = options.host;
         ctx.argument_aux_data = options.argument_aux_data;
-        let result = callback(&mut ctx, args);
-        ctx.finish().and(result)
+        callback(ctx)
     }
 
     pub fn init_aggregate(&mut self, function: &FuncDef) -> DbResult<()> {
@@ -2574,6 +2713,28 @@ impl Mem<'_> {
         collation: Option<ResolvedCollation<'_>>,
         host: Option<&mut dyn FunctionHost>,
     ) -> AggregateStepOutcome {
+        self.call_aggregate_step_inner(function, StepArguments::Shared(args), collation, host)
+    }
+
+    /// Run xStep with exclusive argument registers disjoint from the accumulator.
+    /// Changes to the cells are retained even if the callback reports an error.
+    pub fn call_aggregate_step_mut(
+        &mut self,
+        function: &FuncDef,
+        args: &mut [Mem<'_>],
+        collation: Option<ResolvedCollation<'_>>,
+        host: Option<&mut dyn FunctionHost>,
+    ) -> AggregateStepOutcome {
+        self.call_aggregate_step_inner(function, StepArguments::Live(args), collation, host)
+    }
+
+    fn call_aggregate_step_inner(
+        &mut self,
+        function: &FuncDef,
+        args: StepArguments<'_, '_>,
+        collation: Option<ResolvedCollation<'_>>,
+        host: Option<&mut dyn FunctionHost>,
+    ) -> AggregateStepOutcome {
         let rejected = |message| AggregateStepOutcome {
             skip_accumulator_load: false,
             result: Err(error(ResultCode::MISUSE, message)),
@@ -2593,11 +2754,10 @@ impl Mem<'_> {
         };
         let mut out = Mem::for_connection(aggregate.connection.clone());
         let mut ctx = CallbackContext::new(&mut out, &mut aggregate.state, &aggregate.connection);
-        ctx.args = args;
         ctx.collation = collation;
         ctx.host = host;
         ctx.skip_accumulator_load = Some(false);
-        step(&mut ctx, args);
+        let ctx = ctx.run_step(step, args);
         AggregateStepOutcome {
             skip_accumulator_load: ctx.skip_accumulator_load == Some(true),
             result: ctx.finish(),
@@ -3041,15 +3201,11 @@ fn value_from_function(
         };
         values.push(value);
     }
-    let mut args = Vec::new();
-    args.try_reserve_exact(values.len()).map_err(|_| oom())?;
-    args.extend(values.iter().map(Mem::callback_value));
     let mut result = Mem::from_environment(env);
     let mut state = None;
-    let mut ctx = CallbackContext::new(&mut result, &mut state, env);
-    ctx.args = &args;
-    callback(&mut ctx, &args);
-    ctx.finish()?;
+    CallbackContext::new(&mut result, &mut state, env)
+        .run_step(callback, StepArguments::Live(&mut values))
+        .finish()?;
     result.apply_affinity(affinity, Encoding::Utf8)?;
     result.change_encoding(encoding)?;
     if result.too_big_for_limit(env.length_limit()) {
@@ -3064,8 +3220,8 @@ mod tests {
     use crate::malloc::{DbMemory, Heap, GLOBAL_HEAP_TEST};
     use crate::printf::sqlite3_str_accum_init_with_allocator;
     use crate::sqliteint::{
-        ArgumentAuxDataStore, ExprOrigin, FunctionStep, KeyCollation, KeyField,
-        StatementAuxDataStore, StrAccum, WindowCallbacks,
+        ArgumentAuxDataStore, ExprOrigin, FuncDefHash, FunctionEncoding, FunctionRegistry,
+        KeyCollation, KeyField, StatementAuxDataStore, StrAccum, WindowCallbacks,
     };
     use crate::status::SQLITE_STATUS_MEMORY_USED;
     use std::cell::Cell as Count;
@@ -3080,6 +3236,16 @@ mod tests {
         )
         .unwrap();
         mem
+    }
+
+    fn text_argument(bytes: &[u8]) -> Mem<'static> {
+        Mem::from_value(
+            Value::Text {
+                bytes: bytes.to_vec(),
+                encoding: Encoding::Utf8,
+            },
+            ValueSettings::default(),
+        )
     }
 
     #[test]
@@ -4480,6 +4646,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mutable_scalar_converts_registers_for_a_later_immutable_callback() {
+        let enc = Encoding::Utf8;
+        let builtins = FuncDefHash::default();
+        let mut registry = FunctionRegistry::default();
+        registry
+            .create_func(
+                &builtins,
+                FuncDef {
+                    name: Arc::from(b"convert".as_slice()),
+                    arity: 2,
+                    encoding: enc,
+                    flags: 0,
+                    implementation: FunctionImplementation::scalar_mut(Arc::new(|ctx| {
+                        let [integer, real] = ctx.arguments_mut() else {
+                            panic!("expected two argument registers");
+                        };
+                        integer.apply_numeric_affinity(false).unwrap();
+                        real.apply_numeric_affinity(false).unwrap();
+                        assert_eq!(integer.value_ref().unwrap(), ValueRef::Integer(42));
+                        assert_eq!(real.value_ref().unwrap(), ValueRef::Real(3.5));
+                        assert_eq!(ctx.argument_subtype(0), Some(74));
+                        let time = ctx.stmt_current_time().unwrap();
+                        ctx.set_result(Value::Integer(time));
+                    })),
+                    destructor: None,
+                },
+                FunctionEncoding::One(enc),
+                false,
+                false,
+                || panic!("a new function does not expire statements"),
+            )
+            .unwrap();
+        let convert = registry
+            .find_function(&builtins, b"CONVERT", 2, enc, false)
+            .callable()
+            .unwrap();
+        let observe = scalar(
+            b"observe",
+            Arc::new(|ctx, args| {
+                assert!(!args[0].is_text() && !args[1].is_text());
+                assert_eq!(args[0].int_value(), 42);
+                assert_eq!(ctx.argument_subtype(0), Some(74));
+                ctx.set_result_value(args[1]);
+            }),
+        );
+        let mut registers = [text_argument(b"42"), text_argument(b"3.5"), Mem::default()];
+        let (args, result) = registers.split_at_mut(2);
+        args[0].set_subtype(Some(74));
+        let out = &mut result[0];
+        let views = [args[0].callback_value(), args[1].callback_value()];
+        assert_eq!(
+            out.call_scalar(convert, &views, None).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert!(views.iter().all(|arg| arg.is_text()));
+        out.call_vdbe_scalar_mut(
+            convert,
+            args,
+            None,
+            ScalarInvocation {
+                stmt_current_time: Some(&mut || Some(123)),
+                ..ScalarInvocation::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.value_ref().unwrap(), ValueRef::Integer(123));
+        out.call_vdbe_scalar_mut(
+            &observe,
+            args,
+            None,
+            ScalarInvocation::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.value_ref().unwrap(), ValueRef::Real(3.5));
+    }
+
     struct TestFunctionHost {
         diagnostic: Option<DbError>,
         like_limit: usize,
@@ -4901,6 +5148,53 @@ mod tests {
         }
         accumulator.finalize(&function).unwrap();
         assert_eq!(accumulator.int_value(), 42);
+    }
+
+    #[test]
+    fn mutable_aggregate_step_keeps_live_conversion_and_skip_on_error() {
+        let function = FuncDef {
+            name: Arc::from(b"sum_nonnegative".as_slice()),
+            arity: 1,
+            encoding: Encoding::Utf8,
+            flags: 0,
+            implementation: FunctionImplementation::aggregate_mut(
+                Arc::new(|ctx| {
+                    let arg = &mut ctx.arguments_mut()[0];
+                    arg.apply_numeric_affinity(false).unwrap();
+                    let value = arg.int_value();
+                    if value < 0 {
+                        ctx.skip_accumulator_load();
+                        ctx.set_error(error(ResultCode::ERROR, "negative argument"));
+                    } else {
+                        let state = ctx.aggregate_state().get_or_insert_with(|| Box::new(0_i64));
+                        *state.downcast_mut::<i64>().unwrap() += value;
+                    }
+                }),
+                Arc::new(|ctx| {
+                    let sum = ctx.aggregate_state().take().unwrap();
+                    ctx.set_result(Value::Integer(*sum.downcast::<i64>().unwrap()));
+                }),
+                None,
+            ),
+            destructor: None,
+        };
+        let mut accumulator = Mem::default();
+        for (input, value) in [(b"8".as_slice(), 8), (b"-2", -2), (b"3", 3)] {
+            let mut args = [text_argument(input)];
+            let outcome = accumulator.call_aggregate_step_mut(&function, &mut args, None, None);
+            assert_eq!(args[0].value_ref().unwrap(), ValueRef::Integer(value));
+            assert_eq!(outcome.skip_accumulator_load, value < 0);
+            if value < 0 {
+                assert_eq!(
+                    outcome.result.unwrap_err(),
+                    error(ResultCode::ERROR, "negative argument")
+                );
+            } else {
+                outcome.result.unwrap();
+            }
+        }
+        accumulator.finalize(&function).unwrap();
+        assert_eq!(accumulator.int_value(), 11);
     }
 
     #[test]
@@ -5657,6 +5951,16 @@ mod tests {
         assert_eq!(
             probe.record.as_ref().unwrap().fields(),
             &[Value::Integer(7)]
+        );
+
+        env.function.implementation = FunctionImplementation::scalar_mut(Arc::new(|ctx| {
+            assert!(ctx.arguments().is_empty());
+            ctx.set_result(Value::Integer(8));
+        }));
+        assert!(probe.extract(&env, Some(&call), Affinity::Blob).unwrap());
+        assert_eq!(
+            probe.record.as_ref().unwrap().fields(),
+            &[Value::Integer(8)]
         );
     }
 }

@@ -1172,6 +1172,10 @@ pub(crate) fn aggregate_step_required() -> DbError {
     DbError::new(ResultCode::MISUSE, "aggregate step context required")
 }
 
+pub(crate) fn mutable_function_arguments_required() -> DbError {
+    DbError::new(ResultCode::MISUSE, "mutable function arguments required")
+}
+
 pub trait FunctionContext {
     /// The database encoding, which need not match the argument or function encoding.
     fn connection_encoding(&self) -> Encoding {
@@ -1293,11 +1297,17 @@ pub trait FunctionContext {
     }
     fn aggregate_state(&mut self) -> &mut Option<Box<dyn std::any::Any + Send>>;
     fn collation(&self) -> Option<ResolvedCollation<'_>>;
+
+    #[doc(hidden)]
+    fn request_mutable_step(&mut self, _step: &MutableFunctionStep) {
+        self.set_error(mutable_function_arguments_required());
+    }
 }
 
-pub use crate::vdbemem::{FunctionValue, TextOrigin};
+pub use crate::vdbemem::{FunctionValue, MutableFunctionContext, TextOrigin};
 
 pub type FunctionStep = Arc<dyn Fn(&mut dyn FunctionContext, &[FunctionValue<'_>]) + Send + Sync>;
+pub type MutableFunctionStep = Arc<dyn Fn(&mut dyn MutableFunctionContext<'_>) + Send + Sync>;
 pub type FunctionFinal = Arc<dyn Fn(&mut dyn FunctionContext) + Send + Sync>;
 
 #[derive(Clone)]
@@ -1316,6 +1326,32 @@ pub enum FunctionImplementation {
     },
     Inline(InlineFunction),
     Disabled,
+}
+
+impl FunctionImplementation {
+    /// Register a scalar callback that converts its original argument cells in place.
+    /// It must be invoked with live arguments, not immutable `FunctionValue` views.
+    pub fn scalar_mut(step: MutableFunctionStep) -> Self {
+        Self::Scalar(Self::mutable_step_adapter(step))
+    }
+
+    /// Register an aggregate xStep that converts its original argument cells in place.
+    /// Finalization and window callbacks retain their existing signatures.
+    pub fn aggregate_mut(
+        step: MutableFunctionStep,
+        finalize: FunctionFinal,
+        window: Option<WindowCallbacks>,
+    ) -> Self {
+        Self::Aggregate {
+            step: Self::mutable_step_adapter(step),
+            finalize,
+            window,
+        }
+    }
+
+    fn mutable_step_adapter(step: MutableFunctionStep) -> FunctionStep {
+        Arc::new(move |ctx, _| ctx.request_mutable_step(&step))
+    }
 }
 
 pub struct FuncDef {
