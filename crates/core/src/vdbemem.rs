@@ -13,10 +13,10 @@ use crate::printf::{
 use crate::rowset::RowSet;
 use crate::sqliteint::{
     aggregate_step_required, function_host_unavailable, sql_extension_loading_denied, Affinity,
-    DbError, DbResult, Encoding, Expr, ExprArguments, ExprLiteral, ExprOp, FuncDef, FuncDestructor,
-    FunctionContext, FunctionFinal, FunctionImplementation, IntegerParse, KeyInfo,
-    ResolvedCollation, ResultCode, StatementAuxData, Value, VariableNumber, SQLITE_FUNC_CONSTANT,
-    SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_RUNONLY, SQLITE_FUNC_SLOCHNG,
+    ArgumentAuxData, DbError, DbResult, Encoding, Expr, ExprArguments, ExprLiteral, ExprOp,
+    FuncDef, FuncDestructor, FunctionContext, FunctionFinal, FunctionImplementation, IntegerParse,
+    KeyInfo, ResolvedCollation, ResultCode, StatementAuxData, Value, VariableNumber,
+    SQLITE_FUNC_CONSTANT, SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_RUNONLY, SQLITE_FUNC_SLOCHNG,
 };
 use crate::sqlitelimit::{
     SQLITE_MAX_ALLOCATION_SIZE, SQLITE_MAX_LENGTH, SQLITE_MAX_LIKE_PATTERN_LENGTH,
@@ -437,13 +437,7 @@ impl<'a> FunctionValue<'a> {
     /// Borrows a materialized SQL BLOB without conversion or allocation.
     /// Returns `None` for other storage classes or a BLOB with an implicit zero tail.
     pub fn borrowed_blob(self) -> Option<&'a [u8]> {
-        let mem = self.0;
-        (matches!(mem.cell, Cell::Sql)
-            && mem.number.is_none()
-            && !mem.text
-            && mem.blob
-            && mem.zero_tail.is_none())
-        .then(|| mem.bytes())
+        self.0.has_materialized_blob().then(|| self.0.bytes())
     }
 
     pub fn is_no_change(self) -> bool {
@@ -659,7 +653,9 @@ impl<'a> Mem<'a> {
         self.zero_tail = tail;
     }
 
-    /// Borrow the value's existing representation. Pointer values appear as SQL NULL.
+    /// Borrow the stored SQL value without allocating or coercing it. Numeric
+    /// values take precedence over cached text; BLOB zero tails stay implicit.
+    /// Pointer values appear as SQL NULL.
     pub fn value_ref(&self) -> DbResult<ValueRef<'_>> {
         Ok(match self.cell {
             Cell::Null | Cell::ClearedNull | Cell::Pointer(_) => ValueRef::Null,
@@ -792,6 +788,31 @@ impl<'a> Mem<'a> {
 
     fn bytes(&self) -> &[u8] {
         &self.data()[..self.len]
+    }
+
+    fn has_materialized_blob(&self) -> bool {
+        matches!(self.cell, Cell::Sql)
+            && self.number.is_none()
+            && !self.text
+            && self.blob
+            && self.zero_tail.is_none()
+    }
+
+    /// Mutate the existing BLOB payload without allocating or expanding it.
+    /// Returns MISUSE unless the value is a materialized BLOB with uniquely
+    /// writable bytes. Use [`Self::make_writeable`] for explicit detachment
+    /// or expansion before calling this method.
+    pub fn materialized_blob_mut(&mut self) -> DbResult<&mut [u8]> {
+        if !self.has_materialized_blob() {
+            return Err(error(ResultCode::MISUSE, "materialized BLOB required"));
+        }
+        let buffer = match &mut self.storage {
+            Storage::Owned => Some(&mut self.buffer),
+            Storage::Shared(buffer) => Arc::get_mut(buffer),
+            _ => None,
+        }
+        .ok_or_else(|| error(ResultCode::MISUSE, "BLOB storage is not uniquely writable"))?;
+        Ok(&mut buffer[..self.len])
     }
 
     pub fn set_null(&mut self) {
@@ -1794,6 +1815,7 @@ struct CallbackContext<'a, 'value, 'invocation> {
     state: &'a mut Option<Box<dyn Any + Send>>,
     invocation: ScalarInvocation<'invocation>,
     host: Option<&'invocation mut dyn FunctionHost>,
+    argument_aux_data: Option<&'invocation mut dyn ArgumentAuxData>,
     environment: &'a dyn ValueEnvironment,
     args: &'a [FunctionValue<'a>],
     collation: Option<ResolvedCollation<'a>>,
@@ -1839,6 +1861,7 @@ impl<'a, 'value> CallbackContext<'a, 'value, '_> {
             state,
             invocation: ScalarInvocation::default(),
             host: None,
+            argument_aux_data: None,
             environment,
             args: &[],
             collation: None,
@@ -2064,6 +2087,13 @@ impl FunctionContext for CallbackContext<'_, '_, '_> {
         }
     }
 
+    fn argument_aux_data(&mut self) -> Option<&mut dyn ArgumentAuxData> {
+        match &mut self.argument_aux_data {
+            Some(store) => Some(&mut **store),
+            None => None,
+        }
+    }
+
     fn stmt_current_time(&mut self) -> Option<i64> {
         self.invocation
             .stmt_current_time
@@ -2174,7 +2204,7 @@ impl Mem<'_> {
         collation: Option<ResolvedCollation<'_>>,
         invocation: ScalarInvocation<'_>,
     ) -> DbResult<()> {
-        self.call_scalar_inner(function, args, collation, invocation, None)
+        self.call_scalar_inner(function, args, collation, invocation, None, None)
     }
 
     /// Run a scalar with live connection capabilities alongside statement services.
@@ -2186,7 +2216,30 @@ impl Mem<'_> {
         invocation: ScalarInvocation<'invocation>,
         host: &'invocation mut dyn FunctionHost,
     ) -> DbResult<()> {
-        self.call_scalar_inner(function, args, collation, invocation, Some(host))
+        self.call_scalar_inner(function, args, collation, invocation, Some(host), None)
+    }
+
+    /// Run a scalar with the executing opcode's borrowed argument cache, in
+    /// addition to any statement and connection services. The VM owns the
+    /// cache and applies the opcode's P1 retention mask after the call, even
+    /// when the callback returns an error.
+    pub fn call_scalar_with_argument_aux_data<'invocation>(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+        collation: Option<ResolvedCollation<'_>>,
+        invocation: ScalarInvocation<'invocation>,
+        host: Option<&'invocation mut dyn FunctionHost>,
+        argument_aux_data: &'invocation mut dyn ArgumentAuxData,
+    ) -> DbResult<()> {
+        self.call_scalar_inner(
+            function,
+            args,
+            collation,
+            invocation,
+            host,
+            Some(argument_aux_data),
+        )
     }
 
     fn call_scalar_inner<'invocation>(
@@ -2196,6 +2249,7 @@ impl Mem<'_> {
         collation: Option<ResolvedCollation<'_>>,
         invocation: ScalarInvocation<'invocation>,
         host: Option<&'invocation mut dyn FunctionHost>,
+        argument_aux_data: Option<&'invocation mut dyn ArgumentAuxData>,
     ) -> DbResult<()> {
         let FunctionImplementation::Scalar(callback) = &function.implementation else {
             return Err(error(ResultCode::MISUSE, "scalar callback required"));
@@ -2208,6 +2262,7 @@ impl Mem<'_> {
         ctx.collation = collation;
         ctx.invocation = invocation;
         ctx.host = host;
+        ctx.argument_aux_data = argument_aux_data;
         callback(&mut ctx, args);
         ctx.finish()
     }
@@ -2722,7 +2777,8 @@ mod tests {
     use super::*;
     use crate::malloc::{DbMemory, Heap, GLOBAL_HEAP_TEST};
     use crate::sqliteint::{
-        ExprOrigin, FunctionStep, KeyCollation, KeyField, StatementAuxDataStore, WindowCallbacks,
+        ArgumentAuxDataStore, ExprOrigin, FunctionStep, KeyCollation, KeyField,
+        StatementAuxDataStore, WindowCallbacks,
     };
     use crate::status::SQLITE_STATUS_MEMORY_USED;
     use std::cell::Cell as Count;
@@ -2778,6 +2834,92 @@ mod tests {
             ResultCode::MISUSE
         );
         assert!(mem.rowset_mut().is_some());
+    }
+
+    #[test]
+    fn materialized_blob_mut_updates_existing_storage_without_allocating() {
+        let heap = Heap::new(true);
+        let mut db = DbMemory::new(heap.clone(), Arc::default());
+        db.configure_lookaside(0, 0).unwrap();
+        let mut mem = Mem::default().with_memory(db.memory());
+        mem.set_zero_blob(3);
+        mem.expand_blob().unwrap();
+        let used = heap.status().value(SQLITE_STATUS_MEMORY_USED);
+        heap.hard_heap_limit(used);
+
+        mem.materialized_blob_mut().unwrap()[1] |= 0x40;
+        let mut alias = Mem::default();
+        alias.copy_shared_from(&mut mem).unwrap();
+        assert_eq!(
+            mem.materialized_blob_mut().unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            alias.callback_value().borrowed_blob(),
+            Some(&[0, 0x40, 0][..])
+        );
+        drop(alias);
+
+        mem.materialized_blob_mut().unwrap()[1] |= 0x04;
+        assert_eq!(
+            mem.callback_value().borrowed_blob(),
+            Some(&[0, 0x44, 0][..])
+        );
+        assert_eq!(heap.status().value(SQLITE_STATUS_MEMORY_USED), used);
+        assert!(!db.malloc_failed());
+    }
+
+    #[test]
+    fn materialized_blob_mut_rejects_zero_tails_and_nonwritable_bytes() {
+        let mut mem = Mem::from_value(
+            Value::BlobWithZeros {
+                prefix: vec![0x80, 0],
+                tail: u64::MAX,
+            },
+            ValueSettings::default(),
+        );
+        assert_eq!(
+            mem.materialized_blob_mut().unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            mem.value_ref().unwrap(),
+            ValueRef::Blob {
+                prefix: &[0x80, 0],
+                zero_tail: u64::MAX,
+                encoding: Encoding::Utf8,
+            }
+        );
+        mem.set_str(
+            Some(ByteSource::Static(b"blob")),
+            ByteLength::Exact(4),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            mem.materialized_blob_mut().unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            mem.callback_value().borrowed_blob(),
+            Some(b"blob".as_slice())
+        );
+
+        mem.set_value(Value::Text {
+            bytes: b"text".to_vec(),
+            encoding: Encoding::Utf8,
+        });
+        // A cached BLOB representation does not make TEXT a writable BLOB.
+        mem.value_blob().unwrap();
+        assert_eq!(
+            mem.materialized_blob_mut().unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            mem.value_ref().unwrap(),
+            ValueRef::Text(b"text", Encoding::Utf8)
+        );
     }
 
     #[test]
@@ -4198,6 +4340,77 @@ mod tests {
         result
             .call_scalar_with_aux_data(&bump, &[], None, &mut store)
             .unwrap();
+        assert!(result.is_null());
+    }
+
+    #[test]
+    fn scalar_argument_aux_data_is_scoped_to_the_borrowed_call_site() {
+        let probe = scalar(
+            b"cache_probe",
+            Arc::new(|ctx, _| {
+                let Some(cache) = ctx.argument_aux_data() else {
+                    return;
+                };
+                let calls = if let Some(state) = cache.get_mut(0) {
+                    let calls = state.downcast_mut::<i64>().unwrap();
+                    *calls += 1;
+                    *calls
+                } else {
+                    cache.insert(0, Box::new(1i64)).unwrap();
+                    1
+                };
+                let statement_value = *ctx
+                    .statement_aux_data()
+                    .unwrap()
+                    .get_mut(-1)
+                    .unwrap()
+                    .downcast_mut::<i64>()
+                    .unwrap();
+                let clock = ctx.stmt_current_time().unwrap();
+                let rowid = ctx.last_insert_rowid().unwrap();
+                ctx.set_result(Value::Integer(statement_value + clock + rowid + calls));
+            }),
+        );
+        let mut result = Mem::default();
+        let mut statement = StatementAuxDataStore::default();
+        statement.insert(-1, Box::new(100i64)).unwrap();
+        let mut clock = || Some(10);
+        let mut host = TestFunctionHost {
+            like_limit: 0,
+            counters: [20, 0, 0],
+            authorized: false,
+            loads: 0,
+            random_fails: false,
+        };
+        let arg = Mem::default();
+        let args = [arg.callback_value()];
+        let mut invoke = |site: &mut ArgumentAuxDataStore| {
+            result
+                .call_scalar_with_argument_aux_data(
+                    &probe,
+                    &args,
+                    None,
+                    ScalarInvocation {
+                        statement_aux_data: Some(&mut statement),
+                        stmt_current_time: Some(&mut clock),
+                        determinism: None,
+                    },
+                    Some(&mut host),
+                    site,
+                )
+                .unwrap();
+            result.int_value()
+        };
+        let mut first = ArgumentAuxDataStore::default();
+        let mut second = ArgumentAuxDataStore::default();
+        assert_eq!(invoke(&mut first), 131);
+        first.retain_mask(1);
+        assert_eq!(invoke(&mut first), 132);
+        assert_eq!(invoke(&mut second), 131);
+        first.retain_mask(0);
+        assert_eq!(invoke(&mut first), 131);
+
+        result.call_scalar(&probe, &args, None).unwrap();
         assert!(result.is_null());
     }
 

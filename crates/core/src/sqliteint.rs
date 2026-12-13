@@ -1095,6 +1095,68 @@ impl Drop for StatementAuxDataStore {
     }
 }
 
+/// Auxiliary data for the current function opcode, separate from statement-wide keys.
+pub trait ArgumentAuxData {
+    /// Borrow state for a zero-based argument index for mutation or downcasting.
+    fn get_mut(&mut self, index: usize) -> Option<&mut (dyn Any + Send)>;
+
+    /// Replace the argument's state, dropping any previous value.
+    /// On allocation failure, drop the incoming value and leave the store unchanged.
+    fn insert(&mut self, index: usize, value: Box<dyn Any + Send>) -> DbResult<()>;
+}
+
+/// State for one function opcode in one execution frame.
+#[derive(Default)]
+pub struct ArgumentAuxDataStore {
+    // Newest first, matching SQLite's destructor order within an opcode.
+    entries: Vec<(usize, Box<dyn Any + Send>)>,
+}
+
+impl ArgumentAuxDataStore {
+    /// After a callback, keep only entries whose zero-based index is set in P1.
+    /// Indices 32 and above are always evicted.
+    pub fn retain_mask(&mut self, mask: u32) {
+        self.entries
+            .retain(|(index, _)| *index < u32::BITS as usize && mask & (1 << *index) != 0);
+    }
+
+    /// Drop all entries when the execution frame is discarded or reset.
+    pub fn clear(&mut self) {
+        for (_, value) in self.entries.drain(..) {
+            drop(value);
+        }
+    }
+
+    fn entry_mut(&mut self, index: usize) -> Option<&mut Box<dyn Any + Send>> {
+        self.entries
+            .iter_mut()
+            .find(|(entry_index, _)| *entry_index == index)
+            .map(|(_, value)| value)
+    }
+}
+
+impl ArgumentAuxData for ArgumentAuxDataStore {
+    fn get_mut(&mut self, index: usize) -> Option<&mut (dyn Any + Send)> {
+        self.entry_mut(index).map(Box::as_mut)
+    }
+
+    fn insert(&mut self, index: usize, value: Box<dyn Any + Send>) -> DbResult<()> {
+        if let Some(entry) = self.entry_mut(index) {
+            *entry = value;
+        } else {
+            self.entries.try_reserve(1)?;
+            self.entries.insert(0, (index, value));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ArgumentAuxDataStore {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 pub(crate) fn function_host_unavailable() -> DbError {
     DbError::new(
         ResultCode::MISUSE,
@@ -1205,6 +1267,10 @@ pub trait FunctionContext {
     fn set_error_nomem(&mut self);
     /// Borrow the statement's auxiliary data if this invocation has a statement store.
     fn statement_aux_data(&mut self) -> Option<&mut dyn StatementAuxData> {
+        None
+    }
+    /// Borrow the current function opcode's argument data, if supplied by the VM.
+    fn argument_aux_data(&mut self) -> Option<&mut dyn ArgumentAuxData> {
         None
     }
     /// Read the statement's cached VFS time in Julian-day milliseconds, if available.
@@ -6038,6 +6104,34 @@ mod tests {
         store.insert(-1, tracked(4)).unwrap();
         drop(store);
         assert_eq!(released.lock().unwrap().as_slice(), &[0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn argument_aux_data_retains_only_masked_indices_and_releases_in_order() {
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let tracked = |id| {
+            let released = Arc::clone(&released);
+            Box::new(FuncDestructor::new(move || {
+                released.lock().unwrap().push(id);
+            }))
+        };
+        let mut store = ArgumentAuxDataStore::default();
+        for index in [0, 32, 31, 1] {
+            store.insert(index, tracked(index)).unwrap();
+        }
+        store.insert(0, tracked(100)).unwrap();
+        assert_eq!(*released.lock().unwrap(), [0]);
+
+        store.retain_mask((1 << 31) | 1);
+        for index in [0, 31] {
+            assert!(store.get_mut(index).is_some());
+        }
+        for index in [1, 32] {
+            assert!(store.get_mut(index).is_none());
+        }
+        assert_eq!(*released.lock().unwrap(), [0, 1, 32]);
+        drop(store);
+        assert_eq!(*released.lock().unwrap(), [0, 1, 32, 31, 100]);
     }
 
     #[test]
