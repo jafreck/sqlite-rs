@@ -2844,6 +2844,27 @@ mod tests {
     }
 
     #[test]
+    fn value_text_uses_the_live_encoding_of_a_blob_cast() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let bytes = [b'A', 0, 0, 0];
+        for (encoding, expected) in [
+            (Encoding::Utf16Le, b"A\0".as_slice()),
+            (Encoding::Utf16Be, "\u{4100}\0".as_bytes()),
+        ] {
+            let mut cell = Mem::from_value(
+                Value::Text {
+                    bytes: bytes.to_vec(),
+                    encoding,
+                },
+                ValueSettings::default(),
+            );
+            cell.cast(Affinity::Blob, encoding).unwrap();
+            assert_eq!(cell.value_blob().unwrap(), Some(bytes.as_slice()));
+            assert_eq!(cell.value_text(Encoding::Utf8).unwrap(), Some(expected));
+        }
+    }
+
+    #[test]
     fn owning_a_copy_retains_bytes_but_does_not_take_over_a_pointer_destructor() {
         let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
         let mut copy = Mem::default();

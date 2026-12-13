@@ -5611,6 +5611,40 @@ pub trait SqlHost {
     /// ```
     fn column_blob(&mut self, statement: StatementId, column: usize) -> DbResult<Option<&[u8]>>;
 
+    /// Borrows the UTF-8 text representation of a zero-based column in the current row.
+    ///
+    /// Connection hosts must override this to convert the live result cell in place
+    /// with [`crate::vdbemem::Mem::value_text`] and [`Encoding::Utf8`]. This uses the
+    /// cell's own encoding (including for BLOBs) and current connection settings
+    /// without executing additional SQL. Return `None` for SQL NULL, not for empty
+    /// text, and propagate column access and conversion errors.
+    ///
+    /// The compatibility default borrows only already-UTF-8 TEXT and handles NULL.
+    /// It returns [`ResultCode::MISUSE`] when the column requires live conversion.
+    ///
+    /// ```compile_fail,E0499
+    /// use core::sqliteint::{DbResult, SqlHost, StatementId};
+    ///
+    /// fn stale_text(host: &mut dyn SqlHost, stmt: StatementId) -> DbResult<Option<&[u8]>> {
+    ///     let text = host.column_text(stmt, 0)?;
+    ///     host.reset(stmt)?;
+    ///     Ok(text)
+    /// }
+    /// ```
+    fn column_text(&mut self, statement: StatementId, column: usize) -> DbResult<Option<&[u8]>> {
+        match self.column(statement, column)? {
+            Value::Null | Value::NoChange => Ok(None),
+            Value::Text {
+                bytes,
+                encoding: Encoding::Utf8,
+            } => Ok(Some(bytes)),
+            _ => Err(DbError::new(
+                ResultCode::MISUSE,
+                "SQL host does not support live column text conversion",
+            )),
+        }
+    }
+
     /// Resets execution without clearing bindings and reports any execution error.
     fn reset(&mut self, statement: StatementId) -> DbResult<()>;
     /// Sets all bound parameters to SQL NULL.
@@ -5836,6 +5870,105 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn legacy_sql_host_column_text_does_not_guess_a_blob_encoding() {
+        struct LegacyHost(DbResult<Value>);
+
+        impl SqlHost for LegacyHost {
+            fn prepare(&mut self, _: &[u8], _: PrepareFlags) -> DbResult<Option<StatementId>> {
+                unreachable!()
+            }
+            fn bind(&mut self, _: StatementId, _: VariableNumber, _: &Value) -> DbResult<()> {
+                unreachable!()
+            }
+            fn step(&mut self, _: StatementId) -> DbResult<StepOutcome> {
+                unreachable!()
+            }
+            fn column(&self, statement: StatementId, column: usize) -> DbResult<&Value> {
+                assert_eq!((statement, column), (StatementId(1), 2));
+                self.0.as_ref().map_err(Clone::clone)
+            }
+            fn column_blob(&mut self, _: StatementId, _: usize) -> DbResult<Option<&[u8]>> {
+                unreachable!()
+            }
+            fn reset(&mut self, _: StatementId) -> DbResult<()> {
+                unreachable!()
+            }
+            fn clear_bindings(&mut self, _: StatementId) -> DbResult<()> {
+                unreachable!()
+            }
+            fn finalize(&mut self, _: StatementId) -> DbResult<()> {
+                unreachable!()
+            }
+            fn changes(&self) -> i64 {
+                unreachable!()
+            }
+            fn last_insert_rowid(&self) -> i64 {
+                unreachable!()
+            }
+            fn set_last_insert_rowid(&mut self, _: i64) {
+                unreachable!()
+            }
+            fn blob_open(
+                &mut self,
+                _: &[u8],
+                _: &[u8],
+                _: &[u8],
+                _: i64,
+                _: BlobMode,
+            ) -> DbResult<BlobId> {
+                unreachable!()
+            }
+            fn blob_reopen(&mut self, _: BlobId, _: i64) -> DbResult<()> {
+                unreachable!()
+            }
+            fn blob_size(&self, _: BlobId) -> DbResult<usize> {
+                unreachable!()
+            }
+            fn blob_read(&mut self, _: BlobId, _: usize, _: &mut [u8]) -> DbResult<()> {
+                unreachable!()
+            }
+            fn blob_write(&mut self, _: BlobId, _: usize, _: &[u8]) -> DbResult<()> {
+                unreachable!()
+            }
+            fn blob_close(&mut self, _: BlobId) -> DbResult<()> {
+                unreachable!()
+            }
+        }
+
+        let statement = StatementId(1);
+        for (value, expected) in [
+            (Value::Null, None),
+            (
+                Value::Text {
+                    bytes: Vec::new(),
+                    encoding: Encoding::Utf8,
+                },
+                Some(b"".as_slice()),
+            ),
+            (
+                Value::Text {
+                    bytes: b"a\0\xff".to_vec(),
+                    encoding: Encoding::Utf8,
+                },
+                Some(b"a\0\xff".as_slice()),
+            ),
+        ] {
+            let mut host = LegacyHost(Ok(value));
+            let host: &mut dyn SqlHost = &mut host;
+            assert_eq!(host.column_text(statement, 2).unwrap(), expected);
+        }
+
+        let mut host = LegacyHost(Ok(Value::Blob(vec![b'A', 0])));
+        assert_eq!(
+            host.column_text(statement, 2).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        let error = DbError::new(ResultCode::RANGE, "column index out of bounds");
+        host.0 = Err(error.clone());
+        assert_eq!(host.column_text(statement, 2), Err(error));
+    }
 
     fn scalar(name: &[u8], arity: i16, destructor: Option<Arc<FuncDestructor>>) -> FuncDef {
         FuncDef {
