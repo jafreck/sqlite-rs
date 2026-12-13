@@ -2587,6 +2587,10 @@ pub struct Expr {
     pub aggregate_index: i16,
     pub origin: ExprOrigin,
     pub aggregate: Option<AggInfoId>,
+    /// Retained expression ID for an analyzed `TK_IF_NULL_ROW` node.
+    /// Its slot is reusable only while it still names this expression in the same aggregate.
+    /// Copies of the node must leave this unset.
+    pub aggregate_column_source: Option<ExprId>,
     pub detail: ExprDetail,
 }
 
@@ -2607,6 +2611,7 @@ impl Expr {
             aggregate_index: 0,
             origin,
             aggregate: None,
+            aggregate_column_source: None,
             detail: ExprDetail::None,
         }
     }
@@ -4246,6 +4251,7 @@ pub trait ExpressionBuilder {
     ) -> DbResult<()>;
     fn expr_can_return_subtype(&self, parse: &Parse<'_>, expr: &Expr) -> bool;
     fn expr_list_flags(&self, list: &ExprList) -> ExprFlags;
+    /// Deep-copy an expression, leaving `aggregate_column_source` unset on every copied node.
     fn expr_dup(&mut self, expr: &Expr, reduce: bool) -> DbResult<Expr>;
     fn expr_list_dup(&mut self, list: &ExprList, reduce: bool) -> DbResult<ExprList>;
     fn expr_set_height_and_flags(&mut self, parse: &mut Parse<'_>, expr: &mut Expr)
@@ -7262,6 +7268,14 @@ mod tests {
         assert_eq!(predicate.origin, ExprOrigin::Join(right));
         assert_eq!(predicate.table_or_register, 1);
         assert!(!predicate.always_false());
+    }
+
+    #[test]
+    fn assigning_an_aggregate_slot_does_not_mark_a_fresh_expression_as_retained() {
+        let mut expr = Expr::new(ExprOp::Column, ExprOrigin::Offset(0));
+        expr.aggregate = Some(AggInfoId(1));
+        expr.aggregate_index = 2;
+        assert_eq!(expr.aggregate_column_source, None);
     }
 
     #[derive(Default)]
