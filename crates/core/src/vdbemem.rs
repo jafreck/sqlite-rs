@@ -1316,6 +1316,15 @@ impl<'a> Mem<'a> {
         }
     }
 
+    /// Returns the stored `MEM_Int` value without coercion or allocation.
+    /// Reals and `MEM_IntReal` values are not integers for this check.
+    pub fn as_integer(&self) -> Option<i64> {
+        match self.number {
+            Some(Number::Int(value)) => Some(value),
+            _ => None,
+        }
+    }
+
     pub fn int_value(&self) -> i64 {
         match self.number {
             Some(Number::Int(value) | Number::IntReal(value)) => value,
@@ -2628,6 +2637,30 @@ mod tests {
         )
         .unwrap();
         mem
+    }
+
+    #[test]
+    fn as_integer_only_reads_the_integer_representation() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let mut integer = Mem::from_value(Value::Integer(i64::MIN), ValueSettings::default());
+        assert_eq!(integer.as_integer(), Some(i64::MIN));
+        assert!(integer.value_text(Encoding::Utf8).unwrap().is_some());
+        assert_eq!(integer.as_integer(), Some(i64::MIN));
+
+        for value in [
+            Value::IntReal(42),
+            Value::Real(42.0),
+            Value::Text {
+                bytes: b"42".to_vec(),
+                encoding: Encoding::Utf8,
+            },
+            Value::Blob(b"42".to_vec()),
+        ] {
+            let mem = Mem::from_value(value, ValueSettings::default());
+            assert_eq!(mem.as_integer(), None);
+            assert_eq!(mem.int_value(), 42);
+        }
+        assert_eq!(Mem::default().as_integer(), None);
     }
 
     #[test]
