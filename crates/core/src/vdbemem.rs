@@ -360,6 +360,11 @@ enum Cell {
     ClearedNull,
     NoChange,
     Sql,
+    Resource(CellResource),
+    RetainedResource { _resource: CellResource },
+}
+
+enum CellResource {
     Pointer(Pointer),
     RowSet(Box<RowSet>),
     Aggregate(Aggregate),
@@ -478,7 +483,7 @@ impl<'a> FunctionValue<'a> {
     }
 
     pub(crate) fn to_sql_result(self) -> DbResult<Value> {
-        if matches!(self.0.cell, Cell::Pointer(_)) {
+        if matches!(self.0.cell, Cell::Resource(CellResource::Pointer(_))) {
             return Err(error(
                 ResultCode::MISUSE,
                 "function context cannot forward a pointer value",
@@ -658,7 +663,10 @@ impl<'a> Mem<'a> {
     /// Pointer values appear as SQL NULL.
     pub fn value_ref(&self) -> DbResult<ValueRef<'_>> {
         Ok(match self.cell {
-            Cell::Null | Cell::ClearedNull | Cell::Pointer(_) => ValueRef::Null,
+            Cell::Null
+            | Cell::ClearedNull
+            | Cell::RetainedResource { .. }
+            | Cell::Resource(CellResource::Pointer(_)) => ValueRef::Null,
             Cell::NoChange => ValueRef::NoChange,
             Cell::Sql => match self.number {
                 Some(Number::Int(value)) => ValueRef::Integer(value),
@@ -671,7 +679,7 @@ impl<'a> Mem<'a> {
                     encoding: self.encoding,
                 },
             },
-            Cell::RowSet(_) | Cell::Aggregate(_) => {
+            Cell::Resource(_) => {
                 return Err(error(ResultCode::MISUSE, "VM resource is not a SQL value"));
             }
         })
@@ -721,9 +729,12 @@ impl<'a> Mem<'a> {
                     Value::Blob(bytes)
                 }
             }
-            Cell::Null | Cell::ClearedNull | Cell::Pointer(_) => Value::Null,
+            Cell::Null
+            | Cell::ClearedNull
+            | Cell::RetainedResource { .. }
+            | Cell::Resource(CellResource::Pointer(_)) => Value::Null,
             Cell::NoChange => Value::NoChange,
-            Cell::RowSet(_) | Cell::Aggregate(_) => {
+            Cell::Resource(_) => {
                 return Err(error(ResultCode::MISUSE, "VM resource is not a SQL value"));
             }
         })
@@ -748,7 +759,11 @@ impl<'a> Mem<'a> {
     pub fn is_null(&self) -> bool {
         matches!(
             self.cell,
-            Cell::Null | Cell::ClearedNull | Cell::NoChange | Cell::Pointer(_)
+            Cell::Null
+                | Cell::ClearedNull
+                | Cell::NoChange
+                | Cell::RetainedResource { .. }
+                | Cell::Resource(CellResource::Pointer(_))
         )
     }
 
@@ -844,6 +859,19 @@ impl<'a> Mem<'a> {
         self.text_origin = None;
     }
 
+    // MemSetTypeFlag(MEM_Null) hides the previous type without releasing its payload.
+    fn set_vdbe_result_null(&mut self) {
+        self.cell = match std::mem::replace(&mut self.cell, Cell::Null) {
+            Cell::Resource(resource) => Cell::RetainedResource {
+                _resource: resource,
+            },
+            retained @ Cell::RetainedResource { .. } => retained,
+            _ => Cell::Null,
+        };
+        self.soft_null();
+        self.subtype = None;
+    }
+
     fn reset(&mut self) {
         self.set_null();
         self.buffer = CellBuffer::new();
@@ -852,7 +880,11 @@ impl<'a> Mem<'a> {
     pub fn release(&mut self) {
         if matches!(
             self.cell,
-            Cell::Aggregate(_) | Cell::Pointer(Pointer::Owned(_)) | Cell::RowSet(_)
+            Cell::Resource(
+                CellResource::Aggregate(_)
+                    | CellResource::Pointer(Pointer::Owned(_))
+                    | CellResource::RowSet(_)
+            ) | Cell::RetainedResource { .. }
         ) || matches!(self.storage, Storage::External { .. })
         {
             self.reset();
@@ -1281,11 +1313,12 @@ impl<'a> Mem<'a> {
     ) -> DbResult<()> {
         let tag = copy_bytes(tag)?;
         self.reset();
-        self.cell = Cell::Pointer(Pointer::Owned(Arc::new(PointerValue {
+        let value = PointerValue {
             object,
             tag,
             _destructor: destructor,
-        })));
+        };
+        self.cell = Cell::Resource(CellResource::Pointer(Pointer::Owned(Arc::new(value))));
         self.subtype = Some(POINTER_SUBTYPE);
         Ok(())
     }
@@ -1296,7 +1329,9 @@ impl<'a> Mem<'a> {
         access: impl FnOnce(&T) -> R,
     ) -> Option<R> {
         match &self.cell {
-            Cell::Pointer(pointer) if self.subtype == Some(POINTER_SUBTYPE) => {
+            Cell::Resource(CellResource::Pointer(pointer))
+                if self.subtype == Some(POINTER_SUBTYPE) =>
+            {
                 pointer.with(expected_tag, access)
             }
             _ => None,
@@ -1310,13 +1345,13 @@ impl<'a> Mem<'a> {
             .memory
             .clone()
             .map_or_else(RowSet::new, RowSet::with_memory);
-        self.cell = Cell::RowSet(Box::new(rowset));
+        self.cell = Cell::Resource(CellResource::RowSet(Box::new(rowset)));
         self.rowset_mut().expect("new rowset")
     }
 
     pub fn rowset_mut(&mut self) -> Option<&mut RowSet> {
         match &mut self.cell {
-            Cell::RowSet(rowset) => Some(rowset),
+            Cell::Resource(CellResource::RowSet(rowset)) => Some(rowset),
             _ => None,
         }
     }
@@ -1356,12 +1391,14 @@ impl<'a> Mem<'a> {
     fn copy_metadata(&mut self, from: &Mem<'_>) -> DbResult<()> {
         self.set_null();
         self.cell = match &from.cell {
-            Cell::Null => Cell::Null,
+            Cell::Null | Cell::RetainedResource { .. } => Cell::Null,
             Cell::ClearedNull => Cell::ClearedNull,
             Cell::NoChange => Cell::NoChange,
             Cell::Sql => Cell::Sql,
-            Cell::Pointer(pointer) => Cell::Pointer(pointer.borrow()),
-            Cell::RowSet(_) | Cell::Aggregate(_) => {
+            Cell::Resource(CellResource::Pointer(pointer)) => {
+                Cell::Resource(CellResource::Pointer(pointer.borrow()))
+            }
+            Cell::Resource(_) => {
                 return Err(error(ResultCode::MISUSE, "cannot copy a VM resource"));
             }
         };
@@ -1825,6 +1862,14 @@ pub trait FunctionHost {
     fn load_extension(&mut self, path: &[u8], entry: Option<&[u8]>) -> DbResult<()>;
 }
 
+#[derive(Default)]
+struct ScopedCallbackOptions<'a> {
+    invocation: ScalarInvocation<'a>,
+    host: Option<&'a mut dyn FunctionHost>,
+    argument_aux_data: Option<&'a mut dyn ArgumentAuxData>,
+    retain_result_payload: bool,
+}
+
 /// Observable outputs of one aggregate step, including when the callback fails.
 #[must_use]
 pub struct AggregateStepOutcome {
@@ -2232,7 +2277,15 @@ impl Mem<'_> {
         collation: Option<ResolvedCollation<'_>>,
         invocation: ScalarInvocation<'_>,
     ) -> DbResult<()> {
-        self.call_scalar_inner(function, args, collation, invocation, None, None)
+        self.call_scalar_inner(
+            function,
+            args,
+            collation,
+            ScopedCallbackOptions {
+                invocation,
+                ..ScopedCallbackOptions::default()
+            },
+        )
     }
 
     /// Run a scalar with live connection capabilities alongside statement services.
@@ -2244,7 +2297,16 @@ impl Mem<'_> {
         invocation: ScalarInvocation<'invocation>,
         host: &'invocation mut dyn FunctionHost,
     ) -> DbResult<()> {
-        self.call_scalar_inner(function, args, collation, invocation, Some(host), None)
+        self.call_scalar_inner(
+            function,
+            args,
+            collation,
+            ScopedCallbackOptions {
+                invocation,
+                host: Some(host),
+                ..ScopedCallbackOptions::default()
+            },
+        )
     }
 
     /// Run a scalar with the executing opcode's borrowed argument cache, in
@@ -2264,13 +2326,20 @@ impl Mem<'_> {
             function,
             args,
             collation,
-            invocation,
-            host,
-            Some(argument_aux_data),
+            ScopedCallbackOptions {
+                invocation,
+                host,
+                argument_aux_data: Some(argument_aux_data),
+                ..ScopedCallbackOptions::default()
+            },
         )
     }
 
-    fn call_scalar_inner<'invocation>(
+    /// Run a VDBE Function or PureFunc callback. The result starts as SQL NULL
+    /// without releasing its prior payload. The payload remains until a result
+    /// setter replaces it or the cell is released.
+    /// The VM still owns argument auxdata retention for the opcode.
+    pub fn call_vdbe_scalar<'invocation>(
         &mut self,
         function: &FuncDef,
         args: &[FunctionValue<'_>],
@@ -2279,19 +2348,37 @@ impl Mem<'_> {
         host: Option<&'invocation mut dyn FunctionHost>,
         argument_aux_data: Option<&'invocation mut dyn ArgumentAuxData>,
     ) -> DbResult<()> {
+        self.call_scalar_inner(
+            function,
+            args,
+            collation,
+            ScopedCallbackOptions {
+                invocation,
+                host,
+                argument_aux_data,
+                retain_result_payload: true,
+            },
+        )
+    }
+
+    fn call_scalar_inner(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+        collation: Option<ResolvedCollation<'_>>,
+        options: ScopedCallbackOptions<'_>,
+    ) -> DbResult<()> {
         let FunctionImplementation::Scalar(callback) = &function.implementation else {
             return Err(error(ResultCode::MISUSE, "scalar callback required"));
         };
-        self.call_scoped_callback(
+        self.call_scoped_callback_inner(
             |ctx, args| {
                 callback(ctx, args);
                 Ok(())
             },
             args,
             collation,
-            invocation,
-            host,
-            argument_aux_data,
+            options,
         )
     }
 
@@ -2308,15 +2395,39 @@ impl Mem<'_> {
         host: Option<&'invocation mut dyn FunctionHost>,
         argument_aux_data: Option<&'invocation mut dyn ArgumentAuxData>,
     ) -> DbResult<()> {
+        self.call_scoped_callback_inner(
+            callback,
+            args,
+            collation,
+            ScopedCallbackOptions {
+                invocation,
+                host,
+                argument_aux_data,
+                ..ScopedCallbackOptions::default()
+            },
+        )
+    }
+
+    fn call_scoped_callback_inner(
+        &mut self,
+        callback: impl FnOnce(&mut dyn FunctionContext, &[FunctionValue<'_>]) -> DbResult<()>,
+        args: &[FunctionValue<'_>],
+        collation: Option<ResolvedCollation<'_>>,
+        options: ScopedCallbackOptions<'_>,
+    ) -> DbResult<()> {
         let connection = self.connection.clone();
         let mut state = None;
-        self.set_null();
+        if options.retain_result_payload {
+            self.set_vdbe_result_null();
+        } else {
+            self.set_null();
+        }
         let mut ctx = CallbackContext::new(self, &mut state, &connection);
         ctx.args = args;
         ctx.collation = collation;
-        ctx.invocation = invocation;
-        ctx.host = host;
-        ctx.argument_aux_data = argument_aux_data;
+        ctx.invocation = options.invocation;
+        ctx.host = options.host;
+        ctx.argument_aux_data = options.argument_aux_data;
         let result = callback(&mut ctx, args);
         ctx.finish().and(result)
     }
@@ -2326,12 +2437,14 @@ impl Mem<'_> {
             return Err(error(ResultCode::MISUSE, "aggregate callback required"));
         };
         self.set_null();
-        self.cell = Cell::Aggregate(Aggregate::new(self, finalize, None));
+        self.cell = Cell::Resource(CellResource::Aggregate(Aggregate::new(
+            self, finalize, None,
+        )));
         Ok(())
     }
 
     pub fn aggregate_state(&mut self) -> Option<&mut Option<Box<dyn Any + Send>>> {
-        if let Cell::Aggregate(aggregate) = &mut self.cell {
+        if let Cell::Resource(CellResource::Aggregate(aggregate)) = &mut self.cell {
             Some(&mut aggregate.state)
         } else {
             None
@@ -2356,9 +2469,11 @@ impl Mem<'_> {
         };
         if self.is_null() {
             self.set_null();
-            self.cell = Cell::Aggregate(Aggregate::new(self, finalize, None));
+            self.cell = Cell::Resource(CellResource::Aggregate(Aggregate::new(
+                self, finalize, None,
+            )));
         }
-        let Cell::Aggregate(aggregate) = &mut self.cell else {
+        let Cell::Resource(CellResource::Aggregate(aggregate)) = &mut self.cell else {
             return rejected("aggregate accumulator required");
         };
         let mut out = Mem::for_connection(aggregate.connection.clone());
@@ -2378,7 +2493,7 @@ impl Mem<'_> {
         if self.is_null() {
             self.init_aggregate(function)?;
         }
-        let Cell::Aggregate(aggregate) = &mut self.cell else {
+        let Cell::Resource(CellResource::Aggregate(aggregate)) = &mut self.cell else {
             return Err(error(ResultCode::MISUSE, "aggregate accumulator required"));
         };
         let (out, callback_error) = aggregate.run_finalize();
@@ -2397,8 +2512,8 @@ impl Mem<'_> {
         };
         let mut empty = None;
         let state = match &mut self.cell {
-            Cell::Aggregate(aggregate) => &mut aggregate.state,
-            Cell::Null | Cell::ClearedNull => &mut empty,
+            Cell::Resource(CellResource::Aggregate(aggregate)) => &mut aggregate.state,
+            Cell::Null | Cell::ClearedNull | Cell::RetainedResource { .. } => &mut empty,
             _ => return Err(error(ResultCode::MISUSE, "aggregate accumulator required")),
         };
         if self.connection.memory.is_some() && out.connection.memory.is_none() {
@@ -2410,7 +2525,9 @@ impl Mem<'_> {
         (window.value)(&mut ctx);
         let result = ctx.finish();
         if empty.is_some() {
-            self.cell = Cell::Aggregate(Aggregate::new(self, finalize, empty));
+            self.cell = Cell::Resource(CellResource::Aggregate(Aggregate::new(
+                self, finalize, empty,
+            )));
         }
         result
     }
@@ -4287,6 +4404,101 @@ mod tests {
             ),
             Err(direct_error)
         );
+    }
+
+    #[test]
+    fn vdbe_scalar_releases_external_result_at_the_setter_not_callback_entry() {
+        for retain in [false, true] {
+            let destroyed = Arc::new(AtomicUsize::new(0));
+            let mut out = Mem::default();
+            out.set_text(
+                Some(ByteSource::External {
+                    bytes: b"old result",
+                    class: TypeId::of::<u32>(),
+                    destructor: FuncDestructor::new({
+                        let destroyed = Arc::clone(&destroyed);
+                        move || {
+                            destroyed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }),
+                }),
+                ByteLength::Exact(b"old result".len()),
+            )
+            .unwrap();
+            let write_result = scalar(
+                b"write_result",
+                Arc::new({
+                    let destroyed = Arc::clone(&destroyed);
+                    move |ctx, _| {
+                        assert_eq!(destroyed.load(Ordering::Relaxed), usize::from(!retain));
+                        ctx.set_result(Value::Integer(42));
+                        assert_eq!(destroyed.load(Ordering::Relaxed), 1);
+                    }
+                }),
+            );
+            if retain {
+                out.call_vdbe_scalar(
+                    &write_result,
+                    &[],
+                    None,
+                    ScalarInvocation::default(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            } else {
+                out.call_scalar(&write_result, &[], None).unwrap();
+            }
+            assert_eq!(out.value_ref().unwrap(), ValueRef::Integer(42));
+            drop(out);
+            assert_eq!(destroyed.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn vdbe_scalar_without_result_hides_pointer_until_cell_release() {
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let mut out = Mem::default();
+        out.set_pointer(
+            42_u32,
+            b"test",
+            Some(FuncDestructor::new({
+                let destroyed = Arc::clone(&destroyed);
+                move || {
+                    destroyed.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+        )
+        .unwrap();
+        let no_result = scalar(
+            b"no_result",
+            Arc::new({
+                let destroyed = Arc::clone(&destroyed);
+                move |_, _| assert_eq!(destroyed.load(Ordering::Relaxed), 0)
+            }),
+        );
+        for _ in 0..2 {
+            out.call_vdbe_scalar(
+                &no_result,
+                &[],
+                None,
+                ScalarInvocation::default(),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(out.value_ref().unwrap(), ValueRef::Null);
+            assert_eq!(out.subtype(), None);
+            assert!(matches!(
+                out.callback_value().to_sql_result(),
+                Ok(Value::Null)
+            ));
+            out.set_subtype(Some(POINTER_SUBTYPE));
+            assert_eq!(out.with_pointer(b"test", |value: &u32| *value), None);
+        }
+        assert_eq!(destroyed.load(Ordering::Relaxed), 0);
+        out.release();
+        assert_eq!(destroyed.load(Ordering::Relaxed), 1);
     }
 
     #[test]
