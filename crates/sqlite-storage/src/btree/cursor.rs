@@ -160,6 +160,23 @@ fn with_cursor_state<T>(
 }
 
 impl BtCursor {
+    /// Prevent other cursors from saving this cursor's position while pinned.
+    pub fn set_pinned(
+        &mut self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        pinned: bool,
+    ) -> DbResult<()> {
+        check_cursor(tree, guard, self)?;
+        let mut data = self.data.lock().expect("B-tree cursor lock");
+        match (data.flags & BTCF_PINNED != 0, pinned) {
+            (false, true) => pin(&mut data),
+            (true, false) => unpin(&mut data),
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Replace the cursor hints, optionally discarding its current or saved position.
     /// Accepts zero, `BTREE_SEEK_EQ`, or `BTREE_BULKLOAD`.
     pub fn configure(
@@ -2371,6 +2388,46 @@ mod tests {
             );
             assert_eq!(cursor.path.pages().len(), 1);
         }
+    }
+
+    #[test]
+    fn admitted_cursor_pin_blocks_saving_its_position_until_unpinned() {
+        if !isolated("admitted_cursor_pin_blocks_saving_its_position_until_unpinned") {
+            return;
+        }
+        let mut locks = BtreeLocks::default();
+        let shared = shared(&[page(1, 13, 0, &[table_cell(7, b"row")])]);
+        let mut tree = Btree::attach(&mut locks, Arc::new(BtShared::new(shared, false))).unwrap();
+        tree.state.transaction = TransactionState::Read;
+        let guard = tree.enter(&locks).unwrap();
+        let mut cursor = open_cursor_locked(&tree, &guard, 1, 0, None).unwrap();
+        assert_eq!(cursor.first(&tree, &guard).unwrap(), CursorPosition::Row);
+
+        cursor.set_pinned(&tree, &guard, true).unwrap();
+        let foreign = BtreeLocks::default();
+        assert_eq!(
+            cursor
+                .set_pinned(&tree, &foreign.enter_all(), false)
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+        {
+            let mut shared = tree.shared.state.lock().unwrap();
+            assert_eq!(
+                page::save_all_cursors(&mut shared, 1, None)
+                    .unwrap_err()
+                    .code,
+                ResultCode(2835)
+            );
+        }
+        assert_eq!(cursor.integer_key(&tree, &guard).unwrap(), 7);
+        cursor.set_pinned(&tree, &guard, false).unwrap();
+        page::save_all_cursors(&mut tree.shared.state.lock().unwrap(), 1, None).unwrap();
+        assert_eq!(
+            cursor.seek_table(&tree, &guard, 7, false).unwrap(),
+            Ordering::Equal
+        );
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::btreeint::{
     PTF_LEAFDATA,
 };
 use crate::pager::journal::JournalPager;
-use crate::pager::{ClosePolicy, DbPage, Pager, Pgno};
+use crate::pager::{ClosePolicy, DbPage, JournalMode, Pager, Pgno};
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
 use core::sqliteint::{
     BusyHandler, DbError, DbResult, FileName, InterruptFlag, ResultCode, SavepointOp,
@@ -511,6 +511,63 @@ pub fn set_pager_flags(tree: &Btree, guard: &BtreeGuard<'_>, flags: u8) -> DbRes
     })
 }
 
+pub fn journal_mode(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<JournalMode> {
+    with_shared(tree, guard, |shared| Ok(shared.pager.journal_mode()))
+}
+
+/// Check the pager before starting a journal-mode transition.
+pub fn can_change_journal_mode(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<bool> {
+    with_shared(tree, guard, |shared| {
+        Ok(shared.pager.can_change_journal_mode())
+    })
+}
+
+fn wal_eligible(pager: &dyn Pager) -> bool {
+    pager
+        .filename(true)
+        .is_some_and(|name| !name.path.is_empty())
+        && pager.wal_supported()
+}
+
+/// Report whether this database has a persistent filename and VFS support for WAL.
+pub fn wal_supported(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<bool> {
+    with_shared(tree, guard, |shared| {
+        Ok(wal_eligible(shared.pager.as_ref()))
+    })
+}
+
+/// Set the pager's mode and return the effective mode. The caller checks
+/// eligibility before the transition and coordinates WAL close and file-header
+/// version updates; this operation alone does not change the file format.
+pub fn set_journal_mode(
+    tree: &Btree,
+    guard: &BtreeGuard<'_>,
+    mode: JournalMode,
+    busy: Option<&mut BusyHandler>,
+) -> DbResult<JournalMode> {
+    with_pager_busy(tree, guard, busy, |shared| {
+        let pager = &mut shared.pager;
+        if mode.is_wal() && !wal_eligible(pager.as_ref()) {
+            return Ok(pager.journal_mode());
+        }
+        Ok(pager.set_journal_mode(mode))
+    })
+}
+
+/// Checkpoint and close WAL without changing journal mode. The exclusive lock
+/// attempt does not retry: on contention return BUSY without consuming the WAL.
+pub fn close_wal(tree: &Btree, guard: &BtreeGuard<'_>, interrupt: &InterruptFlag) -> DbResult<()> {
+    with_shared(tree, guard, |shared| {
+        if shared.transaction != TransactionState::None {
+            return Err(DbError::new(
+                ResultCode::LOCKED,
+                "B-tree transaction blocks WAL close",
+            ));
+        }
+        shared.pager.close_wal(interrupt)
+    })
+}
+
 fn reserve_bytes(geometry: PageGeometry) -> u8 {
     (geometry.page_size().get() - geometry.usable_size()) as u8
 }
@@ -857,13 +914,13 @@ fn busy_retry(busy: &mut Option<&mut BusyHandler>) -> bool {
     busy.as_deref_mut().is_some_and(btree_invoke_busy_handler)
 }
 
-struct CommitBusy<'a> {
+struct PagerBusy<'a> {
     shared: &'a mut BtSharedState,
     caller: &'a mut BusyHandler,
     handler: Arc<Mutex<BusyHandler>>,
 }
 
-impl Drop for CommitBusy<'_> {
+impl Drop for PagerBusy<'_> {
     fn drop(&mut self) {
         self.shared.pager.set_busy_handler(BusyHandler::new(None));
         let mut handler = self
@@ -874,7 +931,7 @@ impl Drop for CommitBusy<'_> {
     }
 }
 
-fn with_commit_busy<T>(
+fn with_pager_busy<T>(
     tree: &Btree,
     guard: &BtreeGuard<'_>,
     busy: Option<&mut BusyHandler>,
@@ -891,7 +948,7 @@ fn with_commit_busy<T>(
                 BusyHandler::new(None),
             )));
             let forward = Arc::clone(&handler);
-            let scope = CommitBusy {
+            let scope = PagerBusy {
                 shared,
                 caller,
                 handler,
@@ -1119,7 +1176,7 @@ pub fn commit_phase_one(
         return Ok(());
     }
     auto_vacuum_commit(tree, guard, options)?;
-    with_commit_busy(tree, guard, options.busy.as_deref_mut(), |shared| {
+    with_pager_busy(tree, guard, options.busy.as_deref_mut(), |shared| {
         if shared.truncate_on_commit {
             shared.pager.truncate_image(shared.page_count);
         }
@@ -1621,7 +1678,7 @@ fn auto_vacuum_commit(
         free
     };
     let final_size = with_page_diagnostics(|| final_db_size(geometry, original, vacuum))?;
-    let (result, cleanup) = with_commit_busy(tree, guard, options.busy.as_deref_mut(), |shared| {
+    let (result, cleanup) = with_pager_busy(tree, guard, options.busy.as_deref_mut(), |shared| {
         let result = (|| {
             if final_size < original {
                 save_all_cursors(shared, 0, None)?;
@@ -1661,7 +1718,7 @@ fn auto_vacuum_commit(
 mod tests {
     use super::*;
     use crate::btree::{cursor, mutation, page, BtreePayload, BTREE_INTKEY, BTREE_WRCSR};
-    use crate::pager::{JournalMode, LockingMode, PAGER_CACHESPILL, PAGER_SYNCHRONOUS_NORMAL};
+    use crate::pager::{LockingMode, PAGER_CACHESPILL, PAGER_SYNCHRONOUS_NORMAL};
     use std::cmp::Ordering;
     use std::fs::{self, File};
     use std::path::PathBuf;
@@ -1943,6 +2000,128 @@ mod tests {
         );
         let main = fs::read(Path::new(OsStr::from_bytes(&name.path))).unwrap();
         assert_eq!(get_4byte(&main[SCHEMA_COOKIE..]).unwrap(), 0);
+        drop(guard);
+        close_tree(&mut locks, tree);
+    }
+
+    #[test]
+    fn journal_mode_checks_admission_and_keeps_wal_disabled_for_unnamed_databases() {
+        if !isolated("journal_mode_checks_admission_and_keeps_wal_disabled_for_unnamed_databases") {
+            return;
+        }
+        let mut locks = BtreeLocks::default();
+        let tree = open(&mut locks, vfs(), None, BTREE_MEMORY, WRITE_FLAGS).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        let foreign = BtreeLocks::default();
+        let wrong_guard = foreign.enter_all();
+        let interrupt = InterruptFlag::default();
+        assert_eq!(
+            journal_mode(&tree, &wrong_guard).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            can_change_journal_mode(&tree, &wrong_guard)
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            wal_supported(&tree, &wrong_guard).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            set_journal_mode(&tree, &wrong_guard, JournalMode::Off, None)
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            close_wal(&tree, &wrong_guard, &interrupt).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert!(!wal_supported(&tree, &guard).unwrap());
+        assert_eq!(journal_mode(&tree, &guard).unwrap(), JournalMode::Memory);
+        assert_eq!(
+            set_journal_mode(&tree, &guard, JournalMode::Wal, None).unwrap(),
+            JournalMode::Memory
+        );
+        assert_eq!(
+            set_journal_mode(&tree, &guard, JournalMode::Off, None).unwrap(),
+            JournalMode::Off
+        );
+        drop(guard);
+        close_tree(&mut locks, tree);
+    }
+
+    #[test]
+    fn journal_mode_can_leave_wal_after_a_contending_reader_releases_its_lock() {
+        if !isolated("journal_mode_can_leave_wal_after_a_contending_reader_releases_its_lock") {
+            return;
+        }
+        let directory = TestDb::new();
+        let name = directory.name();
+        let path = Path::new(OsStr::from_bytes(&name.path));
+        let wal_path = directory.0.join("test.db-wal");
+        let vfs: Arc<dyn Vfs> = Arc::new(UnixVfs::new(b"btree-wal-close", LockingStyle::Exclusive));
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(&mut locks, Arc::clone(&vfs), Some(&name), 0, WRITE_FLAGS).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        let interrupt = InterruptFlag::default();
+        assert!(can_change_journal_mode(&tree, &guard).unwrap());
+        assert!(wal_supported(&tree, &guard).unwrap());
+        assert_eq!(journal_mode(&tree, &guard).unwrap(), JournalMode::Delete);
+        mutation::set_version(&mut tree, &guard, 2, |tree, mode| {
+            begin_transaction(tree, &guard, mode, None, BeginOptions::default())
+        })
+        .unwrap();
+        assert_eq!(
+            set_journal_mode(&tree, &guard, JournalMode::Wal, None).unwrap(),
+            JournalMode::Wal
+        );
+        commit_all(&mut tree, &guard);
+
+        begin(&mut tree, &guard, TransactionRequest::Write);
+        mutation::update_meta(&tree, &guard, SCHEMA_VERSION_SLOT, 24).unwrap();
+        assert!(!can_change_journal_mode(&tree, &guard).unwrap());
+        assert_eq!(
+            close_wal(&tree, &guard, &interrupt).unwrap_err().code,
+            ResultCode::LOCKED
+        );
+        commit_all(&mut tree, &guard);
+
+        let before = fs::read(path).unwrap();
+        let mut reader_locks = BtreeLocks::default();
+        let mut reader = open(&mut reader_locks, vfs, Some(&name), 0, WRITE_FLAGS).unwrap();
+        let reader_guard = reader.enter(&reader_locks).unwrap();
+        begin(&mut reader, &reader_guard, TransactionRequest::Read);
+        assert_eq!(
+            mutation::get_meta(&reader, &reader_guard, SCHEMA_VERSION_SLOT).unwrap(),
+            24
+        );
+        assert_eq!(
+            close_wal(&tree, &guard, &interrupt).unwrap_err().code,
+            ResultCode::BUSY
+        );
+        assert_eq!(journal_mode(&tree, &guard).unwrap(), JournalMode::Wal);
+        assert_eq!(fs::read(path).unwrap(), before);
+        drop(reader_guard);
+        close_tree(&mut reader_locks, reader);
+
+        close_wal(&tree, &guard, &interrupt).unwrap();
+        assert!(!wal_path.exists());
+        assert_eq!(journal_mode(&tree, &guard).unwrap(), JournalMode::Wal);
+        assert_eq!(
+            set_journal_mode(&tree, &guard, JournalMode::Delete, None).unwrap(),
+            JournalMode::Delete
+        );
+        mutation::set_version(&mut tree, &guard, 1, |tree, mode| {
+            begin_transaction(tree, &guard, mode, None, BeginOptions::default())
+        })
+        .unwrap();
+        commit_all(&mut tree, &guard);
+        let after = fs::read(path).unwrap();
+        assert_eq!(&after[18..20], &[1, 1]);
+        assert_eq!(get_4byte(&after[SCHEMA_COOKIE..]).unwrap(), 24);
         drop(guard);
         close_tree(&mut locks, tree);
     }
@@ -2240,6 +2419,46 @@ mod tests {
         fn shm_unmap(&mut self, _: bool) -> DbResult<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn journal_mode_retries_contended_shared_lock_during_cleanup() {
+        if !isolated("journal_mode_retries_contended_shared_lock_during_cleanup") {
+            return;
+        }
+        let directory = TestDb::new();
+        let contention = Contention::new(LockLevel::Shared, true);
+        let mut locks = BtreeLocks::default();
+        let tree = open(
+            &mut locks,
+            contention.vfs(),
+            Some(&directory.name()),
+            0,
+            WRITE_FLAGS,
+        )
+        .unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        assert!(!wal_supported(&tree, &guard).unwrap());
+        assert_eq!(
+            set_journal_mode(&tree, &guard, JournalMode::Wal, None).unwrap(),
+            JournalMode::Delete
+        );
+        set_journal_mode(&tree, &guard, JournalMode::Persist, None).unwrap();
+
+        let cache = Arc::clone(&tree.shared);
+        let mut busy = BusyHandler::new(Some(Box::new(move |count| {
+            assert_eq!(count, 0);
+            assert!(cache.state.checked_out_here());
+            contention.blocked.store(false, AtomicOrdering::Relaxed);
+            true
+        })));
+        assert_eq!(
+            set_journal_mode(&tree, &guard, JournalMode::Delete, Some(&mut busy)).unwrap(),
+            JournalMode::Delete
+        );
+        assert_eq!(busy.count, 1);
+        drop(guard);
+        close_tree(&mut locks, tree);
     }
 
     #[test]
