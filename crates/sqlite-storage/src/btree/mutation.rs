@@ -2426,17 +2426,11 @@ mod tests {
         assert!(data[3..].iter().all(|&byte| byte == 0));
 
         delete(&mut tree, &guard, &mut writer, BTREE_SAVEPOSITION, None).unwrap();
-        page::restore_cursor_position(&tree, &guard, &mut writer, get_and_init_page, None, None)
-            .unwrap();
-        {
-            let mut shared = tree.shared.state.lock().unwrap();
-            let mut data = writer.data.lock().unwrap();
-            assert_eq!(
-                cursor::next(&mut shared, &mut data, 0, get_and_init_page, no_restore).unwrap(),
-                CursorPosition::Row
-            );
-            assert_eq!(cursor::integer_key(&shared, &mut data).unwrap(), -9);
-        }
+        assert_eq!(
+            writer.next(&tree, &guard, 0, None).unwrap(),
+            CursorPosition::Row
+        );
+        assert_eq!(writer.integer_key(&tree, &guard).unwrap(), -9);
         let (mut counts, mut message) = ([Value::Null, Value::Null], Vec::new());
         assert_eq!(
             integrity_check(
@@ -2462,15 +2456,11 @@ mod tests {
         }
         assert_eq!(seek(&tree, &writer, 10), Ordering::Equal);
         delete(&mut tree, &guard, &mut writer, BTREE_SAVEPOSITION, None).unwrap();
-        {
-            let mut shared = tree.shared.state.lock().unwrap();
-            let mut data = writer.data.lock().unwrap();
-            assert_eq!(
-                cursor::previous(&mut shared, &mut data, 0, get_and_init_page, no_restore).unwrap(),
-                CursorPosition::Row
-            );
-            assert_eq!(cursor::integer_key(&shared, &mut data).unwrap(), 9);
-        }
+        assert_eq!(
+            writer.previous(&tree, &guard, 0, None).unwrap(),
+            CursorPosition::Row
+        );
+        assert_eq!(writer.integer_key(&tree, &guard).unwrap(), 9);
         cursor::close_cursor(&tree, &guard, writer).unwrap();
         cursor::close_cursor(&tree, &guard, blob).unwrap();
         assert_eq!(drop_table(&mut tree, &guard, root).unwrap(), None);
@@ -2946,26 +2936,29 @@ mod tests {
         assert!(!current(&handle.data.lock().unwrap()).unwrap().page.leaf);
         let removed = payload(&tree, &handle)[2];
         delete(&mut tree, &guard, &mut handle, BTREE_SAVEPOSITION, None).unwrap();
-        page::restore_cursor_position(
-            &tree,
-            &guard,
-            &mut handle,
-            get_and_init_page,
-            Some(IndexRecordOps {
-                unpack: &mut unpack,
-                compare: &mut compare,
-            }),
-            None,
-        )
-        .unwrap();
-        {
-            let mut shared = tree.shared.state.lock().unwrap();
-            let mut data = handle.data.lock().unwrap();
-            assert_eq!(
-                cursor::next(&mut shared, &mut data, 0, get_and_init_page, no_restore).unwrap(),
-                CursorPosition::Row
-            );
-        }
+        assert_eq!(
+            handle.next(&tree, &guard, 0, None).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        let mut compare_during_restore = |bytes: &[u8], key: &mut UnpackedRecord<'_>| {
+            drop(tree.shared.state.try_lock().expect("no shared-state guard"));
+            tree.read_view(&guard)?;
+            compare(bytes, key)
+        };
+        assert_eq!(
+            handle
+                .next(
+                    &tree,
+                    &guard,
+                    0,
+                    Some(IndexRecordOps {
+                        unpack: &mut unpack,
+                        compare: &mut compare_during_restore,
+                    }),
+                )
+                .unwrap(),
+            CursorPosition::Row
+        );
         assert_eq!(payload(&tree, &handle), [2, 1, removed + 1]);
         assert_eq!(count(&tree, &guard, &handle, &interrupt).unwrap(), 119);
         let (mut counts, mut message) = ([Value::Null, Value::Null], Vec::new());

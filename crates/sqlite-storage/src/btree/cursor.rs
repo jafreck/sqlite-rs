@@ -1,5 +1,6 @@
 //! Cursor operations used by the B-tree facade and the mutation code.
 
+use super::page::{self, get_and_init_page, IndexRecordOps};
 use super::{BtCursor, Btree, CursorPosition, BTREE_FORDELETE, BTREE_SINGLE, BTREE_WRCSR};
 use crate::btmutex::{BtreeGuard, BtreeLocks};
 use crate::btreeint::{
@@ -151,11 +152,166 @@ fn check_cursor(tree: &Btree, guard: &BtreeGuard<'_>, cursor: &BtCursor) -> DbRe
 fn with_cursor_state<T>(
     tree: &Btree,
     cursor: &BtCursor,
-    access: impl FnOnce(&mut BtSharedState, &mut CursorData) -> T,
-) -> T {
-    let mut shared = tree.shared.state.lock().expect("B-tree data lock");
+    access: impl FnOnce(&mut BtSharedState, &mut CursorData) -> DbResult<T>,
+) -> DbResult<T> {
+    let mut shared = tree.shared.state.lock()?;
     let mut data = cursor.data.lock().expect("B-tree cursor lock");
     access(&mut shared, &mut data)
+}
+
+impl BtCursor {
+    /// Position at the first row of the table or index.
+    pub fn first(&mut self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<CursorPosition> {
+        self.with_admitted_state(tree, guard, |shared, data| {
+            first(shared, data, get_and_init_page)
+        })
+    }
+
+    /// Position at the last row of the table or index.
+    pub fn last(&mut self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<CursorPosition> {
+        self.with_admitted_state(tree, guard, |shared, data| {
+            last(shared, data, get_and_init_page)
+        })
+    }
+
+    /// Advance one row. A saved index position needs `index` to restore it;
+    /// table cursors can always pass `None`.
+    pub fn next(
+        &mut self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        flags: u8,
+        index: Option<IndexRecordOps<'_>>,
+    ) -> DbResult<CursorPosition> {
+        self.step(tree, guard, flags, index, StepDirection::Next)
+    }
+
+    /// Move back one row, with the same restore requirements as [`Self::next`].
+    pub fn previous(
+        &mut self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        flags: u8,
+        index: Option<IndexRecordOps<'_>>,
+    ) -> DbResult<CursorPosition> {
+        self.step(tree, guard, flags, index, StepDirection::Previous)
+    }
+
+    /// Compare the positioned rowid with `rowid`, or return `Less` with
+    /// [`Self::eof`] true if the table is empty.
+    pub fn seek_table(
+        &mut self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        rowid: i64,
+        bias_right: bool,
+    ) -> DbResult<Ordering> {
+        self.with_admitted_state(tree, guard, |shared, data| {
+            seek_table(shared, data, rowid, bias_right, get_and_init_page)
+        })
+    }
+
+    /// Return whether the cursor is not positioned on a row.
+    pub fn eof(&self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<bool> {
+        self.with_admitted_state(tree, guard, |_, data| Ok(eof(data)))
+    }
+
+    /// Read the rowid of the current table row.
+    pub fn integer_key(&mut self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<i64> {
+        self.with_positioned_state(tree, guard, |shared, data| integer_key(shared, data))
+    }
+
+    /// Return the payload length of the current row, including overflow bytes.
+    pub fn payload_size(&mut self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<u32> {
+        self.with_positioned_state(tree, guard, |shared, data| payload_size(shared, data))
+    }
+
+    /// Copy an in-bounds range of the current row's payload, without restoring
+    /// a moved cursor or lending a view of a pinned page to the caller.
+    pub fn read_payload(
+        &mut self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        offset: u32,
+        output: &mut [u8],
+    ) -> DbResult<()> {
+        self.with_positioned_state(tree, guard, |shared, data| {
+            read_payload(shared, data, offset, output)
+        })
+    }
+
+    fn with_admitted_state<T>(
+        &self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        access: impl FnOnce(&mut BtSharedState, &mut CursorData) -> DbResult<T>,
+    ) -> DbResult<T> {
+        check_cursor(tree, guard, self)?;
+        page::with_page_diagnostics(|| {
+            with_cursor_state(tree, self, |shared, data| {
+                if let CursorState::Fault(error) = &data.state {
+                    return Err(error.clone());
+                }
+                if tree.state.transaction == TransactionState::None || shared.page_one.is_none() {
+                    return Err(DbError::new(
+                        ResultCode::MISUSE,
+                        "B-tree cursor requires an active transaction",
+                    ));
+                }
+                access(shared, data)
+            })
+        })
+    }
+
+    fn with_positioned_state<T>(
+        &self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        access: impl FnOnce(&mut BtSharedState, &mut CursorData) -> DbResult<T>,
+    ) -> DbResult<T> {
+        self.with_admitted_state(tree, guard, |shared, data| {
+            if !is_valid(data) {
+                return Err(DbError::new(
+                    ResultCode::MISUSE,
+                    "B-tree cursor is not positioned on a row",
+                ));
+            }
+            access(shared, data)
+        })
+    }
+
+    fn step(
+        &mut self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        flags: u8,
+        index: Option<IndexRecordOps<'_>>,
+        direction: StepDirection,
+    ) -> DbResult<CursorPosition> {
+        let advance = |shared: &mut BtSharedState, data: &mut CursorData| match direction {
+            StepDirection::Next => next(shared, data, flags, get_and_init_page, no_restore),
+            StepDirection::Previous => previous(shared, data, flags, get_and_init_page, no_restore),
+        };
+        page::with_page_diagnostics(|| {
+            if let Some(position) = self.with_admitted_state(tree, guard, |shared, data| {
+                if !matches!(data.state, CursorState::RequireSeek { .. }) {
+                    return advance(shared, data).map(Some);
+                }
+                if data.key_info.is_some() && index.is_none() {
+                    return Err(DbError::new(
+                        ResultCode::MISUSE,
+                        "index cursor restore requires record operations",
+                    ));
+                }
+                Ok(None)
+            })? {
+                return Ok(position);
+            }
+            // Restoring an index position can invoke reentrant collations.
+            page::restore_cursor_position(tree, guard, self, get_and_init_page, index, None)?;
+            self.with_admitted_state(tree, guard, advance)
+        })
+    }
 }
 
 pub const fn cursor_size() -> usize {
@@ -745,9 +901,7 @@ pub fn seek_table(
 }
 
 fn no_restore(_: &mut BtSharedState, _: &mut CursorData) -> DbResult<()> {
-    Err(corrupt(
-        "unexpected cursor restore during a positioned seek",
-    ))
+    Err(corrupt("unexpected cursor restore"))
 }
 
 enum Payload<'a> {
@@ -1218,8 +1372,10 @@ pub fn seek_index(
             move_to_child(shared, data, child, load)
         })?;
     })();
-    with_cursor_state(tree, cursor, |_, data| invalidate_cell(data));
-    result
+    with_cursor_state(tree, cursor, |_, data| {
+        invalidate_cell(data);
+        result
+    })
 }
 
 #[cfg(test)]
@@ -1461,6 +1617,97 @@ mod tests {
     }
 
     #[test]
+    fn opaque_cursor_scans_seeks_and_reads_under_owning_admission() {
+        if !isolated("opaque_cursor_scans_seeks_and_reads_under_owning_admission") {
+            return;
+        }
+        let mut separator = 2u32.to_be_bytes().to_vec();
+        varint(&mut separator, 3);
+        let (locks, tree) = read_tree(shared(&[
+            page(1, 5, 3, &[separator]),
+            page(2, 13, 0, &[table_cell(3, b"first")]),
+            page(3, 13, 0, &[table_cell(9, b"second")]),
+            page(4, 13, 0, &[]),
+        ]));
+        let mut cursor = open_cursor(&tree, &locks, 1, 0, None).unwrap();
+        let mut other_locks = BtreeLocks::default();
+        let other = Btree::attach(&mut other_locks, Arc::clone(&tree.shared)).unwrap();
+        {
+            let guard = other.enter(&other_locks).unwrap();
+            assert_eq!(
+                cursor.first(&tree, &guard).unwrap_err().code,
+                ResultCode::MISUSE
+            );
+            assert_eq!(
+                cursor.first(&other, &guard).unwrap_err().code,
+                ResultCode::MISUSE
+            );
+        }
+        let guard = tree.enter(&locks).unwrap();
+        assert_eq!(cursor.first(&tree, &guard).unwrap(), CursorPosition::Row);
+        assert_eq!(cursor.integer_key(&tree, &guard).unwrap(), 3);
+        assert_eq!(
+            cursor.next(&tree, &guard, 0, None).unwrap(),
+            CursorPosition::Row
+        );
+        assert_eq!(cursor.integer_key(&tree, &guard).unwrap(), 9);
+        assert_eq!(
+            cursor.next(&tree, &guard, 0, None).unwrap(),
+            CursorPosition::End
+        );
+        assert!(cursor.eof(&tree, &guard).unwrap());
+        assert_eq!(cursor.last(&tree, &guard).unwrap(), CursorPosition::Row);
+        assert_eq!(cursor.integer_key(&tree, &guard).unwrap(), 9);
+        assert_eq!(
+            cursor.previous(&tree, &guard, 0, None).unwrap(),
+            CursorPosition::Row
+        );
+        assert_eq!(cursor.integer_key(&tree, &guard).unwrap(), 3);
+        assert_eq!(
+            cursor.previous(&tree, &guard, 0, None).unwrap(),
+            CursorPosition::End
+        );
+
+        assert_eq!(
+            cursor.seek_table(&tree, &guard, 3, false).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(cursor.payload_size(&tree, &guard).unwrap(), 5);
+        let mut output = [0; 3];
+        cursor.read_payload(&tree, &guard, 1, &mut output).unwrap();
+        assert_eq!(&output, b"irs");
+        assert_eq!(
+            cursor
+                .read_payload(&tree, &guard, 4, &mut output)
+                .unwrap_err()
+                .code,
+            ResultCode::CORRUPT
+        );
+        assert_eq!(
+            cursor.seek_table(&tree, &guard, 5, false).unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(cursor.integer_key(&tree, &guard).unwrap(), 9);
+
+        let mut empty = open_cursor_locked(&tree, &guard, 4, 0, None).unwrap();
+        assert_eq!(empty.first(&tree, &guard).unwrap(), CursorPosition::End);
+        assert_eq!(
+            empty.seek_table(&tree, &guard, 5, false).unwrap(),
+            Ordering::Less
+        );
+        assert!(empty.eof(&tree, &guard).unwrap());
+        assert_eq!(
+            empty
+                .read_payload(&tree, &guard, 0, &mut output)
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+        close_cursor(&tree, &guard, empty).unwrap();
+        close_cursor(&tree, &guard, cursor).unwrap();
+    }
+
+    #[test]
     fn table_seek_and_scan_skip_separator_keys_in_both_directions() {
         if !isolated("table_seek_and_scan_skip_separator_keys_in_both_directions") {
             return;
@@ -1557,7 +1804,9 @@ mod tests {
                 next(shared, data, 0, load, no_restore).unwrap();
             }
             assert!(eof(data));
-        });
+            Ok(())
+        })
+        .unwrap();
         key.default_order = Ordering::Less;
         key.equality_seen = false;
         assert_eq!(
@@ -1570,7 +1819,9 @@ mod tests {
                 with_local_payload(shared, data, |bytes| bytes[2]).unwrap(),
                 9
             );
-        });
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
