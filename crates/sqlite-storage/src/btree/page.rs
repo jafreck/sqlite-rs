@@ -350,8 +350,12 @@ pub fn sqlite3_btree_cursor_has_moved(cursor: Option<&BtCursor>) -> bool {
     cursor.is_some_and(|cursor| !cursor::is_valid(&cursor.data.lock().expect("B-tree cursor lock")))
 }
 
+pub(super) fn valid_cursor_hint_flags(hints: u8) -> bool {
+    matches!(hints, 0 | BTREE_SEEK_EQ | BTREE_BULKLOAD)
+}
+
 pub fn sqlite3_btree_cursor_hint_flags(cursor: &mut CursorData, hints: u8) {
-    assert!(matches!(hints, 0 | BTREE_SEEK_EQ | BTREE_BULKLOAD));
+    assert!(valid_cursor_hint_flags(hints));
     cursor.hints = hints;
 }
 

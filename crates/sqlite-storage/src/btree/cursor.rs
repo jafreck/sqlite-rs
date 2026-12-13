@@ -160,6 +160,36 @@ fn with_cursor_state<T>(
 }
 
 impl BtCursor {
+    /// Replace the cursor hints, optionally discarding its current or saved position.
+    /// Accepts zero, `BTREE_SEEK_EQ`, or `BTREE_BULKLOAD`.
+    pub fn configure(
+        &mut self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        clear: bool,
+        hints: u8,
+    ) -> DbResult<()> {
+        self.with_admitted_state(tree, guard, |_, data| {
+            if !page::valid_cursor_hint_flags(hints) {
+                return Err(DbError::new(
+                    ResultCode::MISUSE,
+                    "invalid B-tree cursor hints",
+                ));
+            }
+            if clear {
+                page::sqlite3_btree_clear_cursor(data);
+            }
+            page::sqlite3_btree_cursor_hint_flags(data, hints);
+            Ok(())
+        })
+    }
+
+    /// Estimate the row count from the current leaf and its ancestors without
+    /// moving the cursor. Returns zero when unpositioned and -1 on an interior page.
+    pub fn row_count_estimate(&self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<i64> {
+        self.with_admitted_state(tree, guard, |_, data| Ok(row_count_estimate(data)))
+    }
+
     /// Position at the first row of the table or index.
     pub fn first(&mut self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<CursorPosition> {
         self.with_admitted_state(tree, guard, |shared, data| {
@@ -1381,6 +1411,7 @@ pub fn seek_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::btree::{mutation::has_hint, BTREE_BULKLOAD, BTREE_SEEK_EQ};
     use crate::btreeint::{BtShared, PageGeometry};
     use crate::pager::{
         journal::JournalPager, LockingMode, Pager, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
@@ -1642,6 +1673,14 @@ mod tests {
                 cursor.first(&other, &guard).unwrap_err().code,
                 ResultCode::MISUSE
             );
+            assert_eq!(
+                cursor.configure(&other, &guard, true, 0).unwrap_err().code,
+                ResultCode::MISUSE
+            );
+            assert_eq!(
+                cursor.row_count_estimate(&tree, &guard).unwrap_err().code,
+                ResultCode::MISUSE
+            );
         }
         let guard = tree.enter(&locks).unwrap();
         assert_eq!(cursor.first(&tree, &guard).unwrap(), CursorPosition::Row);
@@ -1762,6 +1801,52 @@ mod tests {
     }
 
     #[test]
+    fn configure_reuses_index_cursor_and_discards_saved_position() {
+        if !isolated("configure_reuses_index_cursor_and_discards_saved_position") {
+            return;
+        }
+        let (locks, tree) = read_tree(shared(&[
+            page(1, 13, 0, &[]),
+            page(2, 10, 0, &[index_cell(7, None)]),
+        ]));
+        let guard = tree.enter(&locks).unwrap();
+        let mut cursor = open_cursor_locked(&tree, &guard, 2, 0, Some(index_info())).unwrap();
+        assert_eq!(cursor.first(&tree, &guard).unwrap(), CursorPosition::Row);
+        cursor
+            .configure(&tree, &guard, false, BTREE_SEEK_EQ)
+            .unwrap();
+        assert!(has_hint(&cursor, BTREE_SEEK_EQ));
+        assert_eq!(
+            cursor
+                .configure(&tree, &guard, true, BTREE_SEEK_EQ | BTREE_BULKLOAD)
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+        assert!(has_hint(&cursor, BTREE_SEEK_EQ));
+        assert!(!cursor.eof(&tree, &guard).unwrap());
+
+        with_cursor_state(&tree, &cursor, page::save_cursor_position).unwrap();
+        assert_eq!(cursor.row_count_estimate(&tree, &guard).unwrap(), 0);
+        assert!(cursor.data.lock().unwrap().saved_key.is_some());
+        cursor
+            .configure(&tree, &guard, true, BTREE_BULKLOAD)
+            .unwrap();
+        assert!(!has_hint(&cursor, BTREE_SEEK_EQ));
+        assert!(has_hint(&cursor, BTREE_BULKLOAD));
+        assert!(cursor.data.lock().unwrap().saved_key.is_none());
+        assert_eq!(
+            cursor.next(&tree, &guard, 0, None).unwrap(),
+            CursorPosition::End
+        );
+        assert_eq!(cursor.first(&tree, &guard).unwrap(), CursorPosition::Row);
+        cursor.configure(&tree, &guard, true, 0).unwrap();
+        assert!(cursor.eof(&tree, &guard).unwrap());
+        assert!(!has_hint(&cursor, BTREE_BULKLOAD));
+        close_cursor(&tree, &guard, cursor).unwrap();
+    }
+
+    #[test]
     fn index_search_preserves_separator_records_and_prefix_equality() {
         if !isolated("index_search_preserves_separator_records_and_prefix_equality") {
             return;
@@ -1775,6 +1860,7 @@ mod tests {
         let guard = tree.enter(&locks).unwrap();
         let info = index_info();
         let mut cursor = open_cursor_locked(&tree, &guard, 2, 0, Some(Arc::clone(&info))).unwrap();
+        assert_eq!(cursor.row_count_estimate(&tree, &guard).unwrap(), 0);
         let mut compare = |bytes: &[u8], key: &mut UnpackedRecord<'_>| {
             let Value::Integer(value) = key.fields[0] else {
                 panic!("integer test key")
@@ -1793,8 +1879,8 @@ mod tests {
             Ordering::Equal
         );
         assert!(key.equality_seen);
+        assert_eq!(cursor.row_count_estimate(&tree, &guard).unwrap(), -1);
         with_cursor_state(&tree, &cursor, |shared, data| {
-            assert_eq!(row_count_estimate(data), -1);
             previous(shared, data, 0, load, no_restore).unwrap();
             for value in [2, 7, 9] {
                 assert_eq!(
@@ -1814,6 +1900,7 @@ mod tests {
             Ordering::Greater
         );
         assert!(key.equality_seen);
+        assert_eq!(cursor.row_count_estimate(&tree, &guard).unwrap(), 2);
         with_cursor_state(&tree, &cursor, |shared, data| {
             assert_eq!(
                 with_local_payload(shared, data, |bytes| bytes[2]).unwrap(),
