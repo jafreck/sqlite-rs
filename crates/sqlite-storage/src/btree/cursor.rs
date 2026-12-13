@@ -207,6 +207,26 @@ impl BtCursor {
         self.with_admitted_state(tree, guard, |_, data| Ok(row_count_estimate(data)))
     }
 
+    /// Return the database size in bytes as an upper bound on record size.
+    pub fn max_record_size(&self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<i64> {
+        self.with_admitted_state(tree, guard, |shared, _| Ok(max_record_size(shared)))
+    }
+
+    /// Invalidate the current position and discard any saved key, even after a cursor fault.
+    pub fn clear_position(&mut self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<()> {
+        check_cursor(tree, guard, self)?;
+        let mut data = self.data.lock().expect("B-tree cursor lock");
+        page::sqlite3_btree_clear_cursor(&mut data);
+        Ok(())
+    }
+
+    /// Check for content at the root without moving an already valid cursor.
+    pub fn is_empty(&mut self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<bool> {
+        self.with_admitted_state(tree, guard, |shared, data| {
+            is_empty(shared, data, get_and_init_page)
+        })
+    }
+
     /// Position at the first row of the table or index.
     pub fn first(&mut self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<CursorPosition> {
         self.with_admitted_state(tree, guard, |shared, data| {
@@ -1705,14 +1725,34 @@ mod tests {
                 cursor.row_count_estimate(&tree, &guard).unwrap_err().code,
                 ResultCode::MISUSE
             );
+            assert_eq!(
+                cursor.max_record_size(&tree, &guard).unwrap_err().code,
+                ResultCode::MISUSE
+            );
+            assert_eq!(
+                cursor.is_empty(&other, &guard).unwrap_err().code,
+                ResultCode::MISUSE
+            );
+            assert_eq!(
+                cursor.clear_position(&other, &guard).unwrap_err().code,
+                ResultCode::MISUSE
+            );
         }
         let guard = tree.enter(&locks).unwrap();
+        assert_eq!(
+            cursor.max_record_size(&tree, &guard).unwrap(),
+            4 * WIDTH as i64
+        );
+        assert!(cursor.eof(&tree, &guard).unwrap());
+        assert!(!cursor.is_empty(&tree, &guard).unwrap());
+        assert_eq!(cursor.row_count_estimate(&tree, &guard).unwrap(), -1);
         assert_eq!(cursor.first(&tree, &guard).unwrap(), CursorPosition::Row);
         assert_eq!(cursor.integer_key(&tree, &guard).unwrap(), 3);
         assert_eq!(
             cursor.next(&tree, &guard, 0, None).unwrap(),
             CursorPosition::Row
         );
+        assert!(!cursor.is_empty(&tree, &guard).unwrap());
         assert_eq!(cursor.integer_key(&tree, &guard).unwrap(), 9);
         assert_eq!(
             cursor.next(&tree, &guard, 0, None).unwrap(),
@@ -1753,6 +1793,7 @@ mod tests {
         assert_eq!(cursor.integer_key(&tree, &guard).unwrap(), 9);
 
         let mut empty = open_cursor_locked(&tree, &guard, 4, 0, None).unwrap();
+        assert!(empty.is_empty(&tree, &guard).unwrap());
         assert_eq!(empty.first(&tree, &guard).unwrap(), CursorPosition::End);
         assert_eq!(
             empty.seek_table(&tree, &guard, 5, false).unwrap(),
@@ -1767,6 +1808,38 @@ mod tests {
             ResultCode::MISUSE
         );
         close_cursor(&tree, &guard, empty).unwrap();
+        close_cursor(&tree, &guard, cursor).unwrap();
+    }
+
+    #[test]
+    fn clear_position_discards_saved_key_and_resets_fault() {
+        if !isolated("clear_position_discards_saved_key_and_resets_fault") {
+            return;
+        }
+        let (locks, tree) = read_tree(shared(&[page(1, 13, 0, &[table_cell(7, b"value")])]));
+        let guard = tree.enter(&locks).unwrap();
+        let mut cursor = open_cursor_locked(&tree, &guard, 1, 0, None).unwrap();
+        assert_eq!(cursor.first(&tree, &guard).unwrap(), CursorPosition::Row);
+        with_cursor_state(&tree, &cursor, |shared, data| {
+            page::save_cursor_position(shared, data)?;
+            data.state = CursorState::Fault(DbError::new(ResultCode::IOERR_NOMEM, "test fault"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            cursor.is_empty(&tree, &guard).unwrap_err().code,
+            ResultCode::IOERR_NOMEM
+        );
+
+        cursor.clear_position(&tree, &guard).unwrap();
+
+        assert!(cursor.data.lock().unwrap().saved_key.is_none());
+        assert_eq!(
+            cursor.next(&tree, &guard, 0, None).unwrap(),
+            CursorPosition::End
+        );
+        assert_eq!(cursor.first(&tree, &guard).unwrap(), CursorPosition::Row);
+        assert_eq!(cursor.integer_key(&tree, &guard).unwrap(), 7);
         close_cursor(&tree, &guard, cursor).unwrap();
     }
 
