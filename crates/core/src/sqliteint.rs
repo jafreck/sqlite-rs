@@ -5592,6 +5592,32 @@ pub trait SqlHost {
     /// ```
     fn column(&self, statement: StatementId, column: usize) -> DbResult<&Value>;
 
+    /// Borrows the live cell of a zero-based column in the current row.
+    ///
+    /// Hosts with live cells should return [`crate::vdbemem::Mem::callback_value`]
+    /// from the original cell without converting it, and propagate column access
+    /// errors. Use [`FunctionValue::copy_cell`] to convert a copy without changing
+    /// the row. The returned value cannot remain in use across a host mutation.
+    ///
+    /// The compatibility default returns [`ResultCode::MISUSE`]: [`Self::column`]
+    /// does not preserve metadata such as cached numeric text or BLOB encoding.
+    ///
+    /// ```compile_fail,E0502
+    /// use core::sqliteint::{DbResult, SqlHost, StatementId};
+    ///
+    /// fn stale_value(host: &mut dyn SqlHost, stmt: StatementId) -> DbResult<bool> {
+    ///     let value = host.column_value(stmt, 0)?;
+    ///     host.reset(stmt)?;
+    ///     Ok(value.is_null())
+    /// }
+    /// ```
+    fn column_value(&self, _statement: StatementId, _column: usize) -> DbResult<FunctionValue<'_>> {
+        Err(DbError::new(
+            ResultCode::MISUSE,
+            "SQL host does not support borrowing live column values",
+        ))
+    }
+
     /// Borrows the BLOB representation of a zero-based column in the current row.
     ///
     /// Convert the live result cell in place, as in [`crate::vdbemem::Mem::value_blob`],
@@ -5872,7 +5898,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn legacy_sql_host_column_text_does_not_guess_a_blob_encoding() {
+    fn legacy_sql_host_does_not_guess_live_column_data() {
         struct LegacyHost(DbResult<Value>);
 
         impl SqlHost for LegacyHost {
@@ -5963,6 +5989,10 @@ mod tests {
         let mut host = LegacyHost(Ok(Value::Blob(vec![b'A', 0])));
         assert_eq!(
             host.column_text(statement, 2).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            host.column_value(statement, 2).err().unwrap().code,
             ResultCode::MISUSE
         );
         let error = DbError::new(ResultCode::RANGE, "column index out of bounds");
