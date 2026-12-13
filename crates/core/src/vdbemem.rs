@@ -1792,6 +1792,12 @@ pub struct ScalarInvocation<'a> {
 
 /// Live connection operations borrowed for a callback, not retained in a value cell.
 pub trait FunctionHost {
+    /// Supply the live connection error for [`FunctionContext::connection_error`].
+    /// Hosts without diagnostic access return `None`.
+    fn connection_error(&self) -> Option<DbError> {
+        None
+    }
+
     fn like_pattern_length_limit(&self) -> usize;
     /// Use the engine's PRNG with its configured VFS entropy provider.
     fn random_bytes(&mut self, output: &mut [u8]) -> DbResult<()>;
@@ -1941,6 +1947,12 @@ impl<'a, 'value> CallbackContext<'a, 'value, '_> {
 impl FunctionContext for CallbackContext<'_, '_, '_> {
     fn connection_encoding(&self) -> Encoding {
         self.encoding
+    }
+
+    fn connection_error(&self) -> Option<DbError> {
+        self.host
+            .as_deref()
+            .and_then(FunctionHost::connection_error)
     }
 
     fn like_pattern_length_limit(&self) -> usize {
@@ -2254,6 +2266,32 @@ impl Mem<'_> {
         let FunctionImplementation::Scalar(callback) = &function.implementation else {
             return Err(error(ResultCode::MISUSE, "scalar callback required"));
         };
+        self.call_scoped_callback(
+            |ctx, args| {
+                callback(ctx, args);
+                Ok(())
+            },
+            args,
+            collation,
+            invocation,
+            host,
+            argument_aux_data,
+        )
+    }
+
+    /// Run a borrowed virtual-table or scalar callback with the normal result
+    /// setters and live connection limits, without registering a function or
+    /// storing the callback. An error reported through the result context takes
+    /// precedence over a direct callback error, as in SQLite's virtual columns.
+    pub fn call_scoped_callback<'invocation>(
+        &mut self,
+        callback: impl FnOnce(&mut dyn FunctionContext, &[FunctionValue<'_>]) -> DbResult<()>,
+        args: &[FunctionValue<'_>],
+        collation: Option<ResolvedCollation<'_>>,
+        invocation: ScalarInvocation<'invocation>,
+        host: Option<&'invocation mut dyn FunctionHost>,
+        argument_aux_data: Option<&'invocation mut dyn ArgumentAuxData>,
+    ) -> DbResult<()> {
         let connection = self.connection.clone();
         let mut state = None;
         self.set_null();
@@ -2263,8 +2301,8 @@ impl Mem<'_> {
         ctx.invocation = invocation;
         ctx.host = host;
         ctx.argument_aux_data = argument_aux_data;
-        callback(&mut ctx, args);
-        ctx.finish()
+        let result = callback(&mut ctx, args);
+        ctx.finish().and(result)
     }
 
     pub fn init_aggregate(&mut self, function: &FuncDef) -> DbResult<()> {
@@ -3956,6 +3994,7 @@ mod tests {
     }
 
     struct TestFunctionHost {
+        diagnostic: Option<DbError>,
         like_limit: usize,
         counters: [i64; 3],
         authorized: bool,
@@ -3964,6 +4003,10 @@ mod tests {
     }
 
     impl FunctionHost for TestFunctionHost {
+        fn connection_error(&self) -> Option<DbError> {
+            self.diagnostic.clone()
+        }
+
         fn like_pattern_length_limit(&self) -> usize {
             self.like_limit
         }
@@ -4027,6 +4070,7 @@ mod tests {
         );
         let mut out = Mem::with_connection_encoding(ValueSettings::default(), Encoding::Utf16Be);
         let mut host = TestFunctionHost {
+            diagnostic: None,
             like_limit: 7,
             counters: [-10, -9, -8],
             authorized: false,
@@ -4078,6 +4122,95 @@ mod tests {
         assert_eq!(
             out.call_scalar(&load, &[], None).unwrap_err(),
             sql_extension_loading_denied()
+        );
+    }
+
+    #[test]
+    fn callback_connection_diagnostic_is_independent_of_its_result_error() {
+        let callback_error = error(ResultCode::ERROR, "callback failure");
+        let probe = |expected: Option<DbError>| {
+            let callback_error = callback_error.clone();
+            scalar(
+                b"diagnostic_probe",
+                Arc::new(move |ctx, _| {
+                    assert_eq!(ctx.connection_error(), expected);
+                    ctx.set_error(callback_error.clone());
+                    assert_eq!(ctx.connection_error(), expected);
+                }),
+            )
+        };
+        let diagnostic = DbError::from_bytes(
+            ResultCode::CONSTRAINT_TRIGGER,
+            b"connection failure: \xff".as_slice(),
+        );
+        let mut host = TestFunctionHost {
+            diagnostic: None,
+            like_limit: 0,
+            counters: [0; 3],
+            authorized: false,
+            loads: 0,
+            random_fails: false,
+        };
+        let mut out = Mem::default();
+        assert_eq!(
+            out.call_scalar(&probe(None), &[], None),
+            Err(callback_error.clone())
+        );
+        for expected in [None, Some(diagnostic), None] {
+            host.diagnostic = expected.clone();
+            assert_eq!(
+                out.call_scalar_with_host(
+                    &probe(expected.clone()),
+                    &[],
+                    None,
+                    ScalarInvocation::default(),
+                    &mut host,
+                ),
+                Err(callback_error.clone())
+            );
+            assert_eq!(host.diagnostic, expected);
+        }
+    }
+
+    #[test]
+    fn scoped_callback_applies_live_result_limit_before_direct_error() {
+        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
+        let limit = ValueLengthLimit::new(128);
+        let mut out = Mem::with_connection_length_limit(
+            ValueSettings::default(),
+            Encoding::Utf8,
+            limit.clone(),
+        );
+        let mut bytes = [0; 80];
+        let direct_error = error(ResultCode::IOERR, "column read failed");
+        assert_eq!(
+            out.call_scoped_callback(
+                |ctx, _| {
+                    bytes[0] = 42;
+                    assert_eq!(ctx.result_length_limit(), 128);
+                    limit.set(64);
+                    ctx.set_result_transient(&bytes, None);
+                    Err(direct_error.clone())
+                },
+                &[],
+                None,
+                ScalarInvocation::default(),
+                None,
+                None,
+            ),
+            Err(too_big())
+        );
+        assert_eq!(bytes[0], 42);
+        assert_eq!(
+            out.call_scoped_callback(
+                |_, _| Err(direct_error.clone()),
+                &[],
+                None,
+                ScalarInvocation::default(),
+                None,
+                None,
+            ),
+            Err(direct_error)
         );
     }
 
@@ -4376,6 +4509,7 @@ mod tests {
         statement.insert(-1, Box::new(100i64)).unwrap();
         let mut clock = || Some(10);
         let mut host = TestFunctionHost {
+            diagnostic: None,
             like_limit: 0,
             counters: [20, 0, 0],
             authorized: false,

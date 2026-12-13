@@ -1178,6 +1178,14 @@ pub trait FunctionContext {
         Encoding::Utf8
     }
 
+    /// Read the current connection error without changing it or the callback result.
+    /// Preserve the extended code and the connection's usual diagnostic bytes,
+    /// even when there is no custom message. Return `None` if there is no
+    /// connection error or the context cannot access it.
+    fn connection_error(&self) -> Option<DbError> {
+        None
+    }
+
     /// The current SQLITE_LIMIT_LIKE_PATTERN_LENGTH in bytes.
     fn like_pattern_length_limit(&self) -> usize {
         crate::sqlitelimit::SQLITE_MAX_LIKE_PATTERN_LENGTH as usize
@@ -5605,6 +5613,39 @@ pub enum StepOutcome {
     Done,
 }
 
+/// A borrowed read-only virtual-table cursor for a nested statement.
+///
+/// The host passed to source operations runs on the same connection. It allows
+/// the source to read shadow or content tables without reusing this override
+/// for those statements.
+pub trait ScopedVtabSource {
+    /// Position at the first row of the scan, or return [`StepOutcome::Done`].
+    fn rewind(&mut self, host: &mut dyn SqlHost) -> DbResult<StepOutcome>;
+    /// Advance from the current row, or return [`StepOutcome::Done`] at EOF.
+    fn next(&mut self, host: &mut dyn SqlHost) -> DbResult<StepOutcome>;
+    /// Read the rowid after a positioning method returned [`StepOutcome::Row`].
+    fn rowid(&self) -> DbResult<i64>;
+
+    /// Publish the current row's zero-based column in the live result context.
+    fn column(
+        &mut self,
+        host: &mut dyn SqlHost,
+        column: usize,
+        ctx: &mut dyn FunctionContext,
+    ) -> DbResult<()>;
+
+    /// Dispatch a function already resolved as an overload for this cursor.
+    /// `args` excludes the implicit cursor argument. Ordinary SQL functions
+    /// continue to use the host's normal dispatch.
+    fn call_auxiliary(
+        &mut self,
+        host: &mut dyn SqlHost,
+        name: &[u8],
+        ctx: &mut dyn FunctionContext,
+        args: &[FunctionValue<'_>],
+    ) -> DbResult<()>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobMode {
     ReadOnly,
@@ -5631,6 +5672,31 @@ pub trait SqlHost {
         value: &Value,
     ) -> DbResult<()>;
     fn step(&mut self, statement: StatementId) -> DbResult<StepOutcome>;
+
+    /// Step a nested read-only statement with the borrowed source for `table`.
+    ///
+    /// Substitute the source only for the scan of that exact virtual-table
+    /// instance in `statement`, not for other instances or reentrant SQL. If
+    /// the statement does not target this instance, return an error.
+    /// Preserve normal authorization (including on reprepare), tracing and
+    /// row access. Column and auxiliary callbacks use the engine's live
+    /// [`FunctionContext`], including its result limits.
+    ///
+    /// The host must not retain the source after this call, even on a row or
+    /// error. The caller lends it again when resuming the statement.
+    /// Hosts without this capability return [`ResultCode::MISUSE`] rather
+    /// than stepping the statement against a different source.
+    fn step_with_vtab_source(
+        &mut self,
+        _statement: StatementId,
+        _table: VirtualTableId,
+        _source: &mut dyn ScopedVtabSource,
+    ) -> DbResult<StepOutcome> {
+        Err(DbError::new(
+            ResultCode::MISUSE,
+            "SQL host does not support scoped virtual-table sources",
+        ))
+    }
 
     /// Borrows a zero-based column of the current [`StepOutcome::Row`].
     ///
@@ -5964,7 +6030,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn legacy_sql_host_does_not_guess_live_column_data() {
+    fn legacy_sql_host_does_not_emulate_scoped_sources_or_live_columns() {
         struct LegacyHost(DbResult<Value>);
 
         impl SqlHost for LegacyHost {
@@ -6029,7 +6095,47 @@ mod tests {
             }
         }
 
+        struct UnusedSource;
+
+        impl ScopedVtabSource for UnusedSource {
+            fn rewind(&mut self, _: &mut dyn SqlHost) -> DbResult<StepOutcome> {
+                unreachable!()
+            }
+            fn next(&mut self, _: &mut dyn SqlHost) -> DbResult<StepOutcome> {
+                unreachable!()
+            }
+            fn rowid(&self) -> DbResult<i64> {
+                unreachable!()
+            }
+            fn column(
+                &mut self,
+                _: &mut dyn SqlHost,
+                _: usize,
+                _: &mut dyn FunctionContext,
+            ) -> DbResult<()> {
+                unreachable!()
+            }
+            fn call_auxiliary(
+                &mut self,
+                _: &mut dyn SqlHost,
+                _: &[u8],
+                _: &mut dyn FunctionContext,
+                _: &[FunctionValue<'_>],
+            ) -> DbResult<()> {
+                unreachable!()
+            }
+        }
+
         let statement = StatementId(1);
+        let mut host = LegacyHost(Ok(Value::Null));
+        let host: &mut dyn SqlHost = &mut host;
+        assert_eq!(
+            host.step_with_vtab_source(statement, VirtualTableId(2), &mut UnusedSource)
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+
         for (value, expected) in [
             (Value::Null, None),
             (
