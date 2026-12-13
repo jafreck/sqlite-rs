@@ -1,4 +1,4 @@
-use std::{mem, ops::RangeInclusive, sync::Arc};
+use std::{mem, num::NonZeroU16, ops::RangeInclusive, sync::Arc};
 
 use core::sqliteint::{
     Affinity, DbError, DbId, DbMask, DbResult, Encoding, Expr, FuncDef, IndexId, KeyInfo, LogEst,
@@ -201,6 +201,7 @@ pub struct ScanStatus {
 
 pub struct Program {
     instructions: Vec<Instruction>,
+    preupdate_insert_columns: Vec<(Pc, NonZeroU16)>,
     layout: ProgramLayout,
     metadata: ProgramMetadata,
     required_root_registers: u32,
@@ -216,6 +217,14 @@ impl Program {
 
     pub fn instruction(&self, Pc(pc): Pc) -> Option<&Instruction> {
         self.instructions.get(pc as usize)
+    }
+
+    pub(crate) fn preupdate_insert_columns(&self, pc: Pc) -> Option<NonZeroU16> {
+        let entries = &self.preupdate_insert_columns;
+        let index = entries
+            .binary_search_by_key(&pc, |&(address, _)| address)
+            .ok()?;
+        Some(entries[index].1)
     }
 
     pub fn layout(&self) -> ProgramLayout {
@@ -242,6 +251,7 @@ impl Program {
     fn local_memory(&self) -> usize {
         let layout_bytes = mem::size_of::<Self>()
             + self.instructions.capacity() * mem::size_of::<Instruction>()
+            + self.preupdate_insert_columns.capacity() * mem::size_of::<(Pc, NonZeroU16)>()
             + self.metadata.scan_status.capacity() * mem::size_of::<ScanStatus>()
             + self.metadata.subprograms.capacity() * mem::size_of::<SubProgram>();
         let sql_bytes = self.metadata.sql.as_ref().map_or(0, |sql| sql.len());
@@ -301,6 +311,7 @@ impl Program {
 
 pub struct ProgramBuilder {
     instructions: Vec<Instruction>,
+    preupdate_insert_columns: Vec<(Pc, NonZeroU16)>,
     labels: Vec<Option<Pc>>,
     track_label_progress: bool,
     opcode_limit: usize,
@@ -317,6 +328,7 @@ impl ProgramBuilder {
     pub fn with_opcode_limit(layout: ProgramLayout, opcode_limit: usize) -> Self {
         Self {
             instructions: Vec::new(),
+            preupdate_insert_columns: Vec::new(),
             labels: Vec::new(),
             track_label_progress: false,
             opcode_limit: opcode_limit.min(SQLITE_MAX_VDBE_OP as usize),
@@ -371,19 +383,51 @@ impl ProgramBuilder {
         Ok(pc)
     }
 
+    /// Emit an Insert whose owned table name and column count are used only
+    /// by the preupdate hook. No catalog table ID is needed. The name is
+    /// stored in P4 for EXPLAIN; a plain `P4::Bytes` does not enable the hook.
+    pub fn emit_preupdate_insert(
+        &mut self,
+        mut op: Instruction,
+        name: Arc<[u8]>,
+        columns: NonZeroU16,
+    ) -> DbResult<Pc> {
+        if op.opcode != Opcode::Insert || !matches!(op.p4, P4::None) {
+            return Err(invalid(
+                "preupdate-only operand requires an Insert with no P4",
+            ));
+        }
+        self.preupdate_insert_columns.try_reserve(1)?;
+        op.p4 = P4::Bytes(name);
+        let pc = self.emit(op)?;
+        self.preupdate_insert_columns.push((pc, columns));
+        Ok(pc)
+    }
+
     /// Remove the instruction at `expected` only if it is the current tail,
     /// reclaiming its address without rewriting existing targets.
+    /// Preupdate-only inserts cannot be detached from their column metadata.
     pub fn pop_last_instruction(&mut self, expected: Pc) -> DbResult<Instruction> {
         let Pc(next) = self.next_pc();
-        next.checked_sub(1)
-            .filter(|&tail| tail == expected.0)
-            .and_then(|_| self.instructions.pop())
+        if next.checked_sub(1) != Some(expected.0) {
+            return Err(invalid("instruction address is not the program tail"));
+        }
+        if self
+            .preupdate_insert_columns
+            .last()
+            .is_some_and(|&(pc, _)| pc == expected)
+        {
+            return Err(invalid("cannot detach a preupdate-only Insert"));
+        }
+        self.instructions
+            .pop()
             .ok_or_else(|| invalid("instruction address is not the program tail"))
     }
 
     /// Replace the last instruction only if its opcode matches. As in SQLite,
     /// leave a Noop in its slot so existing addresses and metadata stay valid.
     pub fn delete_prior_opcode(&mut self, opcode: Opcode) -> bool {
+        let tail = self.instructions.len().saturating_sub(1) as u32;
         let Some(op) = self
             .instructions
             .last_mut()
@@ -393,6 +437,13 @@ impl ProgramBuilder {
         };
         op.opcode = Opcode::Noop;
         op.p4 = P4::None;
+        if self
+            .preupdate_insert_columns
+            .last()
+            .is_some_and(|&(pc, _)| pc == Pc(tail))
+        {
+            self.preupdate_insert_columns.pop();
+        }
         for operand in [&mut op.p1, &mut op.p2, &mut op.p3] {
             if matches!(operand, Operand::Label(_)) {
                 *operand = Operand::Int(0);
@@ -477,6 +528,18 @@ impl ProgramBuilder {
         let end = self.next_pc();
         if end == Pc(0) {
             return Err(invalid("empty VM program"));
+        }
+        for &(Pc(pc), _) in &self.preupdate_insert_columns {
+            if !matches!(
+                self.instructions.get(pc as usize),
+                Some(Instruction {
+                    opcode: Opcode::Insert,
+                    p4: P4::Bytes(_),
+                    ..
+                })
+            ) {
+                return Err(invalid("invalid preupdate-only Insert operand"));
+            }
         }
         let mut required_root_registers = self
             .metadata
@@ -586,6 +649,7 @@ impl ProgramBuilder {
         }
         Ok(Program {
             instructions: self.instructions,
+            preupdate_insert_columns: self.preupdate_insert_columns,
             layout: self.layout,
             metadata: self.metadata,
             required_root_registers,
@@ -828,6 +892,29 @@ pub(crate) fn invalid(message: &'static str) -> DbError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_preupdate_insert_does_not_leave_metadata_at_its_address() {
+        let mut builder = ProgramBuilder::new(ProgramLayout {
+            registers: 2,
+            cursors: 1,
+            ..Default::default()
+        });
+        let insert = Instruction::new(Opcode::Insert, 0, 1, 2);
+        let address = builder
+            .emit_preupdate_insert(insert.clone(), b"sqlite_stat1"[..].into(), NonZeroU16::MIN)
+            .unwrap();
+        assert!(builder.pop_last_instruction(address).is_err());
+        assert!(builder.delete_prior_opcode(Opcode::Insert));
+        let removed = builder.pop_last_instruction(address).unwrap();
+        assert_eq!(removed.opcode, Opcode::Noop);
+        assert_eq!(builder.emit(insert).unwrap(), address);
+        assert!(builder
+            .finish()
+            .unwrap()
+            .preupdate_insert_columns(address)
+            .is_none());
+    }
 
     #[test]
     fn pop_last_instruction_returns_the_instruction_and_reclaims_its_address() {

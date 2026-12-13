@@ -141,6 +141,18 @@ pub enum PreUpdateInput<'a> {
     Columns(UpdatedColumns<'a>),
 }
 
+/// An INSERT into a rowid table described by the program, not the catalog.
+pub struct PreUpdateInsert<'a> {
+    pub database: DbId,
+    pub table: &'a [u8],
+    pub columns: u16,
+    pub rowid: i64,
+    pub trigger_depth: usize,
+    /// Packed record prefix, followed by `zero_tail` implicit zero bytes.
+    pub record: &'a [u8],
+    pub zero_tail: usize,
+}
+
 /// Read-only, callback-scoped access to register-backed UPDATE columns.
 pub struct UpdatedColumns<'a>(&'a [Mem<'static>]);
 
@@ -214,6 +226,16 @@ pub trait TransactionCursorServices {
         old_record: Option<PreUpdateRecord<'_>>,
         new_record: Option<PreUpdateInput<'_>>,
     ) -> DbResult<()>;
+    /// Deliver only the INSERT preupdate hook, before the write. Resolve the
+    /// database name from `database`; the record columns are already in table
+    /// order and have no rowid alias. Both callback keys are `rowid`. Hosts
+    /// with a registered preupdate hook must implement this for named inserts.
+    fn pre_update_insert(&mut self, _insert: &PreUpdateInsert<'_>) -> DbResult<()> {
+        Err(DbError::new(
+            ResultCode::MISUSE,
+            "VM host lacks named preupdate insert",
+        ))
+    }
     /// Suppress events for WITHOUT ROWID tables, and insert/update events for
     /// table descriptors with no columns.
     fn post_update(&mut self, site: &ChangeSite);
@@ -306,6 +328,12 @@ pub(crate) fn handles(op: Opcode) -> bool {
 
 pub(crate) fn run(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> DbResult<Flow> {
     let is_root = vm.is_root_frame();
+    if op.opcode == Opcode::Insert {
+        let columns = vm.active_program().preupdate_insert_columns(vm.active_pc());
+        return vm.with_transaction_cursor(|mut frame, _, _, _| {
+            insert(&mut frame, is_root, op, columns, host)
+        });
+    }
     vm.with_transaction_cursor(|mut frame, root, next, journal| {
         run_instruction(&mut frame, root, next, journal, is_root, op, host)
     })
@@ -349,7 +377,6 @@ fn run_instruction(
         IfNoHope | NoConflict | NotFound | Found => find_index(frame, op, host),
         SeekRowid | NotExists => find_rowid(frame, op, host),
         NewRowid => new_rowid(frame, root, op, host),
-        Insert => insert(frame, is_root, op, host),
         RowCell => row_cell(frame, next, op, host),
         Delete => delete(frame, is_root, op, host),
         ResetCount => {
@@ -1549,6 +1576,26 @@ fn change_site(
     let Some((pre, post)) = super::helpers::update_hook_flags(host) else {
         return Ok(None);
     };
+    let (database, trigger_depth) = hook_scope(host, source, is_root)?;
+    Ok(Some((
+        ChangeSite {
+            operation,
+            database,
+            table,
+            old_rowid: None,
+            new_rowid: None,
+            trigger_depth,
+        },
+        pre,
+        post,
+    )))
+}
+
+fn hook_scope(
+    host: &dyn TransactionCursorServices,
+    source: BtreeSource,
+    is_root: bool,
+) -> DbResult<(DbId, usize)> {
     if host.expired() {
         return Err(DbError::new(
             ResultCode::SCHEMA,
@@ -1558,24 +1605,14 @@ fn change_site(
     let BtreeSource::Database(database) = source else {
         return Err(invalid("update hook requires a persistent table"));
     };
-    Ok(Some((
-        ChangeSite {
-            operation,
-            database,
-            table,
-            old_rowid: None,
-            new_rowid: None,
-            trigger_depth: if is_root { 0 } else { host.trigger_depth() },
-        },
-        pre,
-        post,
-    )))
+    Ok((database, if is_root { 0 } else { host.trigger_depth() }))
 }
 
 fn insert(
     frame: &mut FrameView<'_>,
     is_root: bool,
     op: &Instruction,
+    preupdate_columns: Option<NonZeroU16>,
     host: &mut dyn VmHost,
 ) -> DbResult<Flow> {
     let flags = u8::try_from(op.p5).map_err(|_| invalid("invalid Insert flags"))?;
@@ -1594,18 +1631,42 @@ fn insert(
     } else {
         ChangeOp::Update
     };
-    let mut hook = change_site(host, op, source, operation, is_root)?;
     let data = op.p2.as_register()?;
-    if let Some((site, pre, _)) = &mut hook {
+    let mut post_update = None;
+    if let Some(columns) = preupdate_columns {
+        let P4::Bytes(table) = &op.p4 else {
+            return Err(invalid("named preupdate insert requires a table name"));
+        };
+        let host = services(host)?;
+        if host.has_pre_update_hook() {
+            let (database, trigger_depth) = hook_scope(host, source, is_root)?;
+            if operation == ChangeOp::Insert {
+                if !rowid_table {
+                    return Err(invalid("named preupdate insert requires a rowid table"));
+                }
+                let record = InsertRecord::new(register(frame, data)?)?;
+                host.pre_update_insert(&PreUpdateInsert {
+                    database,
+                    table,
+                    columns: columns.get(),
+                    rowid,
+                    trigger_depth,
+                    record: &record.bytes,
+                    zero_tail: record.zero_tail,
+                })?;
+            }
+        }
+    } else if let Some((mut site, pre, post)) = change_site(host, op, source, operation, is_root)? {
         site.new_rowid = rowid_table.then_some(rowid);
-        if *pre && operation == ChangeOp::Insert {
+        if pre && operation == ChangeOp::Insert {
             let record = InsertRecord::new(register(frame, data)?)?;
             services(host)?.pre_update(
-                site,
+                &site,
                 None,
                 Some(PreUpdateInput::Record(&record.bytes, record.zero_tail)),
             )?;
         }
+        post_update = post.then_some(site);
     }
     if flags & OPFLAG_ISNOOP != 0 {
         return Ok(Flow::Next);
@@ -1644,7 +1705,7 @@ fn insert(
     });
     slot.execution.invalidate_position();
     result?;
-    if let Some((site, _, true)) = hook {
+    if let Some(site) = post_update {
         services(host)?.post_update(&site);
     }
     Ok(Flow::Next)
@@ -1823,7 +1884,7 @@ fn delete_record(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::{ProgramBuilder, ProgramLayout};
+    use crate::program::{Operand, ProgramBuilder, ProgramLayout};
     use crate::vdbe::{
         FinalizationRun, HaltContext, LockedRun, SorterCursor, Step, TransactionCursorHost,
         TriggerCounters, VirtualCursorId, VmFinalizationHost, VmSite,
@@ -1859,6 +1920,14 @@ mod tests {
         StatementConstraints(NonZeroU32, (i64, i64)),
         SorterOpen(Option<NonZeroU16>),
         SorterClose,
+        NamedPreUpdate {
+            database: DbId,
+            table: Vec<u8>,
+            columns: u16,
+            rowid: i64,
+            depth: usize,
+            record: Vec<u8>,
+        },
     }
 
     #[derive(Default)]
@@ -1885,6 +1954,7 @@ mod tests {
         tree: Option<(&'a mut Btree, &'a BtreeGuard<'a>)>,
         inspect_preupdate: bool,
         preupdate_seen: bool,
+        named_preupdate_table: Option<(DbId, u32)>,
     }
 
     struct TestSorter(std::rc::Rc<std::cell::RefCell<Vec<Event>>>);
@@ -1938,7 +2008,8 @@ mod tests {
         }
 
         fn btree(&mut self, source: BtreeSource) -> DbResult<(&mut Btree, &BtreeGuard<'_>)> {
-            assert_eq!(source, BtreeSource::Database(DbId::MAIN));
+            let db = self.named_preupdate_table.map_or(DbId::MAIN, |(db, _)| db);
+            assert_eq!(source, BtreeSource::Database(db));
             let (tree, guard) = self.tree.as_mut().expect("unexpected B-tree access");
             Ok((tree, guard))
         }
@@ -2183,7 +2254,7 @@ mod tests {
         }
 
         fn has_update_hook(&self) -> bool {
-            false
+            self.named_preupdate_table.is_some()
         }
 
         fn trigger_depth(&self) -> usize {
@@ -2248,8 +2319,32 @@ mod tests {
             Ok(())
         }
 
+        fn pre_update_insert(&mut self, insert: &PreUpdateInsert<'_>) -> DbResult<()> {
+            assert!(self.inspect_preupdate);
+            let (_, root) = self
+                .named_preupdate_table
+                .expect("unexpected named preupdate");
+            let (tree, guard) = self.btree(BtreeSource::Database(insert.database))?;
+            let mut reader = open_cursor_locked(tree, guard, root, 0, None)?;
+            let found = reader.seek_table(tree, guard, insert.rowid, false)?;
+            close_cursor(tree, guard, reader)?;
+            assert_ne!(found, Ordering::Equal, "preupdate must precede the write");
+
+            let mut record = insert.record.to_vec();
+            record.resize(record.len() + insert.zero_tail, 0);
+            self.events.push(Event::NamedPreUpdate {
+                database: insert.database,
+                table: insert.table.to_vec(),
+                columns: insert.columns,
+                rowid: insert.rowid,
+                depth: insert.trigger_depth,
+                record,
+            });
+            Ok(())
+        }
+
         fn post_update(&mut self, _site: &ChangeSite) {
-            panic!("the fixture has no update hook");
+            panic!("unexpected update hook");
         }
 
         fn set_last_insert_rowid(&mut self, rowid: i64) {
@@ -2269,6 +2364,126 @@ mod tests {
             program.emit(op).unwrap();
         }
         VmState::new(Arc::new(program.finish().unwrap()), host).unwrap()
+    }
+
+    #[test]
+    fn named_insert_reports_preupdate_before_write_without_catalog_or_update_hook() {
+        use Opcode::*;
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(
+            &mut locks,
+            Arc::new(UnixVfs::default()),
+            None,
+            BTREE_MEMORY,
+            OpenFlags::READ_WRITE | OpenFlags::CREATE,
+        )
+        .unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        begin_transaction(
+            &mut tree,
+            &guard,
+            TransactionRequest::Write,
+            None,
+            BeginOptions::default(),
+        )
+        .unwrap();
+        let root = mutation::create_table(&tree, &guard, BTREE_INTKEY).unwrap();
+        let db = DbId::new(2).unwrap();
+        let mut host = Host {
+            tree: Some((&mut tree, &guard)),
+            inspect_preupdate: true,
+            named_preupdate_table: Some((db, root)),
+            ..Default::default()
+        };
+        let mut builder = ProgramBuilder::new(ProgramLayout {
+            registers: 5,
+            cursors: 1,
+            result_columns: 1,
+            ..Default::default()
+        });
+        let string = |register, bytes: &[u8]| {
+            let mut op = Instruction::new(String8, 0, register, 0);
+            op.p4 = P4::Bytes(bytes.into());
+            op
+        };
+        let mut open = Instruction::new(OpenWrite, 0, root.try_into().unwrap(), 0);
+        open.p3 = Operand::Database(db);
+        for op in [
+            open,
+            string(1, b"items"),
+            Instruction::new(Null, 0, 2, 0),
+            string(3, b"19"),
+            Instruction::new(MakeRecord, 1, 3, 4),
+        ] {
+            builder.emit(op).unwrap();
+        }
+        for rowid in [11, 12] {
+            builder
+                .emit(Instruction::new(Integer, rowid, 5, 0))
+                .unwrap();
+            builder
+                .emit_preupdate_insert(
+                    Instruction::new(Insert, 0, 4, 5),
+                    b"sqlite_stat1"[..].into(),
+                    NonZeroU16::new(3).unwrap(),
+                )
+                .unwrap();
+            builder.emit(Instruction::new(ResultRow, 5, 1, 0)).unwrap();
+        }
+        builder.emit(Instruction::new(Halt, 0, 0, 0)).unwrap();
+        let mut vm = VmState::new(Arc::new(builder.finish().unwrap()), &host).unwrap();
+
+        assert!(matches!(vm.step(&mut host).unwrap(), Step::Row(_)));
+        let [Event::NamedPreUpdate {
+            database,
+            table,
+            columns,
+            rowid,
+            depth,
+            record,
+        }] = host.events.as_slice()
+        else {
+            panic!("expected exactly one named preupdate event");
+        };
+        assert_eq!(
+            (*database, table.as_slice(), *columns, *rowid, *depth),
+            (db, b"sqlite_stat1".as_slice(), 3, 11, 0)
+        );
+        let values = crate::vdbeapi::unpack_preupdate_record(
+            &KeyInfo::PreUpdate {
+                encoding: Encoding::Utf8,
+                key_fields: *columns,
+            },
+            record,
+        )
+        .unwrap();
+        assert_eq!(
+            values,
+            [
+                Value::Text {
+                    bytes: b"items".to_vec(),
+                    encoding: Encoding::Utf8
+                },
+                Value::Null,
+                Value::Text {
+                    bytes: b"19".to_vec(),
+                    encoding: Encoding::Utf8
+                },
+            ]
+        );
+        host.inspect_preupdate = false;
+        assert!(matches!(vm.step(&mut host).unwrap(), Step::Row(_)));
+        assert_eq!(host.events.len(), 1);
+        assert!(matches!(vm.step(&mut host).unwrap(), Step::Done));
+        let (tree, guard) = host.tree.as_mut().unwrap();
+        let mut reader = open_cursor_locked(tree, guard, root, 0, None).unwrap();
+        for rowid in [11, 12] {
+            assert_eq!(
+                reader.seek_table(tree, guard, rowid, false).unwrap(),
+                Ordering::Equal
+            );
+        }
+        close_cursor(tree, guard, reader).unwrap();
     }
 
     #[test]
