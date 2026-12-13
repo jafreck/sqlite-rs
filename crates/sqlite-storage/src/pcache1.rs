@@ -1,0 +1,1236 @@
+//! Default page-cache backend: per-cache LRU, recycling, and page buffers.
+
+#![forbid(unsafe_code)]
+
+use crate::pager::Pgno;
+use crate::pcache::{CacheBackend, CacheBackendFactory, Create};
+use core::fault::{begin_benign_malloc, end_benign_malloc};
+use core::global::SQLITE3_CONFIG;
+use core::malloc::{heap_nearly_full, malloc_init, sqlite3_malloc64, Allocation};
+use core::mutex::{mutex_alloc, MutexHandle, SQLITE_MUTEX_STATIC_PMEM};
+use core::sqliteint::{DbError, DbResult, ResultCode, SQLITE_DEFAULT_PCACHE_INITSZ};
+use core::status::{
+    global_status, set_page_cache_mutex, SQLITE_STATUS_PAGECACHE_OVERFLOW,
+    SQLITE_STATUS_PAGECACHE_SIZE, SQLITE_STATUS_PAGECACHE_USED,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::thread::{self, ThreadId};
+
+// SQLite's default backend header charge: the prefix and six machine words.
+// This is a configuration size, not the layout of the safe Rust entry.
+pub const fn header_size() -> usize {
+    8 + 6 * size_of::<usize>()
+}
+
+pub(super) fn oom() -> DbError {
+    DbError::new(ResultCode::NOMEM, "cannot allocate page cache storage")
+}
+
+fn benign<T>(f: impl FnOnce() -> T) -> T {
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            end_benign_malloc();
+        }
+    }
+    begin_benign_malloc();
+    let _end = End;
+    f()
+}
+
+enum PoolBytes {
+    Configured(Box<[u8]>),
+    Bulk(Allocation),
+}
+
+impl AsMut<[u8]> for PoolBytes {
+    fn as_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Configured(bytes) => bytes,
+            Self::Bulk(bytes) => bytes.as_mut(),
+        }
+    }
+}
+
+struct Slots {
+    bytes: PoolBytes,
+    free: Vec<usize>,
+}
+
+struct SlotPool {
+    size: usize,
+    reserve: usize,
+    configured: bool,
+    status: Option<MutexHandle>,
+    slots: Mutex<Slots>,
+}
+
+impl SlotPool {
+    fn free_slots(count: usize) -> DbResult<Vec<usize>> {
+        let mut free = Vec::new();
+        free.try_reserve_exact(count).map_err(|_| oom())?;
+        free.extend(0..count);
+        Ok(free)
+    }
+
+    fn new(bytes: PoolBytes, size: usize, free: Vec<usize>, configured: bool) -> Self {
+        let count = free.len();
+        Self {
+            size,
+            reserve: if count > 90 { 10 } else { count / 10 + 1 },
+            configured,
+            status: None,
+            slots: Mutex::new(Slots { bytes, free }),
+        }
+    }
+
+    fn allocate(self: &Arc<Self>, len: usize) -> Option<PageBuffer> {
+        if len > self.size {
+            return None;
+        }
+        let _status = self.status.as_ref().map(MutexHandle::lock);
+        let index = self
+            .slots
+            .lock()
+            .expect("page buffer pool lock")
+            .free
+            .pop()?;
+        if self.configured {
+            global_status().highwater(SQLITE_STATUS_PAGECACHE_SIZE, len as i64);
+            global_status().up(SQLITE_STATUS_PAGECACHE_USED, 1);
+        }
+        Some(PageBuffer {
+            len,
+            storage: BufferStorage::Slot {
+                pool: Arc::clone(self),
+                index,
+            },
+            generation: None,
+        })
+    }
+
+    fn under_pressure(&self) -> bool {
+        self.slots.lock().expect("page buffer pool lock").free.len() < self.reserve
+    }
+}
+
+enum BufferStorage {
+    Heap {
+        bytes: Allocation,
+        status: Option<MutexHandle>,
+    },
+    Slot {
+        pool: Arc<SlotPool>,
+        index: usize,
+    },
+}
+
+/// An owned page allocation or an exclusive lease on a configured buffer slot.
+pub struct PageBuffer {
+    len: usize,
+    storage: BufferStorage,
+    // Drop the allocation and its status charge before releasing this lease.
+    generation: Option<Arc<PCacheGlobal>>,
+}
+
+impl PageBuffer {
+    pub fn with_bytes<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        match &mut self.storage {
+            BufferStorage::Heap { bytes, .. } => f(&mut bytes.as_mut()[..self.len]),
+            BufferStorage::Slot { pool, index } => {
+                let mut slots = pool.slots.lock().expect("page buffer pool lock");
+                let start = *index * pool.size;
+                f(&mut slots.bytes.as_mut()[start..start + self.len])
+            }
+        }
+    }
+}
+
+impl Drop for PageBuffer {
+    fn drop(&mut self) {
+        match &self.storage {
+            BufferStorage::Heap { bytes, status } => {
+                let _status = status.as_ref().map(MutexHandle::lock);
+                global_status().down(SQLITE_STATUS_PAGECACHE_OVERFLOW, bytes.size() as i64);
+            }
+            BufferStorage::Slot { pool, index } => {
+                let _status = pool.status.as_ref().map(MutexHandle::lock);
+                pool.slots
+                    .lock()
+                    .expect("page buffer pool lock")
+                    .free
+                    .push(*index);
+                if pool.configured {
+                    global_status().down(SQLITE_STATUS_PAGECACHE_USED, 1);
+                }
+            }
+        }
+    }
+}
+
+struct BufferConfig {
+    pool: Option<Arc<SlotPool>>,
+    bulk_pages: i32,
+    from_core: bool,
+    started: bool,
+}
+
+impl BufferConfig {
+    fn restore_core_buffer(&mut self) {
+        if self.from_core {
+            let pool = self.pool.take().expect("core-configured page cache buffer");
+            let pool = Arc::into_inner(pool).expect("no live page buffer slots");
+            let PoolBytes::Configured(bytes) = pool
+                .slots
+                .into_inner()
+                .expect("page buffer pool lock")
+                .bytes
+            else {
+                unreachable!("startup pool is a configured buffer");
+            };
+            SQLITE3_CONFIG
+                .write()
+                .expect("SQLite configuration lock")
+                .page_buffer = Some(bytes);
+            self.from_core = false;
+        }
+    }
+}
+
+impl Drop for BufferConfig {
+    fn drop(&mut self) {
+        self.restore_core_buffer();
+    }
+}
+
+/// One initialized generation, shared by its caches and standalone buffers.
+pub struct PCacheGlobal {
+    buffer: Mutex<BufferConfig>,
+    factory: Option<Arc<dyn CacheBackendFactory>>,
+    // Retain the raw allocator while this generation has caches or scratch pages.
+    builtin_memory: Option<Arc<PCacheGlobal>>,
+    status: Option<MutexHandle>,
+}
+
+impl Default for PCacheGlobal {
+    fn default() -> Self {
+        Self::local_bulk(SQLITE_DEFAULT_PCACHE_INITSZ)
+    }
+}
+
+impl PCacheGlobal {
+    pub const fn local_bulk(pages_or_kib: i32) -> Self {
+        Self {
+            buffer: Mutex::new(BufferConfig {
+                pool: None,
+                bulk_pages: pages_or_kib,
+                from_core: false,
+                started: false,
+            }),
+            factory: None,
+            builtin_memory: None,
+            status: None,
+        }
+    }
+
+    pub fn with_buffer(bytes: Vec<u8>, slot_size: usize, count: usize) -> DbResult<Self> {
+        let config = Self::local_bulk(0);
+        config.install_buffer(bytes, slot_size, count)?;
+        Ok(config)
+    }
+
+    fn make_pool(
+        bytes: Vec<u8>,
+        slot_size: usize,
+        count: usize,
+        status: Option<MutexHandle>,
+    ) -> DbResult<Option<Arc<SlotPool>>> {
+        if count == 0 {
+            return Ok(None);
+        }
+        let (size, free) = Self::prepare_buffer(bytes.len(), slot_size, count)?;
+        let mut pool = SlotPool::new(
+            PoolBytes::Configured(bytes.into_boxed_slice()),
+            size,
+            free,
+            true,
+        );
+        pool.status = status;
+        Ok(Some(Arc::new(pool)))
+    }
+
+    fn prepare_buffer(len: usize, slot_size: usize, count: usize) -> DbResult<(usize, Vec<usize>)> {
+        let size = slot_size & !7;
+        if size < 8 || size.checked_mul(count).is_none_or(|needed| needed > len) {
+            return Err(DbError::new(
+                ResultCode::MISUSE,
+                "invalid page cache buffer",
+            ));
+        }
+        Ok((size, SlotPool::free_slots(count)?))
+    }
+
+    fn install_buffer(&self, bytes: Vec<u8>, slot_size: usize, count: usize) -> DbResult<()> {
+        let mut buffer = self.buffer.lock().expect("page cache buffer setup lock");
+        if buffer.started {
+            return Err(DbError::new(
+                ResultCode::MISUSE,
+                "page cache allocations have begun",
+            ));
+        }
+        let pool = Self::make_pool(bytes, slot_size, count, self.status.clone())?;
+        buffer.restore_core_buffer();
+        buffer.pool = pool;
+        if buffer.pool.is_some() {
+            buffer.bulk_pages = 0;
+        }
+        Ok(())
+    }
+
+    pub(super) fn create(
+        self: &Arc<Self>,
+        page_size: usize,
+        extra_size: usize,
+        purgeable: bool,
+    ) -> DbResult<Box<dyn CacheBackend>> {
+        match &self.factory {
+            Some(factory) => factory.create(page_size, extra_size, purgeable),
+            None => Ok(Box::new(PCache1::new(
+                page_size,
+                extra_size,
+                purgeable,
+                Arc::clone(self),
+            )?)),
+        }
+    }
+
+    fn bulk_pages(&self) -> i32 {
+        let mut buffer = self.buffer.lock().expect("page cache buffer setup lock");
+        buffer.started = true;
+        buffer.bulk_pages
+    }
+
+    fn allocate(&self, len: usize) -> DbResult<PageBuffer> {
+        let pool = {
+            let mut buffer = self.buffer.lock().expect("page cache buffer setup lock");
+            buffer.started = true;
+            buffer.pool.clone()
+        };
+        if let Some(page) = pool.and_then(|pool| pool.allocate(len)) {
+            return Ok(page);
+        }
+        let bytes = sqlite3_malloc64(len as u64)?.ok_or_else(oom)?;
+        let _status = self.status.as_ref().map(MutexHandle::lock);
+        global_status().highwater(SQLITE_STATUS_PAGECACHE_SIZE, len as i64);
+        global_status().up(SQLITE_STATUS_PAGECACHE_OVERFLOW, bytes.size() as i64);
+        Ok(PageBuffer {
+            len,
+            storage: BufferStorage::Heap {
+                bytes,
+                status: self.status.clone(),
+            },
+            generation: None,
+        })
+    }
+
+    fn under_pressure(&self, page_and_extra: usize) -> bool {
+        {
+            let buffer = self.buffer.lock().expect("page cache buffer setup lock");
+            if let Some(pool) = &buffer.pool {
+                if page_and_extra <= pool.size {
+                    return pool.under_pressure();
+                }
+            }
+        }
+        heap_nearly_full()
+    }
+}
+
+#[derive(Default)]
+struct BuiltinFactory {
+    memory: Mutex<Option<Arc<PCacheGlobal>>>,
+}
+
+impl BuiltinFactory {
+    fn memory(&self) -> Option<Arc<PCacheGlobal>> {
+        self.memory
+            .lock()
+            .expect("built-in page cache lock")
+            .clone()
+    }
+}
+
+impl CacheBackendFactory for BuiltinFactory {
+    fn initialize(&self) -> DbResult<()> {
+        malloc_init()?;
+        let status = mutex_alloc(SQLITE_MUTEX_STATIC_PMEM)?;
+        let mut memory = self.memory.lock().expect("built-in page cache lock");
+        if memory.is_some() {
+            return Err(DbError::new(
+                ResultCode::MISUSE,
+                "built-in page cache is already initialized",
+            ));
+        }
+
+        let mut cache = PCacheGlobal {
+            status,
+            ..PCacheGlobal::default()
+        };
+        let buffer = cache
+            .buffer
+            .get_mut()
+            .expect("page cache buffer setup lock");
+        let mut config = SQLITE3_CONFIG.write().expect("SQLite configuration lock");
+        if let Some(bytes) = &config.page_buffer {
+            let (size, free) = PCacheGlobal::prepare_buffer(
+                bytes.len(),
+                config.page_size as usize,
+                config.page_count as usize,
+            )?;
+            let bytes = config
+                .page_buffer
+                .take()
+                .expect("core-configured page cache buffer");
+            let mut pool = SlotPool::new(PoolBytes::Configured(bytes), size, free, true);
+            pool.status = cache.status.clone();
+            buffer.pool = Some(Arc::new(pool));
+            buffer.from_core = true;
+            buffer.bulk_pages = 0;
+        } else {
+            buffer.bulk_pages = config.page_count;
+        }
+        *memory = Some(Arc::new(cache));
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        let memory = self.memory.lock().expect("built-in page cache lock").take();
+        drop(memory);
+    }
+
+    fn create(
+        &self,
+        page_size: usize,
+        extra_size: usize,
+        purgeable: bool,
+    ) -> DbResult<Box<dyn CacheBackend>> {
+        let memory = self.memory().ok_or_else(|| {
+            DbError::new(ResultCode::MISUSE, "built-in page cache is not initialized")
+        })?;
+        Ok(Box::new(PCache1::new(
+            page_size, extra_size, purgeable, memory,
+        )?))
+    }
+}
+
+static BUILTIN: LazyLock<Arc<BuiltinFactory>> = LazyLock::new(Default::default);
+
+/// Retrieve the built-in method table independently of the registered backend.
+/// A wrapper can forward lifecycle and raw cache operations to this table.
+pub fn default_backend() -> Arc<dyn CacheBackendFactory> {
+    BUILTIN.clone()
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Changing(ThreadId),
+    Ready(Arc<PCacheGlobal>),
+}
+
+#[derive(Default)]
+struct Global {
+    application: Option<Arc<dyn CacheBackendFactory>>,
+    phase: Phase,
+}
+
+static GLOBAL: LazyLock<(Mutex<Global>, Condvar)> = LazyLock::new(Default::default);
+
+struct PhaseChange(ThreadId);
+
+impl Drop for PhaseChange {
+    fn drop(&mut self) {
+        let mut state = GLOBAL.0.lock().expect("page cache configuration lock");
+        if matches!(state.phase, Phase::Changing(owner) if owner == self.0) {
+            state.phase = Phase::Idle;
+        }
+        GLOBAL.1.notify_all();
+    }
+}
+
+/// Register methods before initialization. `None` represents a null xInit
+/// and selects the built-in backend, as for SQLITE_CONFIG_PCACHE2.
+pub fn register_backend(application: Option<Arc<dyn CacheBackendFactory>>) -> DbResult<()> {
+    let replaced = {
+        let mut state = GLOBAL.0.lock().expect("page cache configuration lock");
+        if !matches!(state.phase, Phase::Idle) {
+            return Err(DbError::new(
+                ResultCode::MISUSE,
+                "page cache is already initialized",
+            ));
+        }
+        std::mem::replace(&mut state.application, application)
+    };
+    drop(replaced);
+    Ok(())
+}
+
+/// Retrieve the registered override. With no override, use [`default_backend`]
+/// for the effective method table.
+pub fn configured_backend() -> Option<Arc<dyn CacheBackendFactory>> {
+    GLOBAL
+        .0
+        .lock()
+        .expect("page cache configuration lock")
+        .application
+        .clone()
+}
+
+pub fn set_default() -> DbResult<()> {
+    register_backend(None)
+}
+
+pub fn initialize() -> DbResult<Arc<PCacheGlobal>> {
+    let current = thread::current().id();
+    let (application, _change) = {
+        let mut state = GLOBAL.0.lock().expect("page cache configuration lock");
+        loop {
+            match &state.phase {
+                Phase::Ready(cache) => return Ok(Arc::clone(cache)),
+                Phase::Changing(owner) if *owner == current => {
+                    return Err(DbError::new(
+                        ResultCode::MISUSE,
+                        "recursive page cache lifecycle",
+                    ));
+                }
+                Phase::Changing(_) => {
+                    state = GLOBAL.1.wait(state).expect("page cache configuration lock");
+                }
+                Phase::Idle => {
+                    state.phase = Phase::Changing(current);
+                    break (state.application.clone(), PhaseChange(current));
+                }
+            }
+        }
+    };
+
+    malloc_init()?;
+    let factory = application.unwrap_or_else(default_backend);
+    factory.initialize()?;
+    let builtin_memory = BUILTIN.memory();
+    let status = match &builtin_memory {
+        Some(memory) => memory.status.clone(),
+        None => match mutex_alloc(SQLITE_MUTEX_STATIC_PMEM) {
+            Ok(status) => status,
+            Err(error) => {
+                factory.shutdown();
+                return Err(error);
+            }
+        },
+    };
+    let cache = Arc::new(PCacheGlobal {
+        factory: Some(factory),
+        builtin_memory,
+        status,
+        ..PCacheGlobal::default()
+    });
+    set_page_cache_mutex(cache.status.clone());
+    GLOBAL
+        .0
+        .lock()
+        .expect("page cache configuration lock")
+        .phase = Phase::Ready(Arc::clone(&cache));
+    Ok(cache)
+}
+
+/// Install the buffer during serialized startup, after backend initialization.
+pub fn buffer_setup(bytes: Vec<u8>, slot_size: usize, count: usize) -> DbResult<()> {
+    let cache = {
+        let state = GLOBAL.0.lock().expect("page cache configuration lock");
+        let Phase::Ready(cache) = &state.phase else {
+            return Err(DbError::new(
+                ResultCode::MISUSE,
+                "page cache is not initialized",
+            ));
+        };
+        Arc::clone(cache)
+    };
+    if let Some(memory) = &cache.builtin_memory {
+        memory.install_buffer(bytes, slot_size, count)?;
+    }
+    Ok(())
+}
+
+pub fn shutdown() -> DbResult<()> {
+    let current = thread::current().id();
+    let (mut cache, _change) = {
+        let mut state = GLOBAL.0.lock().expect("page cache configuration lock");
+        let previous = std::mem::replace(&mut state.phase, Phase::Changing(current));
+        match previous {
+            Phase::Ready(cache) => match Arc::try_unwrap(cache) {
+                Ok(cache) => (cache, PhaseChange(current)),
+                Err(cache) => {
+                    state.phase = Phase::Ready(cache);
+                    return Err(DbError::new(ResultCode::BUSY, "page cache is still in use"));
+                }
+            },
+            Phase::Idle => {
+                state.phase = Phase::Idle;
+                return Ok(());
+            }
+            Phase::Changing(owner) => {
+                state.phase = Phase::Changing(owner);
+                return Err(DbError::new(
+                    ResultCode::BUSY,
+                    "page cache lifecycle is in progress",
+                ));
+            }
+        }
+    };
+    let factory = cache.factory.take();
+    drop(cache);
+    set_page_cache_mutex(None);
+    if let Some(factory) = factory {
+        factory.shutdown();
+    }
+    Ok(())
+}
+
+pub fn stats_mutex() -> Option<MutexHandle> {
+    let state = GLOBAL.0.lock().expect("page cache configuration lock");
+    match &state.phase {
+        Phase::Ready(cache) => cache.status.clone(),
+        _ => None,
+    }
+}
+
+pub fn page_malloc(size: usize) -> DbResult<Option<PageBuffer>> {
+    match size {
+        0 => Ok(None),
+        1..=65544 => {
+            let generation = initialize()?;
+            let mut page = generation
+                .builtin_memory
+                .as_ref()
+                .unwrap_or(&generation)
+                .allocate(size)?;
+            page.generation = Some(generation);
+            Ok(Some(page))
+        }
+        _ => Err(DbError::new(
+            ResultCode::MISUSE,
+            "invalid page allocation size",
+        )),
+    }
+}
+
+pub fn page_free(page: Option<PageBuffer>) {
+    drop(page);
+}
+
+#[derive(Clone, Copy)]
+struct Links {
+    older: Option<Pgno>,
+    newer: Option<Pgno>,
+}
+
+struct PgHdr1 {
+    buffer: PageBuffer,
+    lru: Option<Links>,
+}
+
+#[derive(Default)]
+struct PGroup {
+    newest: Option<Pgno>,
+    oldest: Option<Pgno>,
+    recyclable: usize,
+    max: usize,
+}
+
+struct PCache1 {
+    entries: HashMap<Pgno, PgHdr1>,
+    group: PGroup,
+    page_size: usize,
+    extra_size: usize,
+    allocation_size: usize,
+    purgeable: bool,
+    global: Arc<PCacheGlobal>,
+    bulk: Option<Arc<SlotPool>>,
+}
+
+impl PCache1 {
+    fn new(
+        page_size: usize,
+        extra_size: usize,
+        purgeable: bool,
+        global: Arc<PCacheGlobal>,
+    ) -> DbResult<Self> {
+        let mut entries = HashMap::new();
+        entries.try_reserve(256).map_err(|_| oom())?;
+        let allocation_size = page_size
+            .checked_add(extra_size)
+            .and_then(|size| size.checked_add(header_size()))
+            .ok_or_else(oom)?;
+        Ok(Self {
+            entries,
+            group: PGroup::default(),
+            page_size,
+            extra_size,
+            allocation_size,
+            purgeable,
+            global,
+            bulk: None,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn enforce_max(&mut self, max: usize) {
+        while self.len() > max {
+            let Some(oldest) = self.group.oldest else {
+                break;
+            };
+            self.remove(oldest);
+        }
+        if self.entries.is_empty() {
+            self.bulk = None;
+        }
+    }
+
+    fn init_bulk(&mut self) {
+        let requested = i64::from(self.global.bulk_pages());
+        if requested == 0 || self.group.max < 3 {
+            return;
+        }
+        let count = if requested > 0 {
+            requested as usize
+        } else {
+            ((-requested * 1024) as u64 / self.allocation_size as u64) as usize
+        }
+        .min(self.group.max);
+        if count == 0 {
+            return;
+        }
+        // Bulk is an optimization. Failure falls through to a single-page allocation.
+        self.bulk = benign(|| {
+            let size = self.allocation_size.checked_mul(count)?;
+            let bytes = sqlite3_malloc64(size as u64).ok()??;
+            let free = SlotPool::free_slots(count).ok()?;
+            Some(Arc::new(SlotPool::new(
+                PoolBytes::Bulk(bytes),
+                self.allocation_size,
+                free,
+                false,
+            )))
+        });
+    }
+
+    fn allocate_page(&mut self, create: Create) -> DbResult<PageBuffer> {
+        if self.bulk.is_none() && self.entries.is_empty() {
+            self.init_bulk();
+        }
+        if let Some(page) = self
+            .bulk
+            .as_ref()
+            .and_then(|pool| pool.allocate(self.allocation_size))
+        {
+            return Ok(page);
+        }
+        if create == Create::Easy {
+            benign(|| self.global.allocate(self.allocation_size))
+        } else {
+            self.global.allocate(self.allocation_size)
+        }
+    }
+
+    fn remove(&mut self, pgno: Pgno) -> Option<PgHdr1> {
+        if self.entries.contains_key(&pgno) {
+            self.pin(pgno);
+        }
+        self.entries.remove(&pgno)
+    }
+}
+
+impl CacheBackend for PCache1 {
+    fn page_count(&self) -> usize {
+        self.len()
+    }
+
+    fn set_limit(&mut self, max: usize) {
+        if self.purgeable {
+            self.group.max = max.min(0x7fff0000);
+            self.enforce_max(self.group.max);
+        }
+    }
+
+    fn shrink(&mut self) {
+        if self.purgeable {
+            self.enforce_max(0);
+        }
+    }
+
+    fn fetch(&mut self, pgno: Pgno, create: Create) -> DbResult<bool> {
+        if self.entries.contains_key(&pgno) {
+            self.pin(pgno);
+            return Ok(true);
+        }
+        if create == Create::Lookup {
+            return Ok(false);
+        }
+        let pressure = self.global.under_pressure(self.page_size + self.extra_size);
+        let pinned = self.len() - self.group.recyclable;
+        let ninety_percent = (self.group.max as u32).wrapping_mul(9) / 10;
+        if create == Create::Easy
+            && (pinned >= ninety_percent as usize || (pressure && self.group.recyclable < pinned))
+        {
+            return Ok(false);
+        }
+        let recycle = self
+            .group
+            .oldest
+            .filter(|_| self.purgeable && (self.len() + 1 >= self.group.max || pressure));
+        if self.entries.len() == self.entries.capacity()
+            && benign(|| self.entries.try_reserve(1)).is_err()
+        {
+            return if create == Create::Easy {
+                Ok(false)
+            } else {
+                Err(oom())
+            };
+        }
+        let mut buffer = if let Some(oldest) = recycle {
+            self.remove(oldest).expect("oldest page in cache").buffer
+        } else {
+            match self.allocate_page(create) {
+                Ok(buffer) => buffer,
+                Err(error) if create == Create::Easy && error.code == ResultCode::NOMEM => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        buffer.with_bytes(|bytes| bytes[self.page_size..][..size_of::<usize>()].fill(0));
+        self.entries.insert(pgno, PgHdr1 { buffer, lru: None });
+        Ok(true)
+    }
+
+    fn with_page(&mut self, pgno: Pgno, access: &mut dyn FnMut(&mut [u8], &mut [u8])) {
+        let entry = self.entries.get_mut(&pgno).expect("pinned page");
+        debug_assert!(entry.lru.is_none());
+        entry.buffer.with_bytes(|bytes| {
+            let (data, extra) = bytes.split_at_mut(self.page_size);
+            access(data, &mut extra[..self.extra_size]);
+        });
+    }
+
+    fn unpin(&mut self, pgno: Pgno, discard: bool) {
+        if discard {
+            self.remove(pgno);
+            return;
+        }
+        if !self.purgeable {
+            return;
+        }
+        if self.len() > self.group.max {
+            self.remove(pgno);
+            return;
+        }
+        let links = Links {
+            older: self.group.newest,
+            newer: None,
+        };
+        assert!(self
+            .entries
+            .get_mut(&pgno)
+            .unwrap()
+            .lru
+            .replace(links)
+            .is_none());
+        if let Some(previous) = self.group.newest.replace(pgno) {
+            self.entries
+                .get_mut(&previous)
+                .unwrap()
+                .lru
+                .as_mut()
+                .unwrap()
+                .newer = Some(pgno);
+        } else {
+            self.group.oldest = Some(pgno);
+        }
+        self.group.recyclable += 1;
+    }
+
+    fn reserve_rekey(&mut self) -> DbResult<()> {
+        self.entries.try_reserve(1).map_err(|_| oom())
+    }
+
+    fn rekey(&mut self, old: Pgno, new: Pgno) {
+        let page = self.entries.remove(&old).expect("rekeyed page in cache");
+        assert!(page.lru.is_none());
+        assert!(self.entries.insert(new, page).is_none());
+    }
+
+    fn truncate(&mut self, first: Pgno) {
+        let mut next = self.group.oldest;
+        while let Some(pgno) = next {
+            next = self.entries[&pgno].lru.unwrap().newer;
+            if pgno >= first {
+                self.remove(pgno);
+            }
+        }
+        self.entries.retain(|&pgno, _| pgno < first);
+    }
+}
+
+impl PCache1 {
+    fn pin(&mut self, pgno: Pgno) {
+        let Some(links) = self.entries.get_mut(&pgno).expect("cached page").lru.take() else {
+            return;
+        };
+        if let Some(older) = links.older {
+            self.entries
+                .get_mut(&older)
+                .unwrap()
+                .lru
+                .as_mut()
+                .unwrap()
+                .newer = links.newer;
+        } else {
+            self.group.oldest = links.newer;
+        }
+        if let Some(newer) = links.newer {
+            self.entries
+                .get_mut(&newer)
+                .unwrap()
+                .lru
+                .as_mut()
+                .unwrap()
+                .older = links.older;
+        } else {
+            self.group.newest = links.older;
+        }
+        self.group.recyclable -= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pcache::{PCache, PGHDR_DONT_WRITE};
+
+    static LIFECYCLE_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn configured_slots_round_down_then_fall_back_and_return_to_the_pool() {
+        assert!(matches!(
+            PCacheGlobal::with_buffer(vec![0; 127], 65, 2),
+            Err(error) if error.code == ResultCode::MISUSE
+        ));
+        let config = PCacheGlobal::with_buffer(vec![0; 128], 65, 2).unwrap();
+        let mut first = config.allocate(64).unwrap();
+        let mut second = config.allocate(64).unwrap();
+        first.with_bytes(|page| page[0] = 47);
+        second.with_bytes(|page| page[0] = 89);
+        assert!(config.under_pressure(64));
+        let fallback = config.allocate(64).unwrap();
+        assert!(matches!(fallback.storage, BufferStorage::Heap { .. }));
+
+        drop(first);
+        assert!(!config.under_pressure(64));
+        let mut reused = config.allocate(64).unwrap();
+        reused.with_bytes(|page| assert_eq!(page[0], 47));
+        second.with_bytes(|page| assert_eq!(page[0], 89));
+    }
+
+    #[test]
+    fn local_bulk_respects_kibibyte_limit_and_frees_empty_pool_on_shrink() {
+        let config = Arc::new(PCacheGlobal::local_bulk(-1));
+        let mut cache = PCache1::new(512, 16, true, config).unwrap();
+        cache.set_limit(4);
+        assert!(cache.fetch(1, Create::Force).unwrap());
+        assert!(cache.fetch(2, Create::Force).unwrap());
+        assert!(matches!(
+            cache.entries[&1].buffer.storage,
+            BufferStorage::Slot { .. }
+        ));
+        assert!(matches!(
+            cache.entries[&2].buffer.storage,
+            BufferStorage::Heap { .. }
+        ));
+        cache.unpin(1, false);
+        cache.unpin(2, false);
+        cache.shrink();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.bulk.is_none());
+    }
+
+    #[test]
+    fn startup_buffer_installation_and_heap_fallback_share_generation_lifetime() {
+        let _serialized = LIFECYCLE_TEST.lock().unwrap();
+        set_default().unwrap();
+        let generation = initialize().unwrap();
+        buffer_setup(vec![0; 512], 519, 1).unwrap();
+        let mut slot = page_malloc(512).unwrap().unwrap();
+        assert!(matches!(slot.storage, BufferStorage::Slot { .. }));
+        slot.with_bytes(|bytes| bytes[0] = 81);
+        let mut fallback = page_malloc(512).unwrap().unwrap();
+        assert!(matches!(fallback.storage, BufferStorage::Heap { .. }));
+        drop(generation);
+        assert_eq!(shutdown().unwrap_err().code, ResultCode::BUSY);
+        assert_eq!(
+            buffer_setup(vec![], 0, 0).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+
+        page_free(Some(slot));
+        let mut reused = page_malloc(512).unwrap().unwrap();
+        reused.with_bytes(|bytes| assert_eq!(bytes[0], 81));
+        drop(reused);
+        assert_eq!(shutdown().unwrap_err().code, ResultCode::BUSY);
+        fallback.with_bytes(|bytes| assert_eq!(bytes.len(), 512));
+        drop(fallback);
+        shutdown().unwrap();
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Init,
+        Create(usize, usize, bool),
+        Limit(usize),
+        Fetch(Pgno, Create),
+        Unpin(Pgno, bool),
+        Rekey(Pgno, Pgno),
+        Truncate(Pgno),
+        Count,
+        Shrink,
+        Destroy,
+        Shutdown,
+    }
+
+    type Events = Arc<Mutex<Vec<Event>>>;
+
+    struct ApplicationFactory {
+        events: Events,
+        delegate: Option<Arc<dyn CacheBackendFactory>>,
+    }
+
+    impl CacheBackendFactory for ApplicationFactory {
+        fn initialize(&self) -> DbResult<()> {
+            assert!(configured_backend().is_some());
+            self.events.lock().unwrap().push(Event::Init);
+            if let Some(delegate) = &self.delegate {
+                delegate.initialize()?;
+            }
+            Ok(())
+        }
+
+        fn shutdown(&self) {
+            assert!(configured_backend().is_some());
+            if let Some(delegate) = &self.delegate {
+                delegate.shutdown();
+            }
+            self.events.lock().unwrap().push(Event::Shutdown);
+        }
+
+        fn create(
+            &self,
+            page_size: usize,
+            extra_size: usize,
+            purgeable: bool,
+        ) -> DbResult<Box<dyn CacheBackend>> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(Event::Create(page_size, extra_size, purgeable));
+            let cache = match &self.delegate {
+                Some(delegate) => delegate.create(page_size, extra_size, purgeable)?,
+                None => Box::new(PCache1::new(
+                    page_size,
+                    extra_size,
+                    purgeable,
+                    Arc::new(PCacheGlobal::local_bulk(0)),
+                )?),
+            };
+            Ok(Box::new(ApplicationCache(cache, Arc::clone(&self.events))))
+        }
+    }
+
+    struct ApplicationCache(Box<dyn CacheBackend>, Events);
+
+    impl CacheBackend for ApplicationCache {
+        fn set_limit(&mut self, pages: usize) {
+            self.1.lock().unwrap().push(Event::Limit(pages));
+            self.0.set_limit(pages);
+        }
+
+        fn page_count(&self) -> usize {
+            self.1.lock().unwrap().push(Event::Count);
+            self.0.page_count()
+        }
+
+        fn fetch(&mut self, pgno: Pgno, create: Create) -> DbResult<bool> {
+            self.1.lock().unwrap().push(Event::Fetch(pgno, create));
+            self.0.fetch(pgno, create)
+        }
+
+        fn with_page(&mut self, pgno: Pgno, access: &mut dyn FnMut(&mut [u8], &mut [u8])) {
+            self.0.with_page(pgno, access);
+        }
+
+        fn unpin(&mut self, pgno: Pgno, discard: bool) {
+            self.1.lock().unwrap().push(Event::Unpin(pgno, discard));
+            self.0.unpin(pgno, discard);
+        }
+
+        fn reserve_rekey(&mut self) -> DbResult<()> {
+            self.0.reserve_rekey()
+        }
+
+        fn rekey(&mut self, old: Pgno, new: Pgno) {
+            self.1.lock().unwrap().push(Event::Rekey(old, new));
+            self.0.rekey(old, new)
+        }
+
+        fn truncate(&mut self, first: Pgno) {
+            self.1.lock().unwrap().push(Event::Truncate(first));
+            self.0.truncate(first);
+        }
+
+        fn shrink(&mut self) {
+            self.1.lock().unwrap().push(Event::Shrink);
+            self.0.shrink();
+        }
+    }
+
+    impl Drop for ApplicationCache {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(Event::Destroy);
+        }
+    }
+
+    #[test]
+    fn registered_backend_receives_cache_operations_and_balanced_lifecycle() {
+        let _serialized = LIFECYCLE_TEST.lock().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        register_backend(Some(Arc::new(ApplicationFactory {
+            events: Arc::clone(&events),
+            delegate: None,
+        })))
+        .unwrap();
+        drop(initialize().unwrap());
+        buffer_setup(vec![0; 512], 512, 1).unwrap();
+        let scratch = page_malloc(512).unwrap().unwrap();
+        assert!(matches!(scratch.storage, BufferStorage::Heap { .. }));
+        drop(scratch);
+
+        let cache = PCache::new(512, 16, true).unwrap();
+        assert_eq!(set_default().unwrap_err().code, ResultCode::MISUSE);
+        let first = cache.fetch(2, true).unwrap().unwrap();
+        assert!(first.is_new);
+        first.pin.update_flags(PGHDR_DONT_WRITE, 0).unwrap();
+        first.pin.with_bytes_mut(|data, extra| {
+            data[7] = 80;
+            extra[9] = 71;
+        });
+        drop(first);
+        cache.clean_page(2);
+        let hit = cache.fetch(2, false).unwrap().unwrap();
+        assert!(!hit.is_new);
+        assert_ne!(hit.pin.header().flags & PGHDR_DONT_WRITE, 0);
+        hit.pin.with_bytes(|data, extra| {
+            assert_eq!(data[7], 80);
+            assert_eq!(extra[9], 71);
+        });
+        hit.pin.rekey(7).unwrap();
+        cache.truncate(7).unwrap();
+        assert_eq!(cache.page_count(), 1);
+        cache.shrink();
+        drop(cache);
+        assert_eq!(shutdown().unwrap_err().code, ResultCode::BUSY);
+        hit.pin.discard().unwrap();
+        shutdown().unwrap();
+        assert!(configured_backend().is_some());
+        set_default().unwrap();
+        assert!(configured_backend().is_none());
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                Event::Init,
+                Event::Create(512, 16 + crate::pcache::header_size(), true),
+                Event::Limit(100),
+                Event::Fetch(2, Create::Force),
+                Event::Unpin(2, false),
+                Event::Fetch(2, Create::Lookup),
+                Event::Fetch(7, Create::Lookup),
+                Event::Rekey(2, 7),
+                Event::Truncate(8),
+                Event::Count,
+                Event::Shrink,
+                Event::Unpin(7, true),
+                Event::Destroy,
+                Event::Shutdown,
+            ]
+        );
+    }
+
+    #[test]
+    fn retrieved_builtin_supports_delegation_and_raw_page_operations() {
+        let _serialized = LIFECYCLE_TEST.lock().unwrap();
+        set_default().unwrap();
+        let builtin = crate::pcache::default_backend();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        register_backend(Some(Arc::new(ApplicationFactory {
+            events: Arc::clone(&events),
+            delegate: Some(Arc::clone(&builtin)),
+        })))
+        .unwrap();
+        drop(initialize().unwrap());
+        let slot_size = 512 + 16 + crate::pcache::header_size() + header_size();
+        buffer_setup(vec![0; slot_size], slot_size, 1).unwrap();
+
+        let cache = PCache::new(512, 16, true).unwrap();
+        let page = cache.fetch(2, true).unwrap().unwrap().pin;
+        page.with_bytes_mut(|data, _| data[0] = 42);
+        drop(page);
+        let scratch = page_malloc(512).unwrap().unwrap();
+        assert!(matches!(scratch.storage, BufferStorage::Heap { .. }));
+        drop(scratch);
+        drop(cache);
+
+        let mut raw = builtin.create(512, 16, true).unwrap();
+        assert!(!raw.fetch(2, Create::Lookup).unwrap());
+        assert!(!raw.fetch(2, Create::Easy).unwrap());
+        assert!(raw.fetch(2, Create::Force).unwrap());
+        raw.with_page(2, &mut |data, extra| {
+            assert_eq!(data.len(), 512);
+            assert_eq!(data[0], 42);
+            assert_eq!(extra.len(), 16);
+            assert_eq!(extra[..size_of::<usize>()], [0; size_of::<usize>()]);
+        });
+        raw.unpin(2, true);
+        assert_eq!(raw.page_count(), 0);
+        drop(raw);
+        shutdown().unwrap();
+        assert!(matches!(
+            builtin.create(512, 16, true),
+            Err(error) if error.code == ResultCode::MISUSE
+        ));
+        set_default().unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                Event::Init,
+                Event::Create(512, 16 + crate::pcache::header_size(), true),
+                Event::Limit(100),
+                Event::Fetch(2, Create::Force),
+                Event::Unpin(2, false),
+                Event::Destroy,
+                Event::Shutdown,
+            ]
+        );
+    }
+}
