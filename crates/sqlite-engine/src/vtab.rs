@@ -122,6 +122,34 @@ impl<C: ?Sized> Default for VtabRegistry<C> {
 }
 
 impl<C: ?Sized> VtabRegistry<C> {
+    pub(crate) fn module_names(&self) -> impl Iterator<Item = &[u8]> {
+        self.modules.iter().map(|module| module.name.as_ref())
+    }
+
+    pub(crate) fn methods(&self, id: VirtualTableId) -> DbResult<VtabMethods> {
+        self.instances
+            .iter()
+            .find(|instance| instance.live && instance.vtable.handle == id)
+            .map(|instance| instance.module.methods)
+            .ok_or_else(missing_instance)
+    }
+
+    pub(crate) fn module_callbacks(&self, name: &[u8]) -> Option<(i32, Arc<C>)> {
+        self.modules
+            .iter()
+            .find(|module| module.name.eq_ignore_ascii_case(name))
+            .map(|module| (module.methods.version, Arc::clone(&module.callbacks)))
+    }
+
+    pub(crate) fn queue_all_disconnects(&mut self) {
+        for instance in &mut self.instances {
+            if instance.attachment.unlink() {
+                instance.disconnect_next = self.disconnect;
+                self.disconnect = Some(instance.vtable.handle);
+            }
+        }
+    }
+
     pub fn instance(&self, id: VirtualTableId) -> Option<&VTable> {
         self.instances
             .iter()

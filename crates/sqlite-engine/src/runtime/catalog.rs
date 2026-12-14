@@ -1,9 +1,13 @@
 use super::{copy_bytes, unsupported, ConnectionRuntime};
 use crate::callback::{sqlite3_schema_clear, CollationContext, SchemaCleanup};
 use crate::prepare::{self, PrepareHost, SchemaFile, SchemaLoadHost};
-use compiler::build::{catalog::SchemaObjects, SchemaLoadRow};
+use crate::vtab::{self, VtabHost};
+use compiler::build::{
+    catalog::{unlink_and_delete_table, SchemaObjects},
+    SchemaLoadRow,
+};
 use compiler::expr::ast_affinity;
-use compiler::whereint::ComparisonCollation;
+use compiler::whereint::{ComparisonCollation, VtabPlanAttempt};
 use compiler::{CatalogSchema, CompileHost, SchemaObject};
 use core::malloc::ConnectionMemory;
 use core::printf::ErrorOffset;
@@ -12,6 +16,7 @@ use core::util;
 use core::vdbemem::Mem;
 use std::cmp::Ordering;
 use std::num::NonZeroU32;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use storage::btree::{mutation, transaction, Btree, TransactionRequest, TransactionState};
 use vm::vdbeaux::part_02::StatementExpiration;
@@ -36,6 +41,13 @@ fn stale() -> DbError {
     )
 }
 
+fn check_vtab_plan(plan: compiler::VtabPlan) -> DbResult<compiler::VtabPlan> {
+    if plan.usage.iter().any(|usage| usage.all_in) {
+        return Err(unsupported("virtual table dispatch does not support all-at-once IN lists"));
+    }
+    Ok(plan)
+}
+
 fn append<T>(entries: &mut Vec<Option<T>>, entry: T) -> DbResult<u32> {
     let id = u32::try_from(entries.len())
         .map_err(|_| DbError::new(ResultCode::FULL, "catalog ID space exhausted"))?;
@@ -45,6 +57,84 @@ fn append<T>(entries: &mut Vec<Option<T>>, entry: T) -> DbResult<u32> {
 }
 
 impl Catalog {
+    pub(super) fn with_table_mut<T>(
+        &mut self, table: TableId, run: impl FnOnce(&mut Table) -> DbResult<T>,
+    ) -> DbResult<T> {
+        run(self.table_mut(table)?)
+    }
+
+    pub(super) fn install_vtab_declaration(
+        &mut self, table: TableId, declaration: Table, primary: Option<Index>,
+    ) -> DbResult<()> {
+        let index = if let Some(mut index) = primary {
+            self.table_mut(table)?.indexes.try_reserve(1)?;
+            index.table = table;
+            index.schema = self.table_mut(table)?.schema;
+            Some(IndexId(append(&mut self.indexes, index)?))
+        } else {
+            None
+        };
+        let target = self.table_mut(table)?;
+        target.columns = declaration.columns;
+        target.affinities = declaration.affinities;
+        target.column_hashes = declaration.column_hashes;
+        target.non_virtual_columns = declaration.non_virtual_columns;
+        target.flags.insert(TableFlags(
+            declaration.flags.0 & (TableFlags::WITHOUT_ROWID.0 | TableFlags::NO_VISIBLE_ROWID.0),
+        ));
+        if let Some(index) = index {
+            target.indexes.push(index);
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_eponymous_table(&mut self, name: &[u8], schema: SchemaId) -> DbResult<TableId> {
+        let name = copy_bytes(name)?.into_boxed_slice();
+        let mut arguments = Vec::new();
+        arguments.try_reserve_exact(3)?;
+        arguments.push(copy_bytes(&name)?.into_boxed_slice());
+        arguments.push(copy_bytes(b"main")?.into_boxed_slice());
+        arguments.push(copy_bytes(&name)?.into_boxed_slice());
+        append(&mut self.tables, Table {
+            name,
+            columns: Vec::new(),
+            indexes: Vec::new(),
+            affinities: Vec::new(),
+            checks_or_view_column_names: ExprList::default(),
+            root: SchemaRoot::Unassigned,
+            flags: TableFlags::NO_VISIBLE_ROWID,
+            integer_primary_key_column: None,
+            non_virtual_columns: 0,
+            row_estimate: 200,
+            row_size_estimate: 0,
+            key_conflict: ConflictAction::Default,
+            kind: TableKind::Virtual { arguments },
+            triggers: Vec::new(),
+            schema,
+            column_hashes: [0; 16],
+        }).map(TableId)
+    }
+
+    pub(super) fn erase_eponymous_table(&mut self, table: TableId) {
+        if let Some(Some(table)) = self.tables.get_mut(table.0 as usize).map(Option::take) {
+            for index in table.indexes {
+                self.indexes[index.0 as usize] = None;
+            }
+        }
+    }
+
+    pub(super) fn mark_vtab_shadows(
+        &mut self, table: TableId, matches: impl FnMut(&[u8]) -> DbResult<bool>,
+    ) -> DbResult<()> {
+        let (before, entries) = self.tables.split_at_mut(table.0 as usize);
+        let (vtab, after) = entries.split_first_mut().ok_or_else(stale)?;
+        compiler::build::tables::mark_all_shadow_tables_of(
+            vtab.as_ref().ok_or_else(stale)?,
+            before.iter_mut().chain(after).filter_map(Option::as_mut),
+            matches,
+        )
+    }
+
     fn schema(&self, db: DbId) -> DbResult<&Schema> {
         match db {
             DbId::MAIN => Ok(&self.main),
@@ -123,6 +213,24 @@ impl SchemaCleanup for Catalog {
 }
 
 impl ConnectionRuntime {
+    pub(super) fn unlink_catalog_table(&mut self, db: DbId, name: &[u8]) -> DbResult<()> {
+        let name = copy_bytes(name)?.into_boxed_slice();
+        let mut schema = std::mem::take(self.catalog.schema_mut(db)?);
+        if let Some(id) = schema.tables.find(&name) {
+            self.vtabs.registry.queue_disconnect(*id);
+        }
+        let result = unlink_and_delete_table(&mut schema, &mut self.catalog, name, &mut self.db.db_flags);
+        *self.catalog.schema_mut(db)? = schema;
+        result
+    }
+
+    fn queue_schema_vtabs(&mut self, db: DbId) -> DbResult<()> {
+        for entry in self.catalog.schema(db)?.tables.iter() {
+            self.vtabs.registry.queue_disconnect(*entry.data());
+        }
+        Ok(())
+    }
+
     pub(super) fn tree(&self, db: DbId) -> DbResult<&Btree> {
         self.db
             .trees
@@ -377,6 +485,7 @@ impl CompileHost for ConnectionRuntime {
                 "foreign keys are not supported by the native runtime catalog",
             ));
         }
+
         let id = TableId(u32::try_from(self.catalog.tables.len()).map_err(|_| stale())?);
         self.catalog.tables.try_reserve(1)?;
         self.catalog.indexes.try_reserve(indexes.len())?;
@@ -427,6 +536,20 @@ impl CompileHost for ConnectionRuntime {
         self.catalog.indexes.extend(indexes.into_iter().map(Some));
         self.catalog.tables.push(Some(table));
         Ok(id)
+    }
+
+    fn install_schema_virtual_table(&mut self, db: DbId, table: Table, shadows: &[TableId]) -> DbResult<()> {
+        for id in shadows {
+            let shadow = self.table(*id)?;
+            if shadow.schema != table.schema || !shadow.is_ordinary() {
+                return Err(stale());
+            }
+        }
+        self.install_schema_table_with_indexes(db, TableId(0), table, Vec::new())?;
+        for id in shadows {
+            self.catalog.table_mut(*id)?.flags.insert(TableFlags::SHADOW);
+        }
+        Ok(())
     }
 
     fn mark_orphaned_temp_trigger(&mut self) -> DbResult<()> {
@@ -508,12 +631,14 @@ impl CompileHost for ConnectionRuntime {
         Ok(self.db.hooks.pre_update.is_some())
     }
 
-    fn connect_vtab(&mut self, _: &mut Parse<'_>, _: TableId) -> DbResult<VirtualTableId> {
-        Err(unsupported(
-            "virtual-table dispatch is not available in the native runtime",
-        ))
+    fn connect_vtab(&mut self, _: &mut Parse<'_>, table: TableId) -> DbResult<VirtualTableId> {
+        vtab::sqlite3_vtab_call_connect(self, table)
     }
     fn locate_eponymous_table(&mut self, name: &[u8]) -> DbResult<Option<(DbId, TableId)>> {
+        if self.vtabs.registry.module_callbacks(name).is_some() {
+            return vtab::sqlite3_vtab_eponymous_table_init(self, name)
+                .map(|table| table.map(|table| (DbId::MAIN, table)));
+        }
         if self
             .lifecycle
             .module_names()
@@ -528,12 +653,72 @@ impl CompileHost for ConnectionRuntime {
     }
     fn best_index(
         &mut self,
-        _: VirtualTableId,
-        _: compiler::VtabPlanRequest<'_>,
+        id: VirtualTableId,
+        request: compiler::VtabPlanRequest<'_>,
     ) -> DbResult<compiler::VtabPlan> {
-        Err(unsupported(
-            "virtual-table planning requires a connected instance",
-        ))
+        let table = self.vtab_instance(id)?;
+        self.with_vtab_callback(|runtime| table.best_index(runtime, &request)).and_then(check_vtab_plan)
+    }
+
+    fn best_index_scoped(
+        &mut self, id: VirtualTableId, attempt: &VtabPlanAttempt<'_>,
+    ) -> DbResult<compiler::VtabPlan> {
+        let table = self.vtab_instance(id)?;
+        self.with_vtab_callback(|runtime| table.best_index_scoped(runtime, attempt)).and_then(check_vtab_plan)
+    }
+
+    fn vtab_risk(&self, id: VirtualTableId) -> DbResult<VtabRisk> {
+        self.vtabs.registry.instance(id).map(|instance| instance.risk).ok_or_else(stale)
+    }
+
+    fn vtab_has_update(&self, id: VirtualTableId) -> DbResult<bool> {
+        Ok(self.vtabs.registry.methods(id)?.update)
+    }
+
+    fn vtab_has_rename(&self, id: VirtualTableId) -> DbResult<bool> {
+        Ok(self.vtab_instance(id)?.supports_rename())
+    }
+
+    fn vtab_has_integrity(&self, id: VirtualTableId) -> DbResult<bool> {
+        Ok(self.vtabs.registry.methods(id)?.version >= 4 && self.vtab_instance(id)?.supports_integrity())
+    }
+
+    fn vtab_shadow_name(&mut self, _: DbId, table: TableId, suffix: &[u8]) -> DbResult<bool> {
+        let definition = self.vtab_definition(table)?;
+        Ok(self.module_shadow_name(&definition.module, suffix))
+    }
+
+    fn vtab_module_shadow_name(&mut self, name: &[u8], suffix: &[u8]) -> DbResult<bool> {
+        Ok(self.module_shadow_name(name, suffix))
+    }
+
+    fn read_only_shadow_tables(&self) -> DbResult<bool> {
+        Ok(self.vtab_defensive()
+            && self.vtabs.callback_depth == 0
+            && self.execution_depth == 0
+            && !self.vtabs.registry.in_sync())
+    }
+
+    fn shadow_table_name(&mut self, db: DbId, name: &[u8]) -> DbResult<bool> {
+        let Some(split) = name.iter().rposition(|&b| b == b'_') else {
+            return Ok(false);
+        };
+        match self.find_vtab_table(db, &name[..split])? {
+            Some(id) if self.table(id)?.is_virtual() => self.vtab_shadow_name(db, id, &name[split + 1..]),
+            _ => Ok(false),
+        }
+    }
+
+    fn vtab_function_constraint(&mut self, name: &[u8], arity: i16, expr: &Expr) -> DbResult<i32> {
+        let Some(id) = self.vtab_column_table(expr)?.and_then(|table| vtab::sqlite3_get_vtable(self, table)) else {
+            return Ok(0);
+        };
+        let table = self.vtab_instance(id)?;
+        self.with_vtab_callback(|runtime| table.function_constraint(runtime, name, arity))
+    }
+
+    fn vtab_overload_function(&mut self, original: &FuncDef, arity: i16, expr: &Expr) -> DbResult<Option<FuncDef>> {
+        vtab::sqlite3_vtab_overload_function(self, original, arity, expr)
     }
 
     fn read_schema(&mut self, parse: &mut Parse<'_>) -> DbResult<()> {
@@ -546,6 +731,29 @@ impl CompileHost for ConnectionRuntime {
 
     fn database_page_size(&self, db: DbId) -> DbResult<u32> {
         self.tree(db).map(transaction::page_size)
+    }
+
+    fn pragma_file_control(
+        &mut self, db: DbId, name: &[u8], argument: Option<&[u8]>,
+    ) -> DbResult<ControlFlow<Option<Box<[u8]>>>> {
+        self.db.busy.count = 0;
+        let admission = self.db.locks.admission_handle();
+        let guard = admission.enter_all()?;
+        let tree = self.tree(db).map_err(|_| unsupported("database has no open B-tree"))?;
+        const SQLITE_FCNTL_PRAGMA: i32 = 14;
+        let mut request = super::PragmaFileControl {
+            name: copy_bytes(name)?.into_boxed_slice(),
+            argument: argument.map(copy_bytes).transpose()?.map(Vec::into_boxed_slice),
+            result: None,
+        };
+        match tree.file_control(&guard, vfs::os::FileControl::Custom {
+            opcode: SQLITE_FCNTL_PRAGMA,
+            argument: &mut request,
+        }) {
+            Ok(()) => Ok(ControlFlow::Break(request.result)),
+            Err(error) if error.code == ResultCode::NOTFOUND => Ok(ControlFlow::Continue(())),
+            Err(error) => Err(error),
+        }
     }
 
     fn temp_store(&self) -> u8 {
@@ -566,7 +774,9 @@ impl CompileHost for ConnectionRuntime {
     }
 
     fn visit_pragma_modules(&self, visit: &mut dyn FnMut(&[u8]) -> DbResult<()>) -> DbResult<()> {
-        self.lifecycle.module_names().try_for_each(visit)
+        self.vtabs.registry.module_names().chain(
+            self.lifecycle.module_names().filter(|name| self.vtabs.registry.module_callbacks(name).is_none()),
+        ).try_for_each(visit)
     }
 
     fn sql_host(&mut self) -> &mut dyn SqlHost {
@@ -607,14 +817,19 @@ impl PrepareHost for ConnectionRuntime {
     }
 
     fn drain_vtab_disconnects(&mut self) -> DbResult<()> {
-        // No virtual instances have been connected by this host.
-        Ok(())
+        vtab::sqlite3_vtab_unlock_list(self)
     }
 
     fn reset_schema(&mut self, db: Option<DbId>) -> DbResult<()> {
-        if db.is_none_or(|db| db != DbId::TEMP) {
-            self.catalog.clear(db.unwrap_or(DbId::MAIN))?;
+        if self.vtabs.schema_lock != 0 {
+            return Err(DbError::new(ResultCode::LOCKED, "virtual table constructor holds the schema"));
         }
+        if db.is_none_or(|db| db != DbId::TEMP) {
+            let db = db.unwrap_or(DbId::MAIN);
+            self.queue_schema_vtabs(db)?;
+            self.catalog.clear(db)?;
+        }
+        self.queue_schema_vtabs(DbId::TEMP)?;
         self.catalog.clear(DbId::TEMP)?;
         self.db.db_flags.remove(DbFlags::SCHEMA_KNOWN_OK);
         Ok(())

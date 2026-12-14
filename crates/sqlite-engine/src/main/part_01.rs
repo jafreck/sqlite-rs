@@ -10,7 +10,8 @@ pub use backup::ConnectionBackup;
 #[path = "../runtime/mod.rs"]
 mod runtime;
 pub use runtime::{
-    ConnectionRuntime, RuntimeOpenOutcome, RuntimeOpening, RuntimePrepared, RuntimeSessionScope,
+    virtual_tables, ConnectionRuntime, PragmaFileControl, RuntimeOpenOutcome, RuntimeOpening,
+    RuntimePrepared, RuntimeSessionScope,
 };
 
 use super::part_02::{copy_bytes, ClientData, DatabaseLookup, FileControlHost};
@@ -1571,6 +1572,14 @@ fn close(
     let admission = db.admission.clone();
     let _admission = admission.as_ref().map(MutexHandle::lock);
     db.emit_trace(TraceEvent::Close(db.id), None);
+    close_after_trace(db, host, force_zombie)
+}
+
+fn close_after_trace(
+    db: &mut Connection,
+    host: &mut impl ConnectionLifecycle,
+    force_zombie: bool,
+) -> ResultCode {
     disconnect_all_vtab(db, host);
     host.rollback_vtabs(&mut db.statements);
     if !force_zombie && connection_is_busy(db) {
@@ -1646,6 +1655,18 @@ pub fn sqlite3_rollback_all(
     trip_code: ResultCode,
     host: &mut impl ConnectionLifecycle,
 ) {
+    if rollback_all_before_hook(db, trip_code, host) {
+        if let Some(callback) = db.hooks.rollback.clone() {
+            callback();
+        }
+    }
+}
+
+fn rollback_all_before_hook(
+    db: &mut Connection,
+    trip_code: ResultCode,
+    host: &mut impl ConnectionLifecycle,
+) -> bool {
     let admission = db.admission.clone();
     let _admission = admission.as_ref().map(MutexHandle::lock);
     let benign = BenignMalloc::begin();
@@ -1692,11 +1713,7 @@ pub fn sqlite3_rollback_all(
     db.deferred_immediate_constraints = 0;
     db.flags
         .remove(ConnectionFlags::DEFER_FOREIGN_KEYS.union(ConnectionFlags::CORRUPT_READONLY));
-    if in_transaction || !db.auto_commit {
-        if let Some(callback) = db.hooks.rollback.clone() {
-            callback();
-        }
-    }
+    in_transaction || !db.auto_commit
 }
 
 pub fn sqlite3_leave_mutex_and_close_zombie(

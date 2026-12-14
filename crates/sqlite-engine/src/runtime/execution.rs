@@ -1,7 +1,9 @@
 use super::{copy_bytes, unsupported, ConnectionRuntime};
 use crate::callback::{ConnectionCollations, OwnedCollation};
-use crate::main::part_01::{report, run_wal_hook, sqlite3_rollback_all};
+use crate::main::part_01::{report, rollback_all_before_hook, run_wal_hook};
 use crate::prepare::{PrepareHost, SchemaLoadHost};
+use crate::vtab;
+use crate::vtab::VtabHost;
 use compiler::CompileHost;
 use core::malloc::ConnectionMemory;
 use core::sqliteint::*;
@@ -9,8 +11,10 @@ use core::vdbemem::{FunctionHost, Mem};
 use std::cmp::Ordering;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
-use storage::btmutex::{BtreeAdmission, BtreeGuard};
+use storage::btmutex::{BtreeAdmission, BtreeGuard, BtreeId};
 use storage::btree::{mutation, transaction, BtCursor, Btree, TransactionRequest};
+use storage::pager::ClosePolicy;
+use vfs::os::OpenFlags;
 use vm::exec::sorter_index_schema::{
     DdlActivity, DeferredForeignKeys, IndexAccess, IndexFallback, IndexRecords, IndexSourceRun,
     IntegrityAccess, SchemaObject, SorterIndexSchemaHost, SqlExecOptions,
@@ -54,13 +58,20 @@ pub(super) struct NativeVm<'a, 'guard> {
 pub(super) struct TreeScope<'a> {
     admission: &'a BtreeAdmission,
     guard: Option<BtreeGuard<'a>>,
+    transient: &'a BtreeAdmission,
+    transient_guard: Option<BtreeGuard<'a>>,
 }
 
 impl<'a> TreeScope<'a> {
-    pub(super) fn enter(admission: &'a BtreeAdmission) -> DbResult<Self> {
+    pub(super) fn enter(
+        admission: &'a BtreeAdmission,
+        transient: &'a BtreeAdmission,
+    ) -> DbResult<Self> {
         Ok(Self {
             admission,
             guard: Some(admission.enter_all()?),
+            transient,
+            transient_guard: None,
         })
     }
 
@@ -69,6 +80,16 @@ impl<'a> TreeScope<'a> {
             .as_ref()
             .expect("B-tree operations require native VM admission")
     }
+
+    fn transient_guard(&self) -> DbResult<&BtreeGuard<'a>> {
+        self.transient_guard.as_ref().ok_or_else(|| {
+            DbError::new(ResultCode::INTERNAL, "transient B-tree is not admitted")
+        })
+    }
+}
+
+fn missing_transient() -> DbError {
+    DbError::new(ResultCode::INTERNAL, "transient B-tree is not installed")
 }
 
 impl<'a, 'guard> NativeVm<'a, 'guard> {
@@ -144,6 +165,17 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
             > u32::from(self.reader && (self.was_active || self.entering))
     }
 
+    fn admitted_tree(&self, source: BtreeSource) -> DbResult<AdmittedTree<'_>> {
+        match source {
+            BtreeSource::Database(db) => Ok((self.runtime.tree(db)?, self.scope.guard())),
+            BtreeSource::Transient(id) => {
+                let tree = self.runtime.transient_trees.iter().find(|tree| tree.id() == id)
+                    .ok_or_else(missing_transient)?;
+                Ok((tree, self.scope.transient_guard()?))
+            }
+        }
+    }
+
     fn close_journal(&mut self, token: NonZeroU32, rollback: bool) -> DbResult<()> {
         self.sync_transaction();
         let db = &mut self.runtime.db;
@@ -161,6 +193,15 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
             result = result.and(status);
         }
         db.statement_savepoints = db.statement_savepoints.saturating_sub(1);
+        if result.is_ok() {
+            if rollback {
+                result = vtab::sqlite3_vtab_savepoint(self.runtime, SavepointOp::Rollback, index);
+            }
+            result = result.and_then(|()| {
+                vtab::sqlite3_vtab_savepoint(self.runtime, SavepointOp::Release, index)
+            });
+        }
+        let db = &mut self.runtime.db;
         if let Some((deferred, immediate)) = self.journal_deferred.take().filter(|_| rollback) {
             db.deferred_constraints = deferred;
             db.deferred_immediate_constraints = immediate;
@@ -169,6 +210,7 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
     }
 
     fn commit(&mut self, keep_read: bool) -> DbResult<()> {
+        vtab::sqlite3_vtab_sync(self.runtime, self.id)?;
         let db = &mut self.runtime.db;
         let has_write = db.trees.iter().flatten().any(|tree| {
             mutation::transaction_state(Some(tree)) == storage::btree::TransactionState::Write
@@ -200,17 +242,25 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
                 transaction::commit_phase_two(tree, self.scope.guard(), false, keep_read)?;
             }
         }
-        Ok(())
+        vtab::sqlite3_vtab_commit(self.runtime)
     }
 
     fn rollback(&mut self, code: ResultCode) {
         self.sync_transaction();
         let runtime = &mut *self.runtime;
         let changed = runtime.db.db_flags.contains(DbFlags::SCHEMA_CHANGE);
-        sqlite3_rollback_all(&mut runtime.db, code, &mut runtime.lifecycle);
+        let run_hook = rollback_all_before_hook(&mut runtime.db, code, &mut runtime.lifecycle);
+        if let Err(error) = vtab::sqlite3_vtab_rollback(runtime) {
+            report(&error);
+        }
         if changed {
             if let Err(error) = runtime.reset_schema(None) {
                 report(&error);
+            }
+            if run_hook {
+                if let Some(callback) = runtime.db.hooks.rollback.clone() {
+                    callback();
+                }
             }
         }
     }
@@ -271,23 +321,73 @@ impl VmHost for NativeVm<'_, '_> {
         Ok(self)
     }
 
+    fn open_transient_btree(&mut self, flags: u8) -> DbResult<BtreeId> {
+        self.runtime.transient_trees.try_reserve(1)?;
+        let db = &self.runtime.db;
+        let vfs = db.vfs.clone().ok_or_else(|| unsupported("connection has no VFS"))?;
+        let mut tree = transaction::open_with_options(
+            &mut self.runtime.transient_locks, vfs, None, flags,
+            OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE
+                | OpenFlags::DELETE_ON_CLOSE | OpenFlags::TRANSIENT_DB,
+            super::super::sqlite3_temp_in_memory(db.temp_store), 0,
+        )?;
+        let result = self.scope.transient.enter(&[&tree]).and_then(|guard| {
+            transaction::begin_transaction(&mut tree, &guard, TransactionRequest::Write, None, Default::default())
+        });
+        if let Err(error) = result {
+            if let Err(cleanup) = transaction::close(
+                &mut self.runtime.transient_locks, tree, ClosePolicy::NoCheckpoint, &db.interrupt,
+            ) {
+                report(&cleanup);
+            }
+            return Err(error);
+        }
+        let id = tree.id();
+        self.runtime.transient_trees.push(tree);
+        Ok(id)
+    }
+
+    fn with_btree_source(&mut self, source: BtreeSource, run: &mut LockedRun<'_>) -> DbResult<()> {
+        match source {
+            BtreeSource::Database(_) => run(self),
+            BtreeSource::Transient(_) => {
+                let guard = self.scope.transient.enter_all()?;
+                let prior = self.scope.transient_guard.replace(guard);
+                run(self);
+                self.scope.transient_guard = prior;
+            }
+        }
+        Ok(())
+    }
+
+    fn close_transient_btree(&mut self, id: BtreeId) -> DbResult<()> {
+        let i = self.runtime.transient_trees.iter().position(|tree| tree.id() == id)
+            .ok_or_else(missing_transient)?;
+        let tree = self.runtime.transient_trees.remove(i);
+        transaction::close(
+            &mut self.runtime.transient_locks, tree, ClosePolicy::NoCheckpoint, &self.runtime.db.interrupt,
+        )
+    }
+
     fn btree(&mut self, source: BtreeSource) -> DbResult<(&mut Btree, &BtreeGuard<'_>)> {
-        let BtreeSource::Database(db) = source else {
-            return Err(unsupported("transient B-tree not installed"));
-        };
-        let tree = self
-            .runtime
-            .db
-            .tree_mut(db)
-            .ok_or_else(|| unsupported("database has no B-tree"))?;
-        Ok((tree, self.scope.guard()))
+        match source {
+            BtreeSource::Database(db) => {
+                let tree = self.runtime.db.tree_mut(db).ok_or_else(|| unsupported("database has no B-tree"))?;
+                Ok((tree, self.scope.guard()))
+            }
+            BtreeSource::Transient(id) => {
+                let tree = self.runtime.transient_trees.iter_mut().find(|tree| tree.id() == id)
+                    .ok_or_else(missing_transient)?;
+                Ok((tree, self.scope.transient_guard()?))
+            }
+        }
     }
     fn btree_with_busy(
         &mut self,
         source: BtreeSource,
     ) -> DbResult<(&mut Btree, &BtreeGuard<'_>, Option<&mut BusyHandler>)> {
         let BtreeSource::Database(db) = source else {
-            return Err(unsupported("transient B-tree not installed"));
+            return self.btree(source).map(|(tree, guard)| (tree, guard, None));
         };
         let conn = &mut self.runtime.db;
         let tree = conn
@@ -299,8 +399,21 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn close_btree_cursor(&mut self, source: BtreeSource, cursor: BtCursor) -> DbResult<()> {
-        let (tree, guard) = self.btree(source)?;
-        storage::btree::cursor::close_cursor(tree, guard, cursor).map(drop)
+        if let BtreeSource::Transient(id) = source {
+            let tree = self.runtime.transient_trees.iter().find(|tree| tree.id() == id)
+                .ok_or_else(missing_transient)?;
+            let last = {
+                let guard = self.scope.transient.enter(&[tree])?;
+                storage::btree::cursor::close_cursor(tree, &guard, cursor)?
+            };
+            if last {
+                self.close_transient_btree(id)?;
+            }
+            Ok(())
+        } else {
+            let (tree, guard) = self.btree(source)?;
+            storage::btree::cursor::close_cursor(tree, guard, cursor).map(drop)
+        }
     }
 
     fn read_uncommitted(&self) -> bool {
@@ -349,6 +462,8 @@ impl VmHost for NativeVm<'_, '_> {
             Ok(())
         } else if self.runtime.db.auto_commit
             && !schema_load
+            // Reentrant shadow SQL participates in the enclosing VM's transaction.
+            && (self.runtime.vtabs.callback_depth == 0 || self.runtime.execution_depth <= 1)
             && (!keep_read || self.writer || autocommit_change.is_some())
         {
             if rollback {
@@ -438,11 +553,85 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn virtual_transaction(&mut self, effect: VirtualTransaction) -> DbResult<()> {
-        if matches!(effect, VirtualTransaction::Begin(Some(_))) {
-            return Err(unsupported("virtual-table instance is not installed"));
+        self.sync_transaction();
+        match effect {
+            VirtualTransaction::Begin(table) => vtab::sqlite3_vtab_begin(self.runtime, table),
+            VirtualTransaction::Sync => vtab::sqlite3_vtab_sync(self.runtime, self.id),
+            VirtualTransaction::Commit => vtab::sqlite3_vtab_commit(self.runtime),
+            VirtualTransaction::Rollback => vtab::sqlite3_vtab_rollback(self.runtime),
+            VirtualTransaction::Savepoint { operation, index } => vtab::sqlite3_vtab_savepoint(self.runtime, operation, index),
         }
-        // No instances have joined a virtual-table transaction.
-        Ok(())
+    }
+
+    fn virtual_create(&mut self, db: DbId, name: &[u8]) -> DbResult<()> {
+        let table = self.runtime.find_vtab_table(db, name)?
+            .ok_or_else(|| DbError::new(ResultCode::SCHEMA, "virtual table schema row is missing"))?;
+        self.sync_transaction();
+        vtab::sqlite3_vtab_call_create(self.runtime, table)?;
+        self.runtime.mark_vtab_shadows(table)
+    }
+
+    fn virtual_destroy(&mut self, db: DbId, name: &[u8]) -> DbResult<()> {
+        if self.schema_parse_active() {
+            return Err(DbError::new(ResultCode::LOCKED, "virtual table schema is being parsed"));
+        }
+        self.sync_transaction();
+        vtab::sqlite3_vtab_call_destroy(self.runtime, db, name)
+    }
+
+    fn virtual_rename(&mut self, id: VirtualTableId, name: &[u8]) -> DbResult<()> {
+        let instance = self.runtime.vtab_instance(id)?;
+        let legacy = self.runtime.db.flags.contains(ConnectionFlags::LEGACY_ALTER);
+        self.runtime.db.flags.insert(ConnectionFlags::LEGACY_ALTER);
+        let result = self.runtime.with_vtab_callback(|runtime| instance.rename(runtime, name));
+        if !legacy {
+            self.runtime.db.flags.remove(ConnectionFlags::LEGACY_ALTER);
+        }
+        if let Some(i) = self.runtime.slot(self.id) {
+            self.runtime.db.statements[i] = StatementExpiration::Current;
+        }
+        result
+    }
+
+    fn virtual_integrity(&mut self, _: DbId, table: TableId, flags: i32) -> DbResult<Option<Vec<u8>>> {
+        let id = vtab::sqlite3_get_vtable(self.runtime, table)
+            .ok_or_else(|| DbError::new(ResultCode::SCHEMA, "virtual table is disconnected"))?;
+        let instance = self.runtime.vtab_instance(id)?;
+        self.runtime.with_vtab_callback(|runtime| instance.integrity(runtime, flags))
+    }
+
+    fn virtual_update(&mut self, table: VirtualTableId, args: &mut [Mem<'static>], conflict: ConflictAction) -> DbResult<(bool, DbResult<i64>)> {
+        self.sync_transaction();
+        self.runtime.update_vtab(table, args, conflict)
+    }
+
+    fn open_virtual_cursor(&mut self, table: VirtualTableId) -> DbResult<VirtualCursorId> {
+        self.sync_transaction();
+        self.runtime.open_vtab_cursor(table)
+    }
+
+    fn virtual_filter(&mut self, id: VirtualCursorId, index: i32, plan: Option<&[u8]>, args: &mut [Mem<'static>]) -> DbResult<()> {
+        self.runtime.with_vtab_cursor(id, |cursor, host| cursor.filter(host, index, plan, args))
+    }
+
+    fn virtual_next(&mut self, id: VirtualCursorId) -> DbResult<()> {
+        self.runtime.with_vtab_cursor(id, |cursor, host| cursor.next(host))
+    }
+
+    fn virtual_eof(&mut self, id: VirtualCursorId) -> DbResult<bool> {
+        self.runtime.with_vtab_cursor(id, |cursor, _| Ok(cursor.eof()))
+    }
+
+    fn virtual_rowid(&mut self, id: VirtualCursorId) -> DbResult<i64> {
+        self.runtime.with_vtab_cursor(id, |cursor, host| cursor.rowid(host))
+    }
+
+    fn virtual_column(&mut self, id: VirtualCursorId, column: i32, no_change: bool, output: &mut Mem<'static>) -> DbResult<()> {
+        self.runtime.with_vtab_cursor(id, |cursor, host| cursor.column(host, column, no_change, output))
+    }
+
+    fn close_virtual_cursor_with_status(&mut self, id: VirtualCursorId) -> DbResult<ResultCode> {
+        self.runtime.close_vtab_cursor(id)
     }
 
     fn trace(&mut self, trace: Trace<'_>) {
@@ -483,10 +672,10 @@ impl VmFinalizationHost for NativeVm<'_, '_> {
     fn with_finalization_locks(&mut self, _: DbMask, run: &mut FinalizationRun<'_>) {
         run(self);
     }
-    fn dispose_virtual_cursor(&mut self, _: VirtualCursorId) {
-        report(&unsupported(
-            "cannot dispose of an unregistered virtual cursor",
-        ));
+    fn dispose_virtual_cursor(&mut self, id: VirtualCursorId) {
+        if let Err(error) = self.runtime.close_vtab_cursor(id) {
+            report(&error);
+        }
     }
     fn discard_statement(&mut self, halt: HaltContext<'_>) -> DbResult<()> {
         if let Some(token) = halt.statement_journal {
@@ -767,26 +956,14 @@ impl TransactionCursorServices for NativeVm<'_, '_> {
         &mut self,
         source: BtreeSource,
     ) -> DbResult<(AdmittedTree<'_>, &InterruptFlag)> {
-        let BtreeSource::Database(db) = source else {
-            return Err(unsupported("transient B-tree not installed"));
-        };
-        Ok((
-            (self.runtime.tree(db)?, self.scope.guard()),
-            &self.runtime.db.interrupt,
-        ))
+        Ok((self.admitted_tree(source)?, &self.runtime.db.interrupt))
     }
     fn btree_pair(
         &mut self,
         dest: BtreeSource,
         source: BtreeSource,
     ) -> DbResult<(AdmittedTree<'_>, AdmittedTree<'_>)> {
-        let (BtreeSource::Database(dest), BtreeSource::Database(source)) = (dest, source) else {
-            return Err(unsupported("transient B-tree not installed"));
-        };
-        Ok((
-            (self.runtime.tree(dest)?, self.scope.guard()),
-            (self.runtime.tree(source)?, self.scope.guard()),
-        ))
+        Ok((self.admitted_tree(dest)?, self.admitted_tree(source)?))
     }
     fn has_pre_update_hook(&self) -> bool {
         self.runtime.db.hooks.pre_update.is_some()
@@ -907,13 +1084,23 @@ impl IndexRecords for ConnectionCollations {
 }
 
 impl SorterIndexSchemaHost for NativeVm<'_, '_> {
-    fn with_index_source(&mut self, _: BtreeSource, run: &mut IndexSourceRun<'_>) -> DbResult<()> {
-        run(self);
-        Ok(())
+    fn with_index_source(&mut self, source: BtreeSource, run: &mut IndexSourceRun<'_>) -> DbResult<()> {
+        self.with_btree_source(source, &mut |host| {
+            run(host.sorter_index_schema_host().expect("native host supplies index services"));
+        })
     }
     fn index_access(&mut self, source: BtreeSource) -> DbResult<IndexAccess<'_>> {
+        if let BtreeSource::Transient(id) = source {
+            let tree = self.runtime.transient_trees.iter_mut().find(|tree| tree.id() == id)
+                .ok_or_else(missing_transient)?;
+            return Ok(IndexAccess {
+                tree,
+                guard: self.scope.transient_guard()?,
+                records: &self.runtime.db.collations,
+            });
+        }
         let BtreeSource::Database(db) = source else {
-            return Err(unsupported("transient B-tree not installed"));
+            return Err(missing_transient());
         };
         let conn = &mut self.runtime.db;
         let tree = conn
@@ -945,7 +1132,7 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
         DdlActivity {
             preparing: self.schema_parse_active(),
             readers: self.runtime.db.read_statements as usize,
-            destroy_exemptions: 0,
+            destroy_exemptions: self.runtime.vtabs.destroy_depth,
         }
     }
     fn other_writer(&self, db: DbId, root: u32) -> DbResult<bool> {
@@ -999,8 +1186,11 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
     fn load_analysis(&mut self, db: DbId) -> DbResult<()> {
         SchemaLoadHost::load_analysis(self.runtime, db)
     }
-    fn unlink_schema_object(&mut self, db: DbId, _: SchemaObject, _: &[u8]) -> DbResult<()> {
-        self.runtime.reset_schema(Some(db))
+    fn unlink_schema_object(&mut self, db: DbId, object: SchemaObject, name: &[u8]) -> DbResult<()> {
+        match object {
+            SchemaObject::Table => self.runtime.unlink_catalog_table(db, name),
+            _ => self.runtime.reset_schema(Some(db)),
+        }
     }
     fn statement_expired(&self) -> bool {
         self.expired()

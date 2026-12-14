@@ -18,5 +18,6 @@ pub mod loadext;
 pub mod vdbeblob;
 
 pub use main::part_01::{
-    ConnectionRuntime, RuntimeOpenOutcome, RuntimeOpening, RuntimePrepared, RuntimeSessionScope,
+    virtual_tables, ConnectionRuntime, PragmaFileControl, RuntimeOpenOutcome, RuntimeOpening,
+    RuntimePrepared, RuntimeSessionScope,
 };

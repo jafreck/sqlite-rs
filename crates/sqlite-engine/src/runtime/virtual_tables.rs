@@ -1,0 +1,525 @@
+//! Connection-local virtual-table registration and callback dispatch.
+
+mod rtree;
+pub(super) use rtree::NodeBlob;
+
+use super::{copy_bytes, unsupported, ConnectionRuntime};
+use crate::vtab::{
+    self, VtabCall, VtabConfig, VtabDefinition, VtabHost, VtabRegistration, VtabRegistry,
+};
+use compiler::whereint::VtabPlanAttempt;
+use compiler::{CompileHost, CompileOptions, VtabPlan, VtabPlanRequest};
+use core::sqliteint::*;
+use core::vdbemem::Mem;
+use std::sync::Arc;
+use vm::vdbe::VirtualCursorId;
+use vm::vdbeaux::part_02::StatementExpiration;
+
+/// A native module or an adapter for foreign callbacks. All handles and values
+/// crossing into the engine are typed; the adapter owns any foreign state.
+pub trait RuntimeVtabModule: Send + Sync {
+    /// Call `declare_virtual_table` before returning an instance. The first
+    /// three arguments are the module, database and table names.
+    fn construct(
+        &self,
+        runtime: &mut ConnectionRuntime,
+        id: VirtualTableId,
+        create: bool,
+        arguments: &[&[u8]],
+    ) -> DbResult<Arc<dyn RuntimeVtabTable>>;
+
+    fn shadow_name(&self, _suffix: &[u8]) -> bool {
+        false
+    }
+}
+
+/// Instance callbacks run with connection admission, not with registry guards.
+pub trait RuntimeVtabTable: Send + Sync {
+    fn best_index(
+        &self,
+        runtime: &mut ConnectionRuntime,
+        request: &VtabPlanRequest<'_>,
+    ) -> DbResult<VtabPlan>;
+
+    fn best_index_scoped(
+        &self,
+        runtime: &mut ConnectionRuntime,
+        attempt: &VtabPlanAttempt<'_>,
+    ) -> DbResult<VtabPlan> {
+        self.best_index(runtime, attempt.request())
+    }
+
+    fn open(&self, runtime: &mut ConnectionRuntime) -> DbResult<Box<dyn RuntimeVtabCursor>>;
+
+    fn lifecycle(&self, runtime: &mut ConnectionRuntime, call: VtabCall) -> DbResult<()>;
+
+    fn supports_rename(&self) -> bool {
+        false
+    }
+
+    fn rename(&self, _runtime: &mut ConnectionRuntime, _name: &[u8]) -> DbResult<()> {
+        Err(unsupported("virtual table does not support rename"))
+    }
+
+    fn supports_integrity(&self) -> bool {
+        false
+    }
+
+    fn integrity(
+        &self,
+        _runtime: &mut ConnectionRuntime,
+        _flags: i32,
+    ) -> DbResult<Option<Vec<u8>>> {
+        Err(unsupported(
+            "virtual table does not support integrity checks",
+        ))
+    }
+
+    fn update(
+        &self,
+        _runtime: &mut ConnectionRuntime,
+        _args: &mut [Mem<'static>],
+        _conflict: ConflictAction,
+    ) -> DbResult<i64> {
+        Err(DbError::new(
+            ResultCode::READONLY,
+            "virtual table is read-only",
+        ))
+    }
+
+    fn function(
+        &self,
+        _runtime: &mut ConnectionRuntime,
+        _name: &[u8],
+        _arity: i16,
+    ) -> DbResult<Option<FuncDef>> {
+        Ok(None)
+    }
+
+    fn function_constraint(
+        &self,
+        _runtime: &mut ConnectionRuntime,
+        _name: &[u8],
+        _arity: i16,
+    ) -> DbResult<i32> {
+        Ok(0)
+    }
+}
+
+pub trait RuntimeVtabCursor: Send {
+    fn filter(
+        &mut self,
+        runtime: &mut ConnectionRuntime,
+        index: i32,
+        plan: Option<&[u8]>,
+        args: &mut [Mem<'static>],
+    ) -> DbResult<()>;
+    fn next(&mut self, runtime: &mut ConnectionRuntime) -> DbResult<()>;
+    fn eof(&self) -> bool;
+    fn column(
+        &mut self,
+        runtime: &mut ConnectionRuntime,
+        column: i32,
+        no_change: bool,
+        output: &mut Mem<'static>,
+    ) -> DbResult<()>;
+    fn rowid(&mut self, runtime: &mut ConnectionRuntime) -> DbResult<i64>;
+    fn close(self: Box<Self>, runtime: &mut ConnectionRuntime) -> DbResult<()>;
+}
+
+struct CursorSlot {
+    id: VirtualCursorId,
+    table: VirtualTableId,
+    cursor: Option<Box<dyn RuntimeVtabCursor>>,
+}
+
+#[derive(Default)]
+pub(super) struct RuntimeVtabs {
+    pub(super) registry: VtabRegistry<dyn RuntimeVtabModule>,
+    instances: Vec<(VirtualTableId, Arc<dyn RuntimeVtabTable>)>,
+    cursors: Vec<CursorSlot>,
+    next_cursor: u64,
+    pub(super) callback_depth: usize,
+    pub(super) schema_lock: usize,
+    pub(super) destroy_depth: usize,
+    conflict: Option<ConflictAction>,
+    pub(super) node_blobs: Vec<(BlobId, NodeBlob)>,
+    pub(super) next_node_blob: u32,
+}
+
+impl RuntimeVtabs {
+    pub(super) fn release_modules(&mut self) {
+        self.registry = VtabRegistry::default();
+    }
+}
+
+fn missing_cursor() -> DbError {
+    DbError::new(ResultCode::MISUSE, "unknown or active virtual cursor")
+}
+
+fn missing_instance() -> DbError {
+    DbError::new(
+        ResultCode::SCHEMA,
+        "virtual table instance is no longer available",
+    )
+}
+
+impl ConnectionRuntime {
+    pub fn register_virtual_table_module(
+        &mut self,
+        name: &[u8],
+        registration: Option<VtabRegistration<dyn RuntimeVtabModule>>,
+    ) -> DbResult<()> {
+        self.admit(|runtime| {
+            if runtime.db.state != OpenState::Open {
+                let error = DbError::new(ResultCode::MISUSE, "connection is not open");
+                super::super::report(&error);
+                return Err(error);
+            }
+            vtab::sqlite3_create_module_v2(runtime, name, registration)?;
+            StatementExpiration::expire_all(&mut runtime.db.statements, false);
+            vtab::sqlite3_vtab_unlock_list(runtime)
+        })
+    }
+
+    pub fn declare_virtual_table(&mut self, sql: &[u8]) -> DbResult<()> {
+        vtab::sqlite3_declare_vtab(self, sql, CompileOptions::default())
+    }
+
+    pub fn configure_virtual_table(&mut self, request: VtabConfig) -> DbResult<()> {
+        vtab::sqlite3_vtab_config(self, request)
+    }
+
+    /// Prepare a shadow-table statement owned by a module instance or cursor.
+    /// The module must finalize it during disconnect or cursor close. These
+    /// statements do not prevent the connection from starting virtual-table teardown.
+    pub fn prepare_virtual_table_sql(
+        &mut self,
+        sql: &[u8],
+        flags: PrepareFlags,
+    ) -> DbResult<Option<StatementId>> {
+        if self.vtabs.callback_depth == 0 {
+            let error = DbError::new(ResultCode::MISUSE, "virtual table callback required");
+            super::super::report(&error);
+            return Err(error);
+        }
+        let statement = SqlHost::prepare(self, sql, flags)?;
+        if let Some(id) = statement {
+            let i = self.slot(id).expect("prepared statement has a slot");
+            self.statements[i].vtab_internal = true;
+        }
+        Ok(statement)
+    }
+
+    pub(super) fn install_runtime_modules(&mut self) -> DbResult<()> {
+        for name in [b"rtree".as_slice(), b"rtree_i32"] {
+            if let Some(module) = self.lifecycle.rtree_module(name) {
+                vtab::sqlite3_vtab_create_module(self, name, Some(rtree::registration(module)))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn close_runtime_vtabs(&mut self) {
+        if self.vtabs.instances.is_empty() {
+            return;
+        }
+        let admission = self.db.locks.admission_handle();
+        let guard = admission.enter_all();
+        let result = guard.and_then(|_guard| {
+            vtab::sqlite3_vtab_eponymous_table_clear_all(self)?;
+            self.vtabs.registry.queue_all_disconnects();
+            StatementExpiration::expire_all(&mut self.db.statements, false);
+            vtab::sqlite3_vtab_unlock_list(self).and(vtab::sqlite3_vtab_rollback(self))
+        });
+        if let Err(error) = result {
+            super::super::report(&error);
+        }
+    }
+
+    pub(super) fn with_vtab_callback<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.vtabs.callback_depth += 1;
+        let result = run(self);
+        self.vtabs.callback_depth -= 1;
+        result
+    }
+
+    pub(super) fn vtab_instance(&self, id: VirtualTableId) -> DbResult<Arc<dyn RuntimeVtabTable>> {
+        self.vtabs
+            .instances
+            .iter()
+            .find(|(instance, _)| *instance == id)
+            .map(|(_, table)| Arc::clone(table))
+            .ok_or_else(missing_instance)
+    }
+
+    pub(super) fn open_vtab_cursor(&mut self, table: VirtualTableId) -> DbResult<VirtualCursorId> {
+        let id = VirtualCursorId(self.vtabs.next_cursor);
+        self.vtabs.next_cursor = id.0.checked_add(1).ok_or_else(|| {
+            DbError::new(ResultCode::FULL, "virtual cursor identifiers exhausted")
+        })?;
+        self.vtabs.cursors.try_reserve(1)?;
+        let instance = self.vtab_instance(table)?;
+        self.vtabs.registry.cursor_opened(table)?;
+        self.vtabs.cursors.push(CursorSlot {
+            id,
+            table,
+            cursor: None,
+        });
+        let result = self.with_vtab_callback(|runtime| instance.open(runtime));
+        let i = self.vtab_cursor_slot(id)?;
+        match result {
+            Ok(cursor) => {
+                self.vtabs.cursors[i].cursor = Some(cursor);
+                Ok(id)
+            }
+            Err(error) => {
+                self.vtabs.cursors.remove(i);
+                if let Err(cleanup) = vtab::vtab_cursor_closed(self, table) {
+                    super::super::report(&cleanup);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn vtab_cursor_slot(&self, id: VirtualCursorId) -> DbResult<usize> {
+        self.vtabs
+            .cursors
+            .iter()
+            .position(|slot| slot.id == id)
+            .ok_or_else(missing_cursor)
+    }
+
+    pub(super) fn with_vtab_cursor<T>(
+        &mut self,
+        id: VirtualCursorId,
+        run: impl FnOnce(&mut dyn RuntimeVtabCursor, &mut Self) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let i = self.vtab_cursor_slot(id)?;
+        let mut cursor = self.vtabs.cursors[i]
+            .cursor
+            .take()
+            .ok_or_else(missing_cursor)?;
+        let result = self.with_vtab_callback(|runtime| run(cursor.as_mut(), runtime));
+        let i = self.vtab_cursor_slot(id)?;
+        self.vtabs.cursors[i].cursor = Some(cursor);
+        result
+    }
+
+    pub(super) fn close_vtab_cursor(&mut self, id: VirtualCursorId) -> DbResult<ResultCode> {
+        let i = self.vtab_cursor_slot(id)?;
+        if self.vtabs.cursors[i].cursor.is_none() {
+            return Err(missing_cursor());
+        }
+        let slot = self.vtabs.cursors.remove(i);
+        let cursor = slot.cursor.expect("checked before removal");
+        let closed = self.with_vtab_callback(|runtime| cursor.close(runtime));
+        let released = vtab::vtab_cursor_closed(self, slot.table);
+        Ok(closed
+            .and(released)
+            .map_or_else(|error| error.code, |()| ResultCode::OK))
+    }
+
+    pub(super) fn update_vtab(
+        &mut self,
+        id: VirtualTableId,
+        args: &mut [Mem<'static>],
+        conflict: ConflictAction,
+    ) -> DbResult<(bool, DbResult<i64>)> {
+        let supports_conflict = self
+            .vtabs
+            .registry
+            .instance(id)
+            .ok_or_else(missing_instance)?
+            .supports_constraints;
+        let table = self.vtab_instance(id)?;
+        let previous = self.vtabs.conflict.replace(conflict);
+        let result = self.with_vtab_callback(|runtime| table.update(runtime, args, conflict));
+        self.vtabs.conflict = previous;
+        Ok((supports_conflict, result))
+    }
+
+    pub(super) fn module_shadow_name(&self, name: &[u8], suffix: &[u8]) -> bool {
+        self.vtabs
+            .registry
+            .module_callbacks(name)
+            .is_some_and(|(version, module)| version >= 3 && module.shadow_name(suffix))
+    }
+}
+
+impl VtabHost for ConnectionRuntime {
+    type Callbacks = dyn RuntimeVtabModule;
+
+    fn vtabs(&mut self) -> &mut VtabRegistry<Self::Callbacks> {
+        &mut self.vtabs.registry
+    }
+    fn connection_id(&self) -> ConnectionId {
+        self.db.id
+    }
+    fn with_vtab_admission<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.admit(run)
+    }
+    fn record_vtab_error(&mut self, error: &DbError) {
+        self.publish_result(Some(error), None);
+    }
+    fn vtab_definition(&self, table: TableId) -> DbResult<VtabDefinition> {
+        let table = self.table(table)?;
+        let TableKind::Virtual { arguments } = &table.kind else {
+            return Err(missing_instance());
+        };
+        let [module, database, _, arguments @ ..] = arguments.as_slice() else {
+            return Err(DbError::new(
+                ResultCode::CORRUPT,
+                "incomplete virtual table definition",
+            ));
+        };
+        let mut copied = Vec::new();
+        copied.try_reserve_exact(arguments.len())?;
+        for arg in arguments {
+            copied.push(copy_bytes(arg)?.into_boxed_slice());
+        }
+        Ok(VtabDefinition {
+            name: copy_bytes(&table.name)?.into_boxed_slice(),
+            module: copy_bytes(module)?.into_boxed_slice(),
+            database: copy_bytes(database)?.into_boxed_slice(),
+            arguments: copied,
+            schema_declared: !table.columns.is_empty(),
+        })
+    }
+    fn find_vtab_table(&self, db: DbId, name: &[u8]) -> DbResult<Option<TableId>> {
+        Ok(self.schema(db)?.schema.tables.find(name).copied())
+    }
+    fn install_vtab_declaration(
+        &mut self,
+        table: TableId,
+        declaration: Table,
+        primary: Option<Index>,
+    ) -> DbResult<()> {
+        self.catalog
+            .install_vtab_declaration(table, declaration, primary)
+    }
+    fn with_vtab_declared_table<T>(
+        &mut self,
+        table: TableId,
+        run: impl FnOnce(&mut Table) -> DbResult<T>,
+    ) -> DbResult<T> {
+        self.catalog.with_table_mut(table, run)
+    }
+    fn mark_vtab_shadows(&mut self, table: TableId) -> DbResult<()> {
+        let definition = self.vtab_definition(table)?;
+        let module = self.vtabs.registry.module_callbacks(&definition.module);
+        self.catalog.mark_vtab_shadows(table, |suffix| {
+            Ok(module
+                .as_ref()
+                .is_some_and(|(version, module)| *version >= 3 && module.shadow_name(suffix)))
+        })
+    }
+    fn retire_peer_vtab_instances(&mut self, table: TableId) -> DbResult<()> {
+        self.queue_peer_vtab_disconnects(table)
+    }
+    fn queue_peer_vtab_disconnects(&mut self, table: TableId) -> DbResult<()> {
+        let schema = self.table(table)?.schema;
+        if self
+            .db
+            .databases
+            .iter()
+            .zip(&self.db.trees)
+            .any(|(db, tree)| {
+                db.schema == schema
+                    && tree
+                        .as_ref()
+                        .is_some_and(storage::btree::mutation::is_sharable)
+            })
+        {
+            return Err(unsupported(
+                "shared-cache virtual table changes require peer admission",
+            ));
+        }
+        Ok(())
+    }
+    fn create_eponymous_table(&mut self, name: &[u8]) -> DbResult<TableId> {
+        self.catalog
+            .create_eponymous_table(name, self.db.databases[DbId::MAIN.index()].schema)
+    }
+    fn erase_eponymous_table(&mut self, table: TableId) {
+        self.catalog.erase_eponymous_table(table);
+    }
+    fn vtab_schema_lock(&mut self, acquire: bool) {
+        if acquire {
+            self.vtabs.schema_lock += 1;
+        } else {
+            self.vtabs.schema_lock -= 1;
+        }
+    }
+    fn vtab_construct(
+        &mut self,
+        module: &Self::Callbacks,
+        id: VirtualTableId,
+        create: bool,
+        args: &[&[u8]],
+    ) -> DbResult<()> {
+        let instance =
+            self.with_vtab_callback(|runtime| module.construct(runtime, id, create, args))?;
+        if let Err(error) = self.vtabs.instances.try_reserve(1) {
+            if let Err(cleanup) =
+                self.with_vtab_callback(|runtime| instance.lifecycle(runtime, VtabCall::Disconnect))
+            {
+                super::super::report(&cleanup);
+            }
+            return Err(error.into());
+        }
+        self.vtabs.instances.push((id, instance));
+        Ok(())
+    }
+    fn invoke_vtab(
+        &mut self,
+        _: &Self::Callbacks,
+        id: VirtualTableId,
+        call: VtabCall,
+    ) -> DbResult<()> {
+        let table = self.vtab_instance(id)?;
+        self.vtabs.destroy_depth += usize::from(call == VtabCall::Destroy);
+        let result = self.with_vtab_callback(|runtime| table.lifecycle(runtime, call));
+        self.vtabs.destroy_depth -= usize::from(call == VtabCall::Destroy);
+        if call == VtabCall::Disconnect || (call == VtabCall::Destroy && result.is_ok()) {
+            self.vtabs.instances.retain(|(instance, _)| *instance != id);
+        }
+        result
+    }
+    fn import_vtab_sync_error(&mut self, _: StatementId, _: VirtualTableId) {
+        // The typed callback returns its diagnostic directly with its error.
+    }
+    fn vtab_savepoint_depth(&self) -> i32 {
+        (self.db.savepoints.len() as i32) + self.db.statement_savepoints as i32
+    }
+    fn vtab_defensive(&self) -> bool {
+        self.db.flags.contains(ConnectionFlags::DEFENSIVE)
+    }
+    fn set_vtab_defensive(&mut self, enabled: bool) {
+        if enabled {
+            self.db.flags.insert(ConnectionFlags::DEFENSIVE);
+        } else {
+            self.db.flags.remove(ConnectionFlags::DEFENSIVE);
+        }
+    }
+    fn vtab_conflict(&self) -> ConflictAction {
+        self.vtabs.conflict.unwrap_or(ConflictAction::Abort)
+    }
+    fn vtab_column_table(&self, expr: &Expr) -> DbResult<Option<TableId>> {
+        Ok(match expr.detail {
+            ExprDetail::Table(table) => table,
+            _ => None,
+        })
+    }
+    fn vtab_find_function(
+        &mut self,
+        _: &Self::Callbacks,
+        id: VirtualTableId,
+        name: &[u8],
+        arity: i16,
+    ) -> DbResult<Option<FuncDef>> {
+        let table = self.vtab_instance(id)?;
+        self.with_vtab_callback(|runtime| table.function(runtime, name, arity))
+    }
+}

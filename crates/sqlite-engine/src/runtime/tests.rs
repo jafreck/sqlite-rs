@@ -343,6 +343,197 @@ fn rtree_query_registration_returns_a_typed_match_argument() {
 }
 
 #[test]
+fn rtree_query_callback_filters_native_sql_and_preserves_its_error() {
+    let mut runtime = memory();
+    runtime.exec(Some(b"CREATE VIRTUAL TABLE boxes USING rtree_i32(id, lo, hi)"), None).unwrap();
+    runtime.exec(Some(b"INSERT INTO boxes VALUES(1, 0, 3), (2, 5, 7)"), None).unwrap();
+    runtime.register_rtree_query(
+        b"after_coord",
+        Arc::new(|input, _, output| {
+            let threshold = input.geometry.parameters[0];
+            if threshold < 0.0 {
+                return Err(DbError::new(ResultCode::ABORT, "adapter rejected threshold"));
+            }
+            assert_eq!(input.geometry.sql_parameters[0].value, Value::Integer(threshold as i64));
+            output.within = if input.geometry.coords[1] >= threshold {
+                rtree::Within::Partly
+            } else {
+                rtree::Within::Not
+            };
+            Ok(())
+        }),
+        None,
+    ).unwrap();
+    let query = b"SELECT id FROM boxes WHERE id MATCH after_coord(?1)";
+    let id = SqlHost::prepare(&mut runtime, query, PrepareFlags::default()).unwrap().unwrap();
+    SqlHost::bind(&mut runtime, id, 1, &Value::Integer(-1)).unwrap();
+    let error = SqlHost::step(&mut runtime, id).unwrap_err();
+    assert_eq!(error.code, ResultCode::ABORT);
+    assert_eq!(error.message_bytes(), b"adapter rejected threshold");
+    assert_eq!(SqlHost::reset(&mut runtime, id).unwrap_err().code, ResultCode::ABORT);
+    SqlHost::bind(&mut runtime, id, 1, &Value::Integer(4)).unwrap();
+    assert_eq!(SqlHost::step(&mut runtime, id).unwrap(), StepOutcome::Row);
+    assert_eq!(SqlHost::column(&runtime, id, 0).unwrap(), &Value::Integer(2));
+    assert_eq!(runtime.close(), ResultCode::BUSY);
+    assert_eq!(runtime.close_v2(), ResultCode::OK);
+    assert_eq!(SqlHost::step(&mut runtime, id).unwrap(), StepOutcome::Done);
+    runtime.finalize(id).unwrap();
+    assert!(runtime.is_closed());
+}
+
+#[test]
+fn rtree_reconnects_from_the_catalog_and_drops_its_shadows() {
+    use crate::prepare::PrepareHost;
+    let mut runtime = memory();
+    runtime.exec(Some(b"CREATE VIRTUAL TABLE boxes USING rtree(id,lo,hi); \
+                         INSERT INTO boxes VALUES(7,3.5,4)"), None).unwrap();
+    runtime.reset_schema(None).unwrap();
+    let stmt = SqlHost::prepare(&mut runtime, b"SELECT rowid, lo FROM boxes WHERE id=7", PrepareFlags::default()).unwrap().unwrap();
+    assert_eq!(SqlHost::step(&mut runtime, stmt).unwrap(), StepOutcome::Row);
+    assert_eq!(SqlHost::column(&runtime, stmt, 0).unwrap(), &Value::Integer(7));
+    assert_eq!(SqlHost::column(&runtime, stmt, 1).unwrap(), &Value::Real(3.5));
+    runtime.finalize(stmt).unwrap();
+    runtime.exec(Some(b"DROP TABLE boxes"), None).unwrap();
+    for sql in [b"SELECT * FROM boxes_node".as_slice(), b"SELECT * FROM boxes_parent", b"SELECT * FROM boxes_rowid"] {
+        let error = SqlHost::prepare(&mut runtime, sql, PrepareFlags::default()).unwrap_err();
+        assert!(error.message_bytes().starts_with(b"no such table:"));
+    }
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
+fn adapter_module_resolves_a_hidden_argument_and_runs_reentrant_sql() {
+    use crate::virtual_tables::{RuntimeVtabCursor, RuntimeVtabModule, RuntimeVtabTable};
+    use crate::vtab::{Constructor, VtabCall, VtabMethods, VtabRegistration};
+    use compiler::{VtabConstraintUse, VtabPlan, VtabPlanRequest};
+    use core::sqliteint::VirtualTableId;
+    use std::num::NonZeroU32;
+
+    struct Adapter(Arc<Mutex<Vec<&'static str>>>);
+    struct Cursor {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        row: Option<i64>,
+    }
+
+    impl RuntimeVtabModule for Adapter {
+        fn construct(
+            &self,
+            host: &mut ConnectionRuntime,
+            _: VirtualTableId,
+            create: bool,
+            args: &[&[u8]],
+        ) -> DbResult<Arc<dyn RuntimeVtabTable>> {
+            assert!(!create);
+            assert_eq!(args, [b"adapter".as_slice(), b"main", b"adapter"]);
+            host.declare_virtual_table(b"CREATE TABLE x(result, input HIDDEN)")?;
+            self.0.lock().unwrap().push("connect");
+            Ok(Arc::new(Adapter(Arc::clone(&self.0))))
+        }
+    }
+
+    impl RuntimeVtabTable for Adapter {
+        fn best_index(
+            &self,
+            _: &mut ConnectionRuntime,
+            request: &VtabPlanRequest<'_>,
+        ) -> DbResult<VtabPlan> {
+            let mut usage = vec![VtabConstraintUse::default(); request.constraints.len()];
+            let input = request.constraints.iter().position(|term| {
+                term.column == 1 && term.usable && term.op == 2
+            }).ok_or_else(|| DbError::new(ResultCode::CONSTRAINT, "missing input"))?;
+            usage[input].argument = NonZeroU32::new(1);
+            usage[input].omit = true;
+            Ok(VtabPlan {
+                usage,
+                index_number: 1,
+                index_string: None,
+                order_consumed: false,
+                estimated_cost: 1.0,
+                estimated_rows: 1,
+                unique: true,
+                explain_index_hex: false,
+            })
+        }
+
+        fn open(&self, _: &mut ConnectionRuntime) -> DbResult<Box<dyn RuntimeVtabCursor>> {
+            self.0.lock().unwrap().push("open");
+            Ok(Box::new(Cursor { events: Arc::clone(&self.0), row: None }))
+        }
+
+        fn lifecycle(&self, _: &mut ConnectionRuntime, event: VtabCall) -> DbResult<()> {
+            assert_eq!(event, VtabCall::Disconnect);
+            self.0.lock().unwrap().push("disconnect");
+            Ok(())
+        }
+    }
+
+    impl RuntimeVtabCursor for Cursor {
+        fn filter(
+            &mut self,
+            host: &mut ConnectionRuntime,
+            index: i32,
+            _: Option<&[u8]>,
+            args: &mut [Mem<'static>],
+        ) -> DbResult<()> {
+            assert_eq!(index, 1);
+            let [input] = args else { panic!("expected one argument") };
+            let stmt = SqlHost::prepare(host, b"SELECT ?1 * 2", PrepareFlags::default())?.unwrap();
+            SqlHost::bind(host, stmt, 1, &Value::Integer(input.int_value()))?;
+            assert_eq!(SqlHost::step(host, stmt)?, StepOutcome::Row);
+            let Value::Integer(row) = *SqlHost::column(host, stmt, 0)? else { panic!("expected integer") };
+            SqlHost::finalize(host, stmt)?;
+            self.row = Some(row);
+            Ok(())
+        }
+        fn next(&mut self, _: &mut ConnectionRuntime) -> DbResult<()> {
+            self.row = None;
+            Ok(())
+        }
+        fn eof(&self) -> bool {
+            self.row.is_none()
+        }
+        fn column(&mut self, _: &mut ConnectionRuntime, column: i32, _: bool, out: &mut Mem<'static>) -> DbResult<()> {
+            assert_eq!(column, 0);
+            out.set_value(Value::Integer(self.row.unwrap()));
+            Ok(())
+        }
+        fn rowid(&mut self, _: &mut ConnectionRuntime) -> DbResult<i64> {
+            Ok(self.row.unwrap())
+        }
+        fn close(self: Box<Self>, _: &mut ConnectionRuntime) -> DbResult<()> {
+            self.events.lock().unwrap().push("close");
+            Ok(())
+        }
+    }
+
+    let mut runtime = memory();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    runtime.register_virtual_table_module(
+        b"adapter",
+        Some(VtabRegistration {
+            callbacks: Arc::new(Adapter(Arc::clone(&events))),
+            methods: VtabMethods {
+                version: 1, constructor: Constructor::ConnectOnly,
+                update: false, destroy: false, begin: false, sync: false,
+                commit: false, rollback: false, savepoint: false, release: false, rollback_to: false,
+            },
+            destructor: None,
+        }),
+    ).unwrap();
+    let sql = b"SELECT result FROM adapter(?1)";
+    let denied = SqlHost::prepare(&mut runtime, sql, PrepareFlags::NO_VTAB).unwrap_err();
+    assert_eq!(denied.code, ResultCode::ERROR);
+    let stmt = SqlHost::prepare(&mut runtime, sql, PrepareFlags::default()).unwrap().unwrap();
+    SqlHost::bind(&mut runtime, stmt, 1, &Value::Integer(6)).unwrap();
+    assert_eq!(SqlHost::step(&mut runtime, stmt).unwrap(), StepOutcome::Row);
+    assert_eq!(SqlHost::column(&runtime, stmt, 0).unwrap(), &Value::Integer(12));
+    runtime.finalize(stmt).unwrap();
+    runtime.register_virtual_table_module(b"ADAPTER", None).unwrap();
+    assert!(SqlHost::prepare(&mut runtime, sql, PrepareFlags::default()).is_err());
+    assert_eq!(*events.lock().unwrap(), ["connect", "open", "close", "disconnect"]);
+}
+
+#[test]
 fn session_scope_observes_insert_update_and_delete_with_their_row_values() {
     let mut runtime = memory();
     runtime

@@ -26,6 +26,7 @@ use super::super::{
 pub(super) struct Lifecycle {
     modules: Vec<ModuleRegistration>,
     pub(super) schema_cleanup: super::catalog::Catalog,
+    pub(super) closing_vtabs: crate::vtab::VtabRegistry<dyn super::virtual_tables::RuntimeVtabModule>,
     tokenizer: Option<Arc<dyn TokenizerSqlHost>>,
 }
 
@@ -46,6 +47,15 @@ impl Lifecycle {
         self.modules
             .iter()
             .map(|registration| registration.name.as_ref())
+    }
+
+    pub(super) fn rtree_module(&self, name: &[u8]) -> Option<rtree::RtreeModule<ConnectionRuntime>> {
+        let module = self.modules.iter().find(|module| module.name.as_ref() == name)?
+            .module.downcast_ref::<rtree::RtreeModule<ConnectionRuntime>>()?;
+        Some(rtree::RtreeModule {
+            coordinate_type: module.coordinate_type,
+            integrity: module.integrity,
+        })
     }
 }
 
@@ -239,7 +249,8 @@ impl SchemaCleanup for Lifecycle {
 }
 
 impl ConnectionLifecycle for Lifecycle {
-    // There are registrations but no connected virtual-table instances.
+    // Runtime disconnect/rollback callbacks need the scoped SQL host and are
+    // dispatched by ConnectionRuntime before its raw connection is closed.
     fn disconnect_all_vtabs(
         &mut self,
         _: &[Db],
@@ -255,6 +266,7 @@ impl ConnectionLifecycle for Lifecycle {
     fn unlock_pending_vtabs(&mut self) {}
     fn connection_closed(&mut self, _: ConnectionId) {}
     fn release_modules(&mut self) {
+        self.closing_vtabs = crate::vtab::VtabRegistry::default();
         self.modules.clear();
     }
     fn close_extensions(&mut self) {
@@ -395,10 +407,8 @@ impl rtree::SqlHost for ConnectionRuntime {
     fn token_length(&self, sql: &[u8]) -> usize {
         syntax::tokenize::sqlite3_get_token(sql).1
     }
-    fn declare_rtree(&mut self, _: &[u8]) -> DbResult<()> {
-        Err(unsupported(
-            "R-tree declaration requires a virtual-table constructor",
-        ))
+    fn declare_rtree(&mut self, sql: &[u8]) -> DbResult<()> {
+        self.declare_virtual_table(sql)
     }
     fn execute_batch(&mut self, sql: &[u8]) -> DbResult<()> {
         self.exec(Some(sql), None)
@@ -410,7 +420,12 @@ impl rtree::SqlHost for ConnectionRuntime {
                 PrepareFlags(PrepareFlags::PERSISTENT.0 | PrepareFlags::NO_VTAB.0)
             }
         };
-        SqlHost::prepare(self, sql, flags)?.ok_or_else(|| unsupported("empty R-tree SQL statement"))
+        let statement = if self.vtabs.callback_depth == 0 {
+            SqlHost::prepare(self, sql, flags)?
+        } else {
+            self.prepare_virtual_table_sql(sql, flags)?
+        };
+        statement.ok_or_else(|| unsupported("empty R-tree SQL statement"))
     }
     fn step(
         &mut self,
@@ -479,23 +494,53 @@ impl rtree::SqlHost for ConnectionRuntime {
             .find(table)
             .is_some())
     }
-    fn open_node_blob(&mut self, schema: &[u8], table: &[u8], id: i64) -> DbResult<BlobId> {
-        self.blob_open(schema, table, b"data", id, BlobMode::ReadOnly)
+    fn open_node_blob(&mut self, schema: &[u8], table: &[u8], rowid: i64) -> DbResult<BlobId> {
+        use super::virtual_tables::NodeBlob;
+        let mut id = BlobId(self.vtabs.next_node_blob);
+        self.vtabs.next_node_blob = id.0.checked_add(1)
+            .ok_or_else(|| DbError::new(ResultCode::FULL, "R-tree node blob identifiers exhausted"))?;
+        self.vtabs.node_blobs.try_reserve(1)?;
+        let statement = NodeBlob::prepare(self, schema, table)?;
+        self.vtabs.node_blobs.push((id, NodeBlob { statement, bytes: Vec::new() }));
+        if let Err(error) = self.reopen_node_blob(&mut id, rowid) {
+            self.close_blob(id);
+            return Err(error);
+        }
+        Ok(id)
     }
-    fn reopen_node_blob(&mut self, blob: &mut BlobId, id: i64) -> DbResult<()> {
-        self.blob_reopen(*blob, id)
+    fn reopen_node_blob(&mut self, blob: &mut BlobId, rowid: i64) -> DbResult<()> {
+        let statement = self.vtabs.node_blobs.iter().find(|(id, _)| id == blob)
+            .map(|(_, blob)| blob.statement).ok_or_else(super::invalid_blob)?;
+        let bytes = super::virtual_tables::NodeBlob::read(self, statement, rowid)?;
+        self.vtabs.node_blobs.iter_mut().find(|(id, _)| id == blob)
+            .ok_or_else(super::invalid_blob)?.1.bytes = bytes;
+        Ok(())
     }
     fn blob_len(&self, blob: &BlobId) -> usize {
-        self.blob_size(*blob).unwrap_or_else(|error| {
-            super::super::report(&error);
-            0
-        })
+        match self.vtabs.node_blobs.iter().find(|(id, _)| id == blob) {
+            Some((_, blob)) => blob.bytes.len(),
+            None => {
+                super::super::report(&super::invalid_blob());
+                0
+            }
+        }
     }
     fn read_blob(&mut self, blob: &mut BlobId, out: &mut [u8]) -> DbResult<()> {
-        self.blob_read(*blob, 0, out)
+        let bytes = &self.vtabs.node_blobs.iter().find(|(id, _)| id == blob)
+            .ok_or_else(super::invalid_blob)?.1.bytes;
+        if bytes.len() != out.len() {
+            return Err(DbError::new(ResultCode::CORRUPT, "invalid R-tree node payload size"));
+        }
+        out.copy_from_slice(bytes);
+        Ok(())
     }
     fn close_blob(&mut self, blob: BlobId) {
-        if let Err(error) = self.blob_close(blob) {
+        let result = self.vtabs.node_blobs.iter().position(|(id, _)| *id == blob)
+            .ok_or_else(super::invalid_blob).and_then(|i| {
+                let (_, blob) = self.vtabs.node_blobs.remove(i);
+                self.finalize(blob.statement)
+            });
+        if let Err(error) = result {
             super::super::report(&error);
         }
     }

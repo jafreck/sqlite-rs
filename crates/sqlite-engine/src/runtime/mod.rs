@@ -4,12 +4,13 @@ mod catalog;
 mod execution;
 mod extensions;
 mod session;
+pub mod virtual_tables;
 #[cfg(test)]
 mod tests;
 
 use super::{
-    auto_extension_error, begin_open_database, finish_open, finish_open16, open16_filename,
-    sqlite3_builtin_extensions, sqlite3_close, sqlite3_close_v2, sqlite3_db_mutex, sqlite3_errstr,
+    auto_extension_error, begin_open_database, close_after_trace, finish_open, finish_open16,
+    open16_filename, sqlite3_builtin_extensions, sqlite3_db_mutex, sqlite3_errstr,
     sqlite3_leave_mutex_and_close_zombie, sqlite3_open, sqlite3_open16, sqlite3_open_v2,
     Connection, OpenDefaults, OpenOutcome,
 };
@@ -20,7 +21,7 @@ use core::mutex::MutexHandle;
 use core::printf::ErrorOffset;
 use core::sqliteint::{
     BlobId, BlobMode, ConnectionFlags, DbError, DbResult, Encoding, OpenState, PrepareFlags,
-    ResultCode, SqlHost, StatementId, StepOutcome, Value, VariableNumber,
+    ResultCode, SqlHost, StatementId, StepOutcome, TraceEvent, Value, VariableNumber,
 };
 use core::util;
 use core::vdbemem::{Mem, ValueSettings};
@@ -29,11 +30,14 @@ use extensions::Lifecycle;
 use fts3_fts4::fts3_tokenizer::TokenizerSqlHost;
 pub use session::RuntimeSessionScope;
 use std::sync::Arc;
+use storage::btmutex::BtreeLocks;
+use storage::btree::Btree;
 use vm::vdbeapi::Statement;
 use vm::vdbeaux::part_01::PreparedCode;
 use vm::vdbeaux::part_02::StatementExpiration;
 use vm::vdbeint::ColumnNameSlot;
 use vm::Step;
+use virtual_tables::RuntimeVtabs;
 
 /// Open may return a sick (but closeable) handle alongside a non-OK code.
 pub struct RuntimeOpenOutcome {
@@ -99,17 +103,22 @@ pub struct RuntimePrepared {
     pub tail: usize,
 }
 
+/// Typed argument for the runtime's `SQLITE_FCNTL_PRAGMA` VFS dispatch.
+pub struct PragmaFileControl {
+    pub name: Box<[u8]>,
+    pub argument: Option<Box<[u8]>>,
+    pub result: Option<Box<[u8]>>,
+}
+
 struct StatementSlot {
     id: StatementId,
     statement: Option<Statement>,
     sql_row: Option<Vec<Value>>,
+    vtab_internal: bool,
 }
 
 /// One connection and its native statement continuations. Keep the handle
 /// alive while `close_v2` is pending, and dispose of it once `is_closed()` is true.
-///
-/// The native host currently handles ordinary SQL and B-tree statements.
-/// Registering built-in modules during open does not connect virtual tables.
 pub struct ConnectionRuntime {
     db: Connection,
     lifecycle: Lifecycle,
@@ -120,6 +129,9 @@ pub struct ConnectionRuntime {
     reprepare: Option<(StatementId, Vec<Mem<'static>>)>,
     execution_depth: u32,
     prepare_admission_error: Option<DbError>,
+    vtabs: RuntimeVtabs,
+    transient_locks: BtreeLocks,
+    transient_trees: Vec<Btree>,
 }
 
 impl ConnectionRuntime {
@@ -130,7 +142,7 @@ impl ConnectionRuntime {
     }
 
     fn from_open(outcome: OpenOutcome, lifecycle: Lifecycle) -> RuntimeOpenOutcome {
-        RuntimeOpenOutcome {
+        let mut opened = RuntimeOpenOutcome {
             code: outcome.code,
             connection: outcome.connection.map(|db| Self {
                 db,
@@ -142,8 +154,23 @@ impl ConnectionRuntime {
                 reprepare: None,
                 execution_depth: 0,
                 prepare_admission_error: None,
+                vtabs: RuntimeVtabs::default(),
+                transient_locks: BtreeLocks::default(),
+                transient_trees: Vec::new(),
             }),
+        };
+        if opened.code == ResultCode::OK {
+            if let Some(runtime) = &mut opened.connection {
+                if let Err(error) = runtime.install_runtime_modules() {
+                    auto_extension_error(&mut runtime.db, &error);
+                    opened.code = finish_open(&mut runtime.db, &mut runtime.lifecycle);
+                }
+            }
         }
+        if opened.connection.as_ref().is_some_and(Self::is_closed) {
+            opened.connection = None;
+        }
+        opened
     }
 
     pub fn open(filename: Option<&[u8]>) -> RuntimeOpenOutcome {
@@ -231,26 +258,58 @@ impl ConnectionRuntime {
     }
 
     pub fn close(&mut self) -> ResultCode {
-        let code = sqlite3_close(Some(&mut self.db), &mut self.lifecycle);
-        self.clear_closed_catalog();
-        code
+        self.close_runtime(false)
     }
 
     pub fn close_v2(&mut self) -> ResultCode {
-        let code = sqlite3_close_v2(Some(&mut self.db), &mut self.lifecycle);
-        self.clear_closed_catalog();
-        code
+        self.close_runtime(true)
+    }
+
+    fn close_runtime(&mut self, deferred: bool) -> ResultCode {
+        self.admit(|runtime| {
+            if !util::safety_check_sick_or_ok(runtime.db.state) {
+                return ResultCode::MISUSE;
+            }
+            if runtime.vtabs.callback_depth != 0 && !runtime.has_external_statements() {
+                runtime.db.set_error(ResultCode::BUSY, Some(b"virtual table callback is active"));
+                return ResultCode::BUSY;
+            }
+            runtime.db.emit_trace(TraceEvent::Close(runtime.db.id), None);
+            if runtime.vtabs.callback_depth == 0 && !runtime.has_external_statements() {
+                runtime.close_runtime_vtabs();
+                if !super::connection_is_busy(&runtime.db) {
+                    runtime.lifecycle.closing_vtabs = std::mem::take(&mut runtime.vtabs.registry);
+                }
+            }
+            let code = close_after_trace(&mut runtime.db, &mut runtime.lifecycle, deferred);
+            runtime.clear_closed_catalog();
+            code
+        })
     }
 
     fn clear_closed_catalog(&mut self) {
         if self.is_closed() {
+            self.vtabs.release_modules();
             self.catalog = Catalog::default();
         }
     }
 
     fn close_zombie(&mut self) {
+        if self.vtabs.callback_depth != 0 {
+            return;
+        }
+        if self.db.state == OpenState::Zombie && !self.has_external_statements() {
+            self.close_runtime_vtabs();
+            if !super::connection_is_busy(&self.db) {
+                self.lifecycle.closing_vtabs = std::mem::take(&mut self.vtabs.registry);
+            }
+        }
         sqlite3_leave_mutex_and_close_zombie(&mut self.db, &mut self.lifecycle);
         self.clear_closed_catalog();
+    }
+
+    fn has_external_statements(&self) -> bool {
+        self.statements.iter().any(|slot| !slot.vtab_internal)
     }
 
     pub fn prepare(
@@ -333,7 +392,8 @@ impl ConnectionRuntime {
         let id = StatementId(self.next_statement);
         let connection = self.db.id;
         let admission = self.db.locks.admission_handle();
-        let scope = TreeScope::enter(&admission)?;
+        let transient = self.transient_locks.admission_handle();
+        let scope = TreeScope::enter(&admission, &transient)?;
         let metadata = code.metadata;
         let ready = code.into_ready(&NativeVm::new(
             self, scope, id, false, false, false, metadata,
@@ -351,6 +411,7 @@ impl ConnectionRuntime {
             id,
             statement: Some(statement),
             sql_row: None,
+            vtab_internal: false,
         });
         Ok(id)
     }
@@ -387,7 +448,8 @@ impl ConnectionRuntime {
     ) -> DbResult<T> {
         self.admit(|host| {
             let admission = host.db.locks.admission_handle();
-            let scope = TreeScope::enter(&admission)?;
+            let transient = host.transient_locks.admission_handle();
+            let scope = TreeScope::enter(&admission, &transient)?;
             let i = host.slot(id).ok_or_else(invalid_stmt)?;
             let mut statement = host.statements[i]
                 .statement
@@ -524,7 +586,7 @@ impl ConnectionRuntime {
 
 impl Drop for ConnectionRuntime {
     fn drop(&mut self) {
-        while let Some(slot) = self.statements.last() {
+        while let Some(slot) = self.statements.iter().rfind(|slot| !slot.vtab_internal) {
             let id = slot.id;
             if let Err(error) = self.finalize(id) {
                 super::report(&error);
