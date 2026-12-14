@@ -1708,6 +1708,54 @@ fn fts3_and_fts4_run_match_across_savepoint_and_schema_reload() {
 }
 
 #[test]
+fn rolled_back_fts3_drop_restores_only_committed_rows_and_terms() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE VIRTUAL TABLE docs USING fts3;
+                   INSERT INTO docs VALUES ('original');"),
+            None,
+        )
+        .unwrap();
+    for (before_drop, after_drop) in [
+        ("retained", ["ROLLBACK TO dropping", "COMMIT"]),
+        ("discarded", ["RELEASE dropping", "ROLLBACK"]),
+    ] {
+        let insert = format!("INSERT INTO docs VALUES ('{before_drop}')");
+        for sql in [
+            "BEGIN",
+            &insert,
+            "SAVEPOINT dropping",
+            "INSERT INTO docs VALUES ('discarded inside savepoint')",
+            "DROP TABLE docs",
+            after_drop[0],
+            after_drop[1],
+        ] {
+            runtime
+                .exec(Some(sql.as_bytes()), None)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        for (sql, expected) in [
+            (
+                b"SELECT * FROM docs".as_slice(),
+                &[b"original".to_vec(), b"retained".to_vec()][..],
+            ),
+            (b"SELECT * FROM docs WHERE docs MATCH 'retained'", &[b"retained".to_vec()][..]),
+            (b"SELECT * FROM docs WHERE docs MATCH 'discarded'", &[][..]),
+        ] {
+            let mut rows = Vec::new();
+            runtime
+                .exec(Some(sql), Some(&mut |_, _, values| {
+                    rows.push(values.unwrap()[0].clone().unwrap());
+                    false
+                }))
+                .unwrap();
+            assert_eq!(rows, expected, "{}", String::from_utf8_lossy(sql));
+        }
+    }
+}
+
+#[test]
 fn fts4_shadow_errors_use_result_code_messages_but_match_errors_keep_detail() {
     let mut runtime = memory();
     runtime

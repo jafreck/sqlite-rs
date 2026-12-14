@@ -4,14 +4,14 @@ use super::page::{self, corrupt, get_and_init_page, IndexRecordOps};
 use super::{BtCursor, Btree, CursorPosition, BTREE_FORDELETE, BTREE_SINGLE, BTREE_WRCSR};
 use crate::btmutex::{BtreeGuard, BtreeLocks};
 use crate::btreeint::{
-    get_2byte, get_4byte, pointer_map_offset, BtSharedState, CellInfo, CursorData, CursorPage,
-    CursorState, MemPage, StepDirection, TransactionState, BTCF_AT_LAST, BTCF_MULTIPLE,
+    get_4byte, pointer_map_offset, BtSharedState, CellInfo, CursorData, CursorPage, CursorState,
+    MemPage, StepDirection, TransactionState, BTCF_AT_LAST, BTCF_MULTIPLE,
     BTCF_PINNED, BTCF_VALID_NKEY, BTCF_VALID_OVFL, BTCF_WRITE_FLAG, BTCURSOR_MAX_DEPTH,
     BTS_READ_ONLY, PTRMAP_BTREE, PTRMAP_OVERFLOW2, PTRMAP_ROOTPAGE,
 };
 use crate::pager::{lock_database_file, DbPage, Pgno, PAGER_GET_READONLY};
 use core::sqliteint::{DbError, DbResult, KeyInfo, ResultCode, UnpackedRecord};
-use core::util::varint_value;
+use core::util::{get_varint, varint_value};
 use core::vdbemem::PayloadReader;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -467,19 +467,22 @@ fn cached_page_initialized(shared: &BtSharedState, page: &DbPage) -> DbResult<bo
 }
 
 fn cell_offset(page: &MemPage, index: u16, bytes: &[u8]) -> DbResult<usize> {
+    checked_cell_offset(page, index, bytes).map_err(corrupt)
+}
+
+fn checked_cell_offset(page: &MemPage, index: u16, bytes: &[u8]) -> Result<usize, &'static str> {
     if !page.initialized || index >= page.cell_count {
-        return Err(corrupt("invalid B-tree cell index"));
+        return Err("invalid B-tree cell index");
     }
     let slot = usize::from(page.cell_offset) + 2 * usize::from(index);
-    let offset = get_2byte(
-        bytes
-            .get(slot..)
-            .ok_or_else(|| corrupt("truncated cell pointer array"))?,
-    )?;
+    let pointer = bytes
+        .get(slot..slot + 2)
+        .ok_or("truncated cell pointer array")?;
+    let offset = u16::from_be_bytes([pointer[0], pointer[1]]);
     let offset = usize::from(offset & page.page_mask);
     let end = usize::from(page.cell_offset) + 2 * usize::from(page.cell_count);
     if offset < end || offset >= bytes.len() {
-        return Err(corrupt("invalid B-tree cell offset"));
+        return Err("invalid B-tree cell offset");
     }
     Ok(offset)
 }
@@ -1297,6 +1300,25 @@ impl PayloadReader for CursorPayloadReader<'_> {
     }
 }
 
+fn local_index_cell_fits(shared: &BtSharedState, position: &CursorPage) -> DbResult<bool> {
+    let CursorPage { page, index } = position;
+    with_page_bytes(shared, &page.page, |bytes| {
+        let bytes = usable_page(bytes, shared.geometry.usable_size() as usize)?;
+        let Ok(start) = checked_cell_offset(page, *index, bytes) else {
+            return Ok(false);
+        };
+        let Some(cell) = bytes.get(start + usize::from(page.child_pointer_size)..) else {
+            return Ok(false);
+        };
+        let Ok((size, prefix)) = get_varint(cell) else {
+            return Ok(false);
+        };
+        Ok(prefix <= 2
+            && (2..=u64::from(page.max_local)).contains(&size)
+            && (usize::from(prefix) + size as usize).max(4) <= cell.len())
+    })
+}
+
 // The last-page probe is only defined for small local records. The full
 // search also parses and loads records that cross an overflow boundary.
 fn index_cell_compare(
@@ -1310,11 +1332,11 @@ fn index_cell_compare(
 ) -> DbResult<Option<Ordering>> {
     let page = with_cursor_state(tree, cursor, |shared, data| {
         set_index(data, index)?;
-        let cell = get_cell_info(shared, data)?;
-        let size = cell.payload_size as usize;
-        if local_only && (size != usize::from(cell.local_size) || size >= 16_384) {
+        if local_only && !local_index_cell_fits(shared, current(data)?)? {
             return Ok(None);
         }
+        let cell = get_cell_info(shared, data)?;
+        let size = cell.payload_size as usize;
         if size < 2
             || size > i32::MAX as usize
             || size / shared.geometry.usable_size() as usize > shared.page_count as usize
@@ -1459,8 +1481,8 @@ mod tests {
         journal::JournalPager, LockingMode, Pager, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
     };
     use core::global::SQLITE3_CONFIG;
-    use core::sqliteint::{Encoding, FileName, SavepointOp, Value};
-    use core::util::{get_varint, put_varint};
+    use core::sqliteint::{Encoding, FileName, Value};
+    use core::util::put_varint;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
@@ -2132,6 +2154,48 @@ mod tests {
     }
 
     #[test]
+    fn index_seek_skips_a_short_cell_in_the_optional_last_row_probe() {
+        if !isolated("index_seek_skips_a_short_cell_in_the_optional_last_row_probe") {
+            return;
+        }
+        let mut leaf = page(
+            2,
+            10,
+            0,
+            &[index_cell(2, None), index_cell(5, None), index_cell(9, None)],
+        );
+        leaf[WIDTH - 12] = 32; // Local payload crosses the end of the page.
+        let (locks, tree) = read_tree(shared(&[page(1, 13, 0, &[]), leaf]));
+        let guard = tree.enter(&locks).unwrap();
+        let info = index_info();
+        let mut cursor = open_cursor_locked(&tree, &guard, 2, 0, Some(Arc::clone(&info))).unwrap();
+        assert_eq!(cursor.last(&tree, &guard).unwrap(), CursorPosition::Row);
+        let mut compare = |bytes: &[u8], key: &mut UnpackedRecord<'_>| {
+            let Value::Integer(value) = key.fields[0] else {
+                panic!("integer test key")
+            };
+            Ok(i64::from(bytes[2]).cmp(&value))
+        };
+        let mut middle = index_key(&info, &[Value::Integer(5)]);
+        assert_eq!(
+            seek_index(
+                &tree, &guard, &mut cursor, &mut middle, get_and_init_page, &mut compare,
+            )
+            .unwrap(),
+            Ordering::Equal
+        );
+        let mut last = index_key(&info, &[Value::Integer(9)]);
+        assert_eq!(
+            seek_index(
+                &tree, &guard, &mut cursor, &mut last, get_and_init_page, &mut compare,
+            )
+            .unwrap_err()
+            .code,
+            ResultCode::CORRUPT
+        );
+    }
+
+    #[test]
     fn index_search_assembles_overflow_record_and_propagates_comparison_error() {
         if !isolated("index_search_assembles_overflow_record_and_propagates_comparison_error") {
             return;
@@ -2390,7 +2454,7 @@ mod tests {
         assert!(cursor.cell.is_some());
 
         unix_set_system_call(Some("pread"), Some(UnixSyscall::Pread(fail_reload))).unwrap();
-        let result = shared.pager.savepoint(SavepointOp::Rollback, -1);
+        let result = shared.pager.rollback();
         unix_set_system_call(Some("pread"), None).unwrap();
         let error = result.unwrap_err();
         assert_eq!(error.code, IOERR_READ);

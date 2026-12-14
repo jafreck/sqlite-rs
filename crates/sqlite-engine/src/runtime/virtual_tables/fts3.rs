@@ -5,8 +5,8 @@ use compiler::{VtabConstraintUse, VtabPlan, VtabPlanRequest};
 use core::sqliteint::*;
 use core::vdbemem::{Mem, ScalarInvocation};
 use fts3_fts4::fts3::part_01::{
-    fts3_function_arg, Fts3ConnectArgs, Fts3Constraint, Fts3ConstraintOp, Fts3CursorId,
-    Fts3VtabHost, FTS3_MODULE,
+    fts3_drop_shadow_tables, fts3_function_arg, Fts3ConnectArgs, Fts3Constraint, Fts3ConstraintOp,
+    Fts3CursorId, Fts3VtabHost, FTS3_MODULE,
 };
 use fts3_fts4::fts3int::{
     Fts3Cursor, Fts3SharedRegistry, Fts3SqlHost, Fts3Step, Fts3Table, PrepareLifetime,
@@ -176,6 +176,20 @@ impl RuntimeVtabTable for Table {
     }
 
     fn lifecycle(&self, host: &mut ConnectionRuntime, call: VtabCall) -> DbResult<()> {
+        if call == VtabCall::Destroy {
+            let (database, name, owns_content) = self.state.with(|table| {
+                Ok((
+                    super::copy_bytes(&table.database)?,
+                    super::copy_bytes(&table.name)?,
+                    table.content_table.is_none(),
+                ))
+            })?;
+            // The shadow DROP statements can call xSavepoint on this table.
+            fts3_drop_shadow_tables(host, &database, &name, owns_content)?;
+            return self
+                .state
+                .with(|table| (FTS3_MODULE.disconnect)(host, &self.registry, table));
+        }
         if let VtabCall::Savepoint(SavepointOp::Begin, index) = call {
             let Some(sql) = self
                 .state
@@ -193,7 +207,6 @@ impl RuntimeVtabTable for Table {
                 VtabCall::Disconnect => {
                     return (FTS3_MODULE.disconnect)(host, &self.registry, table)
                 }
-                VtabCall::Destroy => return (FTS3_MODULE.destroy)(host, &self.registry, table),
                 VtabCall::Begin => return (FTS3_MODULE.begin)(host, table),
                 VtabCall::Sync => return (FTS3_MODULE.sync)(host, table),
                 VtabCall::Commit => (FTS3_MODULE.commit)(),
@@ -204,7 +217,7 @@ impl RuntimeVtabTable for Table {
                 VtabCall::Savepoint(SavepointOp::Rollback, index) => {
                     (FTS3_MODULE.rollback_to)(table, index)
                 }
-                VtabCall::Savepoint(SavepointOp::Begin, _) => unreachable!(),
+                VtabCall::Destroy | VtabCall::Savepoint(SavepointOp::Begin, _) => unreachable!(),
             }
             Ok(())
         })

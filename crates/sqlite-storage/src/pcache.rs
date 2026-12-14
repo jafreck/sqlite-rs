@@ -427,6 +427,13 @@ impl PCache {
         Arc::ptr_eq(&self.state, &pin.cache) && pin.generation == lock(&self.state).generation
     }
 
+    pub(crate) fn owns_snapshot(&self, pin: &PagePin) -> bool {
+        self.owns_pin(pin)
+            || pin.origin.as_ref().is_some_and(|origin| {
+                Weak::ptr_eq(&origin.cache, &Arc::downgrade(&self.state))
+            })
+    }
+
     pub(crate) fn bind_snapshot(&self, pin: &mut PagePin) {
         assert!(!Arc::ptr_eq(&self.state, &pin.cache));
         pin.origin = Some(PinOrigin {

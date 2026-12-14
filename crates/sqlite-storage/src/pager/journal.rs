@@ -626,12 +626,6 @@ fn rollback_wal(pager: &mut PagerAccess) -> DbResult<()> {
         Ok(())
     })();
     pager.wal = Some(wal);
-    if let Err(error) = &result {
-        // A failed rewind or reload can leave uncommitted images in the cache.
-        // Keep pins releasable, but block access until the last pin is released.
-        pager.error = Some(error.clone());
-        pager.state = PagerState::Error;
-    }
     result
 }
 
@@ -1734,8 +1728,8 @@ mod tests {
     }
 
     #[test]
-    fn failed_wal_reload_reports_the_original_error_without_revoking_pins() {
-        if !isolated("failed_wal_reload_reports_the_original_error_without_revoking_pins") {
+    fn failed_wal_reload_is_sticky_only_for_full_rollback() {
+        if !isolated("failed_wal_reload_is_sticky_only_for_full_rollback") {
             return;
         }
         fn fail_database_read(_: &fs::File, _: &mut [u8], offset: u64) -> std::io::Result<usize> {
@@ -1757,9 +1751,13 @@ mod tests {
             let second = pager.get(2, 0).unwrap();
             pager.write(&second).unwrap();
             second.with_bytes_mut(|bytes, _| bytes[0] = 0xa2);
-            pager.unref_not_null(second);
-            pager.flush().unwrap();
-            let second = pager.get(2, 0).unwrap();
+            let second = if full_rollback {
+                pager.unref_not_null(second);
+                pager.flush().unwrap();
+                pager.get(2, 0).unwrap()
+            } else {
+                second
+            };
 
             unix_set_system_call(Some("pread"), Some(UnixSyscall::Pread(fail_database_read)))
                 .unwrap();
@@ -1771,17 +1769,29 @@ mod tests {
             unix_set_system_call(Some("pread"), None).unwrap();
             let error = result.unwrap_err();
             assert_eq!(error.code, IOERR_READ);
-            assert_eq!(pager.access.state, PagerState::Error);
-            for page in [&root, &second] {
-                assert_eq!(pager.page_refcount(page), 1);
-                assert_eq!(
-                    pager
-                        .with_page_data(page, &mut |_| panic!("failed rollback exposed bytes"))
-                        .unwrap_err(),
-                    error
-                );
+            assert_eq!(pager.page_refcount(&root), 1);
+            assert_eq!(pager.page_refcount(&second), 1);
+            if full_rollback {
+                assert_eq!(pager.access.state, PagerState::Error);
+                for page in [&root, &second] {
+                    assert_eq!(
+                        pager
+                            .with_page_data(page, &mut |_| panic!("failed rollback exposed bytes"))
+                            .unwrap_err(),
+                        error
+                    );
+                }
+                assert_eq!(pager.get(2, 0).err(), Some(error));
+            } else {
+                assert!(pager.access.state.can_write());
+                pager.open_savepoints(1).unwrap();
+                pager.savepoint(SavepointOp::Rollback, -1).unwrap();
+                assert!(pager.access.state.can_write());
+                pager
+                    .with_page_data(&second, &mut |bytes| assert_eq!(bytes[0], 0x22))
+                    .unwrap();
+                pager.rollback().unwrap();
             }
-            assert_eq!(pager.get(2, 0).err(), Some(error));
             pager.unref_not_null(second);
             pager.unref_page_one(root);
             pager.shared_lock().unwrap();
@@ -1811,6 +1821,20 @@ mod tests {
         pager.set_mmap_limit((3 * PAGE) as i64);
         let mapped = pager.get(2, 0).unwrap();
         assert_eq!(mapped.header().flags & PGHDR_MMAP, PGHDR_MMAP);
+        pager
+            .with_page_data(&mapped, &mut |bytes| assert_eq!(bytes[0], 0x22))
+            .unwrap();
+        pager
+            .with_page_extra(&mapped, &mut |extra| assert_eq!(extra[0], 0))
+            .unwrap();
+        let other = dir.open();
+        assert_eq!(
+            other
+                .with_page_data(&mapped, &mut |_| panic!("foreign snapshot exposed bytes"))
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
         let mapped_clone = pager.reference(&mapped);
         assert_eq!(mapped.with_bytes(|bytes, _| bytes[0]), 0x22);
 

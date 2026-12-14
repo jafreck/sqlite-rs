@@ -1433,6 +1433,21 @@ pub fn fts3_destroy_method(
     registry: &Fts3SharedRegistry,
     table: &mut Fts3Table,
 ) -> DbResult<()> {
+    fts3_drop_shadow_tables(
+        host,
+        &table.database,
+        &table.name,
+        table.content_table.is_none(),
+    )?;
+    fts3_disconnect_method(host, registry, table)
+}
+
+pub fn fts3_drop_shadow_tables(
+    host: &mut dyn Fts3SqlHost,
+    database: &[u8],
+    name: &[u8],
+    owns_content: bool,
+) -> DbResult<()> {
     for suffix in [
         b"segments".as_slice(),
         b"segdir",
@@ -1440,15 +1455,15 @@ pub fn fts3_destroy_method(
         b"stat",
         b"content",
     ] {
-        if suffix != b"content" || table.content_table.is_none() {
+        if suffix != b"content" || owns_content {
             db_exec(
                 host,
                 b"DROP TABLE IF EXISTS %Q.'%q_%s';",
-                &[text(&table.database), text(&table.name), text(suffix)],
+                &[text(database), text(name), text(suffix)],
             )?;
         }
     }
-    fts3_disconnect_method(host, registry, table)
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

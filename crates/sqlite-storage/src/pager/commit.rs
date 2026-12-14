@@ -658,7 +658,7 @@ impl PagerAccess {
 
     fn with_page_snapshot(&self, page: &DbPage, read: impl FnOnce(&[u8], &[u8])) -> DbResult<()> {
         self.check_transaction_error()?;
-        if !self.cache.owns_pin(page) {
+        if !self.cache.owns_snapshot(page) {
             return Err(misuse("page pin belongs to another pager"));
         }
         page.try_with_bytes(read)
