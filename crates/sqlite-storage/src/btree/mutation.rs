@@ -28,6 +28,7 @@ use crate::btreeint::{
     PTF_LEAFDATA, PTF_ZERODATA,
 };
 use crate::pager::{DbPage, JournalMode, Pgno, PAGER_GET_READONLY};
+use core::hash::{Hash, HashElemId};
 use core::sqliteint::{
     BusyHandler, CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName, InterruptFlag,
     KeyInfo, ResultCode, Schema, UnpackedRecord, Value,
@@ -653,6 +654,110 @@ pub fn with_existing_schema<T>(
     inspect: impl FnOnce(Option<&Schema>) -> T,
 ) -> DbResult<T> {
     with_tree(tree, guard, |shared| Ok(inspect(shared.schema.as_ref())))
+}
+
+/// An owned point-in-time view of the B-tree's schema and cache mode.
+#[derive(Debug)]
+pub struct SchemaSnapshot {
+    pub schema: Schema,
+    pub shared_cache: bool,
+}
+
+/// Copy the current schema, or return `None` if it has not been allocated.
+/// The data lock is released before returning; the caller retains `guard`.
+pub fn schema_snapshot(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<Option<SchemaSnapshot>> {
+    tree.binding.check(guard)?;
+    let state = tree.shared.state.lock()?;
+    let Some(schema) = state.schema.as_ref() else {
+        return Ok(None);
+    };
+    let mut snapshot = Schema {
+        cookie: schema.cookie,
+        generation: schema.generation,
+        tables: Hash::default(),
+        indexes: Hash::default(),
+        triggers: Hash::default(),
+        foreign_keys: Hash::default(),
+        sequence_table: schema.sequence_table,
+        file_format: schema.file_format,
+        encoding: schema.encoding,
+        flags: schema.flags,
+        cache_size: schema.cache_size,
+    };
+    let tables = copy_schema_entries(&schema.tables, |id| Ok(*id))?;
+    let indexes = copy_schema_entries(&schema.indexes, |id| Ok(*id))?;
+    let triggers = copy_schema_entries(&schema.triggers, |id| Ok(*id))?;
+    let foreign_keys = copy_schema_entries(&schema.foreign_keys, |ids| copy_schema_slice(ids))?;
+    // Hash insertion can invoke allocator callbacks. Only native copies run under the lock.
+    drop(state);
+
+    snapshot.tables = rebuild_schema_hash(tables)?;
+    snapshot.indexes = rebuild_schema_hash(indexes)?;
+    snapshot.triggers = rebuild_schema_hash(triggers)?;
+    snapshot.foreign_keys = rebuild_schema_hash(foreign_keys)?;
+    Ok(Some(SchemaSnapshot {
+        schema: snapshot,
+        shared_cache: is_sharable(tree),
+    }))
+}
+
+type SchemaEntries<T> = Vec<(Box<[u8]>, T)>;
+
+fn copy_schema_slice<T: Copy>(values: &[T]) -> DbResult<Vec<T>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(values.len())?;
+    copy.extend_from_slice(values);
+    Ok(copy)
+}
+
+fn copy_schema_entries<T>(
+    source: &Hash<T>,
+    copy_data: impl Fn(&T) -> DbResult<T>,
+) -> DbResult<SchemaEntries<T>> {
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(source.count())?;
+    for entry in source.iter() {
+        entries.push((
+            copy_schema_slice(&entry.key)?.into_boxed_slice(),
+            copy_data(entry.data())?,
+        ));
+    }
+    Ok(entries)
+}
+
+fn rebuild_schema_hash<T>(entries: SchemaEntries<T>) -> DbResult<Hash<T>> {
+    let mut hash = Hash::default();
+    for (key, data) in entries {
+        hash.insert(key, Some(data)).map_err(|(error, _)| error)?;
+    }
+    let len = hash.count();
+    if len == 0 {
+        return Ok(hash);
+    }
+
+    // Fresh slots were appended in source iteration order, but insertion and
+    // rehashing changed the links. Restore the order observed by catalog readers.
+    hash.first = Some(HashElemId(0));
+    hash.buckets.fill(Default::default());
+    let mut contiguous_buckets = !hash.buckets.is_empty();
+    for (i, slot) in hash.slots.iter_mut().enumerate() {
+        let entry = slot.as_mut().expect("new schema hash has no vacant slots");
+        entry.prev = i.checked_sub(1).map(HashElemId);
+        entry.next = (i + 1 < len).then_some(HashElemId(i + 1));
+        if contiguous_buckets {
+            let bucket = entry.hash as usize % hash.buckets.len();
+            let bucket = &mut hash.buckets[bucket];
+            let first = bucket.chain.get_or_insert(HashElemId(i));
+            contiguous_buckets = first.0 + bucket.count == i;
+            bucket.count += 1;
+        }
+    }
+    if !contiguous_buckets {
+        // The source may have had a different bucket count. Linear lookup
+        // keeps the original iteration order when the new chains are not contiguous.
+        hash.buckets.clear();
+    }
+    Ok(hash)
 }
 
 pub fn schema_locked(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<()> {
@@ -2262,15 +2367,18 @@ pub fn integrity_check<'a>(
 mod tests {
     use super::*;
     use crate::btmutex::BtreeLocks;
-    use crate::btree::BTREE_WRCSR;
+    use crate::btree::{transaction, BTREE_WRCSR};
     use crate::btreeint::BtShared;
     use crate::pager::{journal::JournalPager, Pager, PAGER_MEMORY, PAGER_OMIT_JOURNAL};
-    use core::sqliteint::{Encoding, KeyCollation, KeyField, SortFlags};
+    use core::sqliteint::{
+        Encoding, ForeignKeyId, IndexId, KeyCollation, KeyField, SchemaFlags, SortFlags, TableId,
+        TriggerId,
+    };
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::process::Command;
-    use vfs::os::OpenFlags;
+    use vfs::os::{OpenFlags, Vfs};
     use vfs::os_unix::part_02::{LockingStyle, UnixVfs};
 
     // The pager initializes the process-wide cache backend. Keep these tests
@@ -2360,6 +2468,147 @@ mod tests {
         let mut tree = Btree::attach(&mut locks, Arc::new(BtShared::new(shared, false))).unwrap();
         tree.state.transaction = TransactionState::Write;
         (locks, tree)
+    }
+
+    #[test]
+    fn schema_snapshot_keeps_catalog_order_and_survives_schema_reset() {
+        if !isolated("schema_snapshot_keeps_catalog_order_and_survives_schema_reset") {
+            return;
+        }
+        let name = FileName {
+            path: b"schema-snapshot".as_slice().into(),
+            parameters: Vec::new(),
+        };
+        let vfs: Arc<dyn Vfs> = Arc::new(UnixVfs::new(b"schema-snapshot", LockingStyle::None));
+        let flags = OpenFlags::MAIN_DB
+            | OpenFlags::READ_WRITE
+            | OpenFlags::CREATE
+            | OpenFlags::URI
+            | OpenFlags::from_bits(0x0002_0080); // SHAREDCACHE | MEMORY
+        let mut locks = BtreeLocks::default();
+        let mut peer_locks = BtreeLocks::default();
+        let tree = transaction::open(&mut locks, Arc::clone(&vfs), Some(&name), 0, flags).unwrap();
+        let peer = transaction::open(&mut peer_locks, vfs, Some(&name), 0, flags).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        let tables = with_schema(&tree, &guard, |schema| {
+            schema.cookie = -17;
+            schema.generation = 12;
+            schema.sequence_table = Some(TableId(3));
+            schema.file_format = 4;
+            schema.encoding = Some(Encoding::Utf16Le);
+            schema.flags = SchemaFlags::LOADED;
+            schema.cache_size = -200;
+            for byte in b's'..=b'z' {
+                schema
+                    .tables
+                    .insert(Box::from([byte]), Some(TableId(u32::from(byte))))
+                    .unwrap();
+            }
+            for byte in 0x80..0xa0 {
+                schema
+                    .tables
+                    .insert(Box::from([byte]), Some(TableId(u32::from(byte))))
+                    .unwrap();
+            }
+            for byte in 0x80..0xa0 {
+                schema.tables.insert(Box::from([byte]), None).unwrap();
+            }
+            schema
+                .indexes
+                .insert(b"idx".as_slice().into(), Some(IndexId(5)))
+                .unwrap();
+            schema
+                .triggers
+                .insert(b"trg".as_slice().into(), Some(TriggerId(6)))
+                .unwrap();
+            schema
+                .foreign_keys
+                .insert(
+                    b"parent".as_slice().into(),
+                    Some(vec![ForeignKeyId(9), ForeignKeyId(7)]),
+                )
+                .unwrap();
+            schema
+                .tables
+                .iter()
+                .map(|entry| entry.data)
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+        drop(guard);
+
+        let peer_guard = peer.enter(&peer_locks).unwrap();
+        core::fault::benign_malloc_hooks(
+            Some(Arc::new({
+                let cache = Arc::clone(&peer.shared);
+                move || assert!(cache.state.try_lock().is_ok(), "B-tree data is locked")
+            })),
+            None,
+        );
+        let snapshot = schema_snapshot(&peer, &peer_guard).unwrap().unwrap();
+        core::fault::benign_malloc_hooks(None, None);
+        assert!(peer.shared.state.try_lock().is_ok());
+        with_schema(&peer, &peer_guard, |schema| *schema = Schema::default()).unwrap();
+        drop(peer_guard);
+
+        assert!(snapshot.shared_cache);
+        let schema = snapshot.schema;
+        assert_eq!((schema.cookie, schema.generation), (-17, 12));
+        assert_eq!(schema.sequence_table, Some(TableId(3)));
+        assert_eq!(
+            (schema.file_format, schema.encoding),
+            (4, Some(Encoding::Utf16Le))
+        );
+        assert_eq!(
+            (schema.flags, schema.cache_size),
+            (SchemaFlags::LOADED, -200)
+        );
+        assert!(schema
+            .tables
+            .iter()
+            .map(|entry| entry.data)
+            .eq(tables.iter().copied()));
+        for id in tables {
+            let key = (id.0 as u8).to_ascii_uppercase();
+            assert_eq!(schema.tables.find(&[key]), Some(&id));
+        }
+        assert_eq!(schema.indexes.find(b"IDX"), Some(&IndexId(5)));
+        assert_eq!(schema.triggers.find(b"TRG"), Some(&TriggerId(6)));
+        assert_eq!(
+            schema.foreign_keys.find(b"PARENT").map(Vec::as_slice),
+            Some(&[ForeignKeyId(9), ForeignKeyId(7)][..])
+        );
+    }
+
+    #[test]
+    fn schema_snapshot_distinguishes_absent_private_and_unavailable_schemas() {
+        if !isolated("schema_snapshot_distinguishes_absent_private_and_unavailable_schemas") {
+            return;
+        }
+        let (locks, tree) = database(512, false);
+        let guard = tree.enter(&locks).unwrap();
+        let (other_locks, other) = database(512, false);
+        let other_guard = other.enter(&other_locks).unwrap();
+        assert_eq!(
+            schema_snapshot(&tree, &other_guard).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        assert!(schema_snapshot(&tree, &guard).unwrap().is_none());
+        assert!(with_existing_schema(&tree, &guard, |schema| schema.is_none()).unwrap());
+
+        with_schema(&tree, &guard, |_| ()).unwrap();
+        let snapshot = schema_snapshot(&tree, &guard).unwrap().unwrap();
+        assert!(!snapshot.shared_cache);
+        tree.shared
+            .state
+            .with_checked_out(|_| {
+                assert_eq!(
+                    schema_snapshot(&tree, &guard).unwrap_err().code,
+                    ResultCode::LOCKED
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn seek(tree: &Btree, handle: &BtCursor, rowid: i64) -> Ordering {
