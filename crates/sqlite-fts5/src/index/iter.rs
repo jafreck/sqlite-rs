@@ -1490,7 +1490,7 @@ fn fts5_iter_set_outputs_col100(
 }
 
 fn fts5_iter_set_outputs_noop<TokenData>(
-    _: &mut Fts5Iter<'_, TokenData>,
+    _: &mut Fts5Iter<TokenData>,
     _: usize,
 ) -> DbResult<()> {
     Ok(())
@@ -1501,13 +1501,14 @@ fn fts5_iter_set_outputs_noop<TokenData>(
 pub fn fts5_iter_set_output_cb<TokenData>(
     index: &mut Fts5Index,
     config: &Fts5Config,
-    iter: &mut Fts5Iter<'_, TokenData>,
+    iter: &mut Fts5Iter<TokenData>,
 ) -> DbResult<()> {
     with_index(index, |_| {
         if config.detail == Fts5Detail::Columns
             && config.columns.len() <= 100
             && iter
                 .columns
+                .as_ref()
                 .is_some_and(|columns| !columns.columns.is_empty())
         {
             iter.poslist.grow(config.columns.len())?;
@@ -1522,7 +1523,7 @@ pub fn fts5_iter_set_outputs<TokenData>(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &mut Fts5Iter<'_, TokenData>,
+    iter: &mut Fts5Iter<TokenData>,
 ) -> DbResult<()> {
     with_index(index, |index| {
         let segment = winner_index(iter);
@@ -1541,6 +1542,7 @@ pub fn fts5_iter_set_outputs<TokenData>(
             Fts5PoslistSource::Buffer
         } else if iter
             .columns
+            .as_ref()
             .is_some_and(|columns| columns.columns.is_empty())
         {
             for segment in &mut iter.segments {
@@ -1552,7 +1554,7 @@ pub fn fts5_iter_set_outputs<TokenData>(
             let start = seg.leaf_offset;
             let end = start.checked_add(seg.poslist_size).ok_or_else(corrupt)?;
             let direct = doclist_body(seg)?.get(start..end);
-            match (iter.columns, direct) {
+            match (iter.columns.as_ref(), direct) {
                 (None, Some(_)) => Fts5PoslistSource::Leaf {
                     segment,
                     range: start..end,
@@ -1591,23 +1593,23 @@ fn rowid_cmp(left: i64, right: i64, reverse: bool) -> Ordering {
     }
 }
 
-fn winner_index<TokenData>(iter: &Fts5Iter<'_, TokenData>) -> usize {
+fn winner_index<TokenData>(iter: &Fts5Iter<TokenData>) -> usize {
     usize::from(iter.first[1].first)
 }
 
-pub fn fts5_multi_iter_rowid<TokenData>(iter: &Fts5Iter<'_, TokenData>) -> i64 {
+pub fn fts5_multi_iter_rowid<TokenData>(iter: &Fts5Iter<TokenData>) -> i64 {
     iter.segments[winner_index(iter)].rowid
 }
 
-pub fn fts5_multi_iter_term<'a, TokenData>(iter: &'a Fts5Iter<'_, TokenData>) -> &'a [u8] {
+pub fn fts5_multi_iter_term<TokenData>(iter: &Fts5Iter<TokenData>) -> &[u8] {
     iter.segments[winner_index(iter)].term.as_bytes()
 }
 
-pub fn fts5_multi_iter_eof<TokenData>(index: &Fts5Index, iter: &Fts5Iter<'_, TokenData>) -> bool {
+pub fn fts5_multi_iter_eof<TokenData>(index: &Fts5Index, iter: &Fts5Iter<TokenData>) -> bool {
     index.error.is_some() || iter.segments[winner_index(iter)].leaf.is_none()
 }
 
-fn fts5_multi_iter_is_empty<TokenData>(iter: &Fts5Iter<'_, TokenData>) -> bool {
+fn fts5_multi_iter_is_empty<TokenData>(iter: &Fts5Iter<TokenData>) -> bool {
     let seg = &iter.segments[winner_index(iter)];
     seg.leaf.is_some() && seg.poslist_size == 0
 }
@@ -1616,14 +1618,14 @@ pub fn fts5_multi_iter_is_deleted<TokenData>(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &Fts5Iter<'_, TokenData>,
+    iter: &Fts5Iter<TokenData>,
 ) -> DbResult<bool> {
     with_index(index, |index| {
         segment_is_deleted(index, host, config, &iter.segments[winner_index(iter)])
     })
 }
 
-fn comparison_inputs<TokenData>(iter: &Fts5Iter<'_, TokenData>, node: usize) -> (usize, usize) {
+fn comparison_inputs<TokenData>(iter: &Fts5Iter<TokenData>, node: usize) -> (usize, usize) {
     let leaves = iter.segments.len() / 2;
     if node >= leaves {
         let left = (node - leaves) * 2;
@@ -1652,7 +1654,7 @@ fn compare_key(lhs: &Fts5SegIter, rhs: &Fts5SegIter, reverse: bool) -> (Ordering
 }
 
 fn fts5_multi_iter_do_compare<TokenData>(
-    iter: &mut Fts5Iter<'_, TokenData>,
+    iter: &mut Fts5Iter<TokenData>,
     node: usize,
 ) -> Option<usize> {
     let (left, right) = comparison_inputs(iter, node);
@@ -1677,7 +1679,7 @@ fn fts5_multi_iter_do_compare<TokenData>(
     None
 }
 
-fn fts5_multi_iter_set_eof<TokenData>(iter: &mut Fts5Iter<'_, TokenData>) {
+fn fts5_multi_iter_set_eof<TokenData>(iter: &mut Fts5Iter<TokenData>) {
     let seg = &iter.segments[winner_index(iter)];
     iter.switch_rowid = seg.rowid;
     if seg.leaf.is_none() {
@@ -1685,7 +1687,7 @@ fn fts5_multi_iter_set_eof<TokenData>(iter: &mut Fts5Iter<'_, TokenData>) {
     }
 }
 
-fn fts5_assert_multi_iter_setup<TokenData>(iter: &Fts5Iter<'_, TokenData>) {
+fn fts5_assert_multi_iter_setup<TokenData>(iter: &Fts5Iter<TokenData>) {
     if cfg!(debug_assertions) {
         let winner = winner_index(iter);
         let first = &iter.segments[winner];
@@ -1717,7 +1719,7 @@ fn fts5_multi_iter_advanced<TokenData>(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &mut Fts5Iter<'_, TokenData>,
+    iter: &mut Fts5Iter<TokenData>,
     changed: usize,
     stop: usize,
 ) -> DbResult<()> {
@@ -1735,7 +1737,7 @@ fn fts5_multi_iter_advanced<TokenData>(
 }
 
 fn fts5_multi_iter_advance_rowid<TokenData>(
-    iter: &mut Fts5Iter<'_, TokenData>,
+    iter: &mut Fts5Iter<TokenData>,
     changed: usize,
 ) -> bool {
     if rowid_cmp(
@@ -1776,11 +1778,11 @@ fn fts5_multi_iter_advance_rowid<TokenData>(
     }
 }
 
-pub fn fts5_multi_iter_alloc<'columns, TokenData>(
+pub fn fts5_multi_iter_alloc<TokenData>(
     index: &mut Fts5Index,
     count: usize,
-    columns: Option<&'columns Fts5Colset>,
-) -> DbResult<Fts5Iter<'columns, TokenData>> {
+    columns: Option<&Fts5Colset>,
+) -> DbResult<Fts5Iter<TokenData>> {
     with_index(index, |_| {
         if count > usize::from(u16::MAX) + 1 {
             return Err(DbError::new(
@@ -1798,7 +1800,7 @@ pub fn fts5_multi_iter_finish_setup<TokenData>(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &mut Fts5Iter<'_, TokenData>,
+    iter: &mut Fts5Iter<TokenData>,
 ) -> DbResult<()> {
     with_index(index, |index| {
         for node in (1..iter.segments.len()).rev() {
@@ -1828,13 +1830,13 @@ pub struct Fts5MergeOptions<'columns, 'term> {
     pub level: Option<(usize, usize)>,
 }
 
-pub fn fts5_multi_iter_new<'columns, TokenData>(
+pub fn fts5_multi_iter_new<TokenData>(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
     structure: &Fts5Structure,
-    options: Fts5MergeOptions<'columns, '_>,
-) -> DbResult<Fts5Iter<'columns, TokenData>> {
+    options: Fts5MergeOptions<'_, '_>,
+) -> DbResult<Fts5Iter<TokenData>> {
     with_index(index, |index| {
         let flags = options.flags;
         let hash = options.level.is_none()
@@ -1898,12 +1900,12 @@ pub fn fts5_multi_iter_new<'columns, TokenData>(
     })
 }
 
-pub fn fts5_multi_iter_new2<'columns, TokenData>(
+pub fn fts5_multi_iter_new2<TokenData>(
     index: &mut Fts5Index,
     config: &Fts5Config,
     data: Fts5Data,
     reverse: bool,
-) -> DbResult<Fts5Iter<'columns, TokenData>> {
+) -> DbResult<Fts5Iter<TokenData>> {
     with_index(index, |index| {
         let mut iter = fts5_multi_iter_alloc(index, 2, None)?;
         iter.reverse = reverse;
@@ -1927,7 +1929,7 @@ fn advance_winner<TokenData>(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &mut Fts5Iter<'_, TokenData>,
+    iter: &mut Fts5Iter<TokenData>,
     from: Option<i64>,
 ) -> DbResult<bool> {
     iter.output = None;
@@ -1952,7 +1954,7 @@ pub fn fts5_multi_iter_next<TokenData>(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &mut Fts5Iter<'_, TokenData>,
+    iter: &mut Fts5Iter<TokenData>,
     mut from: Option<i64>,
 ) -> DbResult<()> {
     with_index(index, |index| {
@@ -1975,7 +1977,7 @@ pub fn fts5_multi_iter_next2<TokenData>(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &mut Fts5Iter<'_, TokenData>,
+    iter: &mut Fts5Iter<TokenData>,
 ) -> DbResult<bool> {
     with_index(index, |index| {
         let mut new_term = false;
@@ -1995,7 +1997,7 @@ pub fn fts5_multi_iter_next_from<TokenData>(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &mut Fts5Iter<'_, TokenData>,
+    iter: &mut Fts5Iter<TokenData>,
     target: i64,
 ) -> DbResult<()> {
     loop {
@@ -2826,14 +2828,14 @@ mod tests {
             false,
         )
         .unwrap();
-        iter.columns = Some(&columns);
+        iter.columns = Some(columns);
         fts5_iter_set_output_cb(&mut index, &small, &mut iter).unwrap();
         fts5_iter_set_outputs(&mut index, &mut host, &small, &mut iter).unwrap();
         assert_eq!(iter.posting().unwrap().unwrap().poslist, [6, 4]);
         let empty = Fts5Colset {
             columns: Vec::new(),
         };
-        iter.columns = Some(&empty);
+        iter.columns = Some(empty);
         fts5_iter_set_outputs(&mut index, &mut host, &small, &mut iter).unwrap();
         assert!(fts5_multi_iter_eof(&index, &iter));
     }

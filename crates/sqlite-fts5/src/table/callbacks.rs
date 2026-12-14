@@ -14,7 +14,7 @@ use crate::spine::{
     Fts5TokenizerFactory, Fts5TransactionOp,
 };
 use crate::storage::{Fts5Storage, Fts5StorageContext};
-use crate::tokenize::{tokenizer_init, tokenizer_pattern};
+use crate::tokenize::{is_trigram_tokenizer, pattern_for_tokenizer, tokenizer_init};
 use crate::types::{
     fts5_pos2column, fts5_pos2offset, Fts5Api, Fts5AuxiliaryRegistration, Fts5Buffer,
     Fts5ConfigState, Fts5ExtensionApi, Fts5LegacyTokenizer, Fts5LegacyTokenizerFactory,
@@ -35,7 +35,7 @@ use core::sqliteint::{
 };
 use core::util::stricmp;
 use std::cell::RefCell;
-use std::ops::{ControlFlow, Range};
+use std::ops::{ControlFlow, Deref, Range};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -78,11 +78,12 @@ type ActiveFactories<T> = RefCell<Vec<(FactorySlot<T>, Rc<T>)>>;
 thread_local! {
     static ACTIVE_LEGACY: ActiveFactories<LegacyFactory> = const { RefCell::new(Vec::new()) };
     static ACTIVE_V2: ActiveFactories<V2Factory> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_AUX: ActiveFactories<Fts5AuxiliaryRegistration> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone)]
 enum NativeFactory {
-    Legacy(FactorySlot<LegacyFactory>),
+    Legacy(FactorySlot<LegacyFactory>, bool),
     V2(FactorySlot<V2Factory>),
 }
 
@@ -92,8 +93,8 @@ impl<T> Drop for FactoryLease<T> {
     fn drop(&mut self) {
         let (slot, factory) = self
             .0
-            .with(|active| active.borrow_mut().pop().expect("active tokenizer factory"));
-        let factory = Rc::into_inner(factory).expect("all factory calls have returned");
+            .with(|active| active.borrow_mut().pop().expect("active FTS5 callback"));
+        let factory = Rc::into_inner(factory).expect("all FTS5 callback calls have returned");
         *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(factory);
     }
 }
@@ -109,17 +110,17 @@ fn with_factory<T: 'static, R>(
             return Ok((None, Rc::clone(factory)));
         }
 
-        // Factories are Send but need not be Sync. The active thread can
-        // borrow the same factory again without holding any guard in client code.
+        // Client callbacks may be Send without Sync. The active thread can
+        // borrow the same callback again without holding a lock in client code.
         active.try_reserve(1)?;
         let factory = slot
             .lock()
-            .map_err(|_| DbError::new(ResultCode::ABORT, "FTS5 tokenizer factory panicked"))?
+            .map_err(|_| DbError::new(ResultCode::ABORT, "FTS5 callback lock poisoned"))?
             .take()
             .ok_or_else(|| {
                 DbError::new(
                     ResultCode::LOCKED,
-                    "FTS5 tokenizer constructor is on another thread",
+                    "FTS5 callback is active on another thread",
                 )
             })?;
         let factory = Rc::new(factory);
@@ -132,7 +133,7 @@ fn with_factory<T: 'static, R>(
 impl NativeFactory {
     fn create(&self, args: &[&[u8]]) -> DbResult<Fts5TokenizerInstance> {
         match self {
-            Self::Legacy(factory) => {
+            Self::Legacy(factory, _) => {
                 with_factory(factory, &ACTIVE_LEGACY, |factory| factory.create(args))
                     .map(Fts5TokenizerInstance::Legacy)
             }
@@ -242,11 +243,19 @@ impl Fts5ApiSlot {
 }
 
 pub struct Fts5Registry {
+    runtime: Arc<Fts5RuntimeRegistry>,
+    tokenizers: Vec<TokenizerModule>,
+}
+
+type AuxiliaryEntries = Vec<(Vec<u8>, FactorySlot<Fts5AuxiliaryRegistration>)>;
+
+/// Callback-facing state shared with the host without holding registration
+/// locks across nested SQL or calls into a tokenizer or auxiliary function.
+pub struct Fts5RuntimeRegistry {
     handle: Fts5ApiHandle,
     locale_header: [u8; 16],
     names: Arc<Mutex<TokenizerNames>>,
-    tokenizers: Vec<TokenizerModule>,
-    auxiliaries: Vec<(Vec<u8>, Fts5AuxiliaryRegistration)>,
+    auxiliaries: Mutex<AuxiliaryEntries>,
     phrase_scans: Mutex<Vec<Arc<PhraseScan>>>,
     next_cursor_id: AtomicI64,
 }
@@ -263,7 +272,7 @@ impl PhraseScan {
 }
 
 struct PhraseScanRegistration<'a> {
-    registry: &'a Fts5Registry,
+    registry: &'a Fts5RuntimeRegistry,
     scan: Arc<PhraseScan>,
 }
 
@@ -289,16 +298,42 @@ impl Fts5Registry {
             }
         }
         Ok(Self {
-            handle: Fts5ApiHandle(Arc::new(())),
-            locale_header,
-            names: Arc::default(),
+            runtime: Arc::new(Fts5RuntimeRegistry {
+                handle: Fts5ApiHandle(Arc::new(())),
+                locale_header,
+                names: Arc::default(),
+                auxiliaries: Mutex::default(),
+                phrase_scans: Mutex::default(),
+                next_cursor_id: AtomicI64::default(),
+            }),
             tokenizers: Vec::new(),
-            auxiliaries: Vec::new(),
-            phrase_scans: Mutex::default(),
-            next_cursor_id: AtomicI64::default(),
         })
     }
 
+    pub fn runtime_registry(&self) -> Arc<Fts5RuntimeRegistry> {
+        Arc::clone(&self.runtime)
+    }
+
+    pub fn registration_api<'a>(
+        &'a mut self,
+        overload: &'a mut dyn FnMut(&[u8]) -> DbResult<()>,
+    ) -> Fts5RegistrationApi<'a> {
+        Fts5RegistrationApi {
+            registry: self,
+            overload,
+        }
+    }
+}
+
+impl Deref for Fts5Registry {
+    type Target = Fts5RuntimeRegistry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
+}
+
+impl Fts5RuntimeRegistry {
     pub fn handle(&self) -> Fts5ApiHandle {
         self.handle.clone()
     }
@@ -312,16 +347,6 @@ impl Fts5Registry {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map(|previous| previous + 1)
             .map_err(|_| DbError::new(ResultCode::FULL, "FTS5 cursor IDs exhausted"))
-    }
-
-    pub fn registration_api<'a>(
-        &'a mut self,
-        overload: &'a mut dyn FnMut(&[u8]) -> DbResult<()>,
-    ) -> Fts5RegistrationApi<'a> {
-        Fts5RegistrationApi {
-            registry: self,
-            overload,
-        }
     }
 
     fn phrase_scans(&self) -> DbResult<MutexGuard<'_, Vec<Arc<PhraseScan>>>> {
@@ -347,56 +372,13 @@ impl Fts5Registry {
         })
     }
 
-    fn register_tokenizer<T: ?Sized>(
-        &mut self,
-        name: &[u8],
-        registration: Fts5Registration<T>,
-        native_v2_version: Option<i32>,
-        make_factory: impl FnOnce(Box<T>) -> NativeFactory,
-    ) -> Fts5InstallResult<T> {
-        let prepared = (|| {
-            let name = copy_bytes(name)?;
-            self.tokenizers.try_reserve(1)?;
-            let mut names = names_lock(&self.names)?;
-            names.try_reserve(1)?;
-            Ok((name, names))
-        })();
-        let (name, mut names) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return Err(Fts5RejectedRegistration {
-                    error,
-                    registration,
-                })
-            }
-        };
-        let Fts5Registration {
-            implementation,
-            user_data,
-        } = registration;
-        let factory = make_factory(implementation);
-        let (legacy_data, v2_data) = match factory {
-            NativeFactory::Legacy(_) => (user_data, None),
-            NativeFactory::V2(_) => (None, user_data),
-        };
-        self.tokenizers.push(TokenizerModule {
-            legacy: Fts5Registration {
-                implementation: Box::new(factory.clone()),
-                user_data: legacy_data,
-            },
-            v2: Fts5Registration {
-                implementation: Box::new(factory.clone()),
-                user_data: v2_data,
-            },
-            native_v2_version,
-        });
-        names.push((name, factory));
-        Ok(())
-    }
-
     /// The returned ID stays valid even when a later registration shadows it.
     pub fn find_function(&self, name: &[u8]) -> Option<Fts5AuxiliaryId> {
-        name_index(&self.auxiliaries, name).map(Fts5AuxiliaryId)
+        name_index(
+            &self.auxiliaries.lock().expect("FTS5 auxiliary registry"),
+            name,
+        )
+        .map(Fts5AuxiliaryId)
     }
 
     pub fn load_tokenizer(
@@ -415,33 +397,76 @@ impl Fts5Registry {
         args: &[&[u8]],
         diagnostic: &mut Option<DbError>,
     ) -> DbResult<(Fts5TokenizerInstance, Fts5Pattern)> {
-        let (index, factory) = {
+        let factory = {
             let names = names_lock(&self.names)?;
-            let index = match tokenizer_index(&names, name) {
-                Ok(index) => index,
+            match tokenizer_index(&names, name) {
+                Ok(index) => names[index].1.clone(),
                 Err(error) => {
-                    drop(names);
                     if let Some(name) = name {
                         let message = fts5_mprintf(b"no such tokenizer: %s", &[Text(Some(name))])?;
                         *diagnostic = Some(DbError::from_bytes(error.code, copy_bytes(&message)?));
                     }
                     return Err(error);
                 }
-            };
-            (index, names[index].1.clone())
+            }
         };
         let instance = factory.create(args).inspect_err(|error| {
             if error.code != ResultCode::NOMEM {
                 *diagnostic = Some(DbError::new(error.code, "error in tokenizer constructor"));
             }
         })?;
-        let pattern = match instance {
-            Fts5TokenizerInstance::Legacy(_) => {
-                tokenizer_pattern(&self.tokenizers[index].legacy, args)?
-            }
-            Fts5TokenizerInstance::V2(_) => Fts5Pattern::None,
-        };
+        let pattern =
+            pattern_for_tokenizer(matches!(factory, NativeFactory::Legacy(_, true)), args)?;
         Ok((instance, pattern))
+    }
+}
+
+impl Fts5Registry {
+    fn register_tokenizer<T: ?Sized>(
+        &mut self,
+        name: &[u8],
+        registration: Fts5Registration<T>,
+        native_v2_version: Option<i32>,
+        make_factory: impl FnOnce(Box<T>) -> NativeFactory,
+    ) -> Fts5InstallResult<T> {
+        let prepared = (|| {
+            let name = copy_bytes(name)?;
+            self.tokenizers.try_reserve(1)?;
+            let mut names = names_lock(&self.runtime.names)?;
+            names.try_reserve(1)?;
+            Ok((name, names))
+        })();
+        let (name, mut names) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return Err(Fts5RejectedRegistration {
+                    error,
+                    registration,
+                })
+            }
+        };
+        let Fts5Registration {
+            implementation,
+            user_data,
+        } = registration;
+        let factory = make_factory(implementation);
+        let (legacy_data, v2_data) = match factory {
+            NativeFactory::Legacy(..) => (user_data, None),
+            NativeFactory::V2(_) => (None, user_data),
+        };
+        self.tokenizers.push(TokenizerModule {
+            legacy: Fts5Registration {
+                implementation: Box::new(factory.clone()),
+                user_data: legacy_data,
+            },
+            v2: Fts5Registration {
+                implementation: Box::new(factory.clone()),
+                user_data: v2_data,
+            },
+            native_v2_version,
+        });
+        names.push((name, factory));
+        Ok(())
     }
 
     fn init_tokenizers(&mut self, overload: &mut dyn FnMut(&[u8]) -> DbResult<()>) -> DbResult<()> {
@@ -461,7 +486,13 @@ impl Fts5Registry {
 
 impl Drop for Fts5Registry {
     fn drop(&mut self) {
-        while self.auxiliaries.pop().is_some() {}
+        let mut auxiliaries = std::mem::take(
+            &mut *self
+                .auxiliaries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        while auxiliaries.pop().is_some() {}
         self.names
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -507,9 +538,10 @@ impl Fts5RegistrationApi<'_> {
         name: &[u8],
         registration: Fts5LegacyTokenizerRegistration,
     ) -> Fts5InstallResult<dyn Fts5LegacyTokenizerFactory + Send> {
+        let trigram = is_trigram_tokenizer(&registration);
         self.registry
             .register_tokenizer(name, registration, None, |factory| {
-                NativeFactory::Legacy(Arc::new(Mutex::new(Some(factory))))
+                NativeFactory::Legacy(Arc::new(Mutex::new(Some(factory))), trigram)
             })
     }
 
@@ -560,12 +592,17 @@ impl Fts5RegistrationApi<'_> {
         let prepared = (|| {
             (self.overload)(name)?;
             let name = copy_bytes(name)?;
-            self.registry.auxiliaries.try_reserve(1)?;
-            Ok(name)
+            let mut auxiliaries = self
+                .registry
+                .auxiliaries
+                .lock()
+                .expect("FTS5 auxiliary registry");
+            auxiliaries.try_reserve(1)?;
+            Ok((name, auxiliaries))
         })();
         match prepared {
-            Ok(name) => {
-                self.registry.auxiliaries.push((name, registration));
+            Ok((name, mut auxiliaries)) => {
+                auxiliaries.push((name, Arc::new(Mutex::new(Some(registration)))));
                 Ok(())
             }
             Err(error) => Err(Fts5RejectedRegistration {
@@ -763,7 +800,7 @@ pub struct Fts5CallbackTable<'a> {
     pub table: &'a mut Fts5CallbackStorage,
     pub state: &'a mut Fts5ConfigState,
     pub host: &'a mut dyn SqlHost,
-    pub registry: &'a Fts5Registry,
+    pub registry: &'a Fts5RuntimeRegistry,
     pub encoding: Encoding,
 }
 
@@ -835,7 +872,7 @@ impl Fts5CallbackTable<'_> {
     pub fn advance_match(
         &mut self,
         state: &mut Fts5CursorState,
-        cursor: &mut Fts5ExprCursor<'_>,
+        cursor: &mut Fts5ExprCursor,
         cache: &mut Fts5CallbackCache,
         last: i64,
     ) -> DbResult<()> {
@@ -1109,14 +1146,14 @@ enum AuxDataKey {
 }
 
 enum ActiveAuxiliary<'a> {
-    Registered(Fts5AuxiliaryId),
+    Registered(Fts5AuxiliaryId, Option<&'a Fts5UserData>),
     QueryPhrase(Option<&'a Fts5UserData>),
 }
 
 impl ActiveAuxiliary<'_> {
     fn key(&self) -> AuxDataKey {
         match *self {
-            Self::Registered(id) => AuxDataKey::Registered(id),
+            Self::Registered(id, _) => AuxDataKey::Registered(id),
             Self::QueryPhrase(_) => AuxDataKey::QueryPhrase,
         }
     }
@@ -1174,20 +1211,20 @@ impl Drop for Fts5CallbackCache {
     }
 }
 
-pub struct Fts5CallbackRow<'a, 'expr> {
+pub struct Fts5CallbackRow<'a> {
     pub cursor_id: i64,
     pub plan: Option<Fts5Plan>,
     pub rowid: i64,
     pub special: i64,
-    pub expression: Option<&'a mut Fts5ExprCursor<'expr>>,
+    pub expression: Option<&'a mut Fts5ExprCursor>,
     pub sorted: Option<&'a Fts5SortedPoslists<'a>>,
     pub content: &'a mut dyn Fts5ContentCursor,
     pub cache: &'a mut Fts5CallbackCache,
 }
 
-pub struct Fts5CursorCallbacks<'a, 'table, 'row, 'expr> {
+pub struct Fts5CursorCallbacks<'a, 'table, 'row> {
     table: &'a mut Fts5CallbackTable<'table>,
-    row: Fts5CallbackRow<'row, 'expr>,
+    row: Fts5CallbackRow<'row>,
     auxiliary: Option<ActiveAuxiliary<'a>>,
 }
 
@@ -1196,10 +1233,10 @@ pub struct Fts5Rank<'a, 'values> {
     pub args: &'a [FunctionValue<'values>],
 }
 
-impl<'a, 'table, 'row, 'expr> Fts5CursorCallbacks<'a, 'table, 'row, 'expr> {
+impl<'a, 'table, 'row> Fts5CursorCallbacks<'a, 'table, 'row> {
     pub fn new(
         table: &'a mut Fts5CallbackTable<'table>,
-        row: Fts5CallbackRow<'row, 'expr>,
+        row: Fts5CallbackRow<'row>,
     ) -> Self {
         Self {
             table,
@@ -1214,16 +1251,42 @@ impl<'a, 'table, 'row, 'expr> Fts5CursorCallbacks<'a, 'table, 'row, 'expr> {
         sql: &mut dyn FunctionContext,
         args: &[FunctionValue<'_>],
     ) {
-        let Some((_, auxiliary)) = self.table.registry.auxiliaries.get(id.0) else {
+        let auxiliary = self
+            .table
+            .registry
+            .auxiliaries
+            .lock()
+            .expect("FTS5 auxiliary registry")
+            .get(id.0)
+            .map(|(_, slot)| Arc::clone(slot));
+        let Some(auxiliary) = auxiliary else {
             report_error(
                 sql,
                 DbError::new(ResultCode::MISUSE, "unknown FTS5 auxiliary function"),
             );
             return;
         };
-        let previous = self.auxiliary.replace(ActiveAuxiliary::Registered(id));
-        auxiliary.implementation.call(self, sql, args);
-        self.auxiliary = previous;
+        if let Err(error) = with_factory(&auxiliary, &ACTIVE_AUX, |auxiliary| {
+            let mut context = Fts5CursorCallbacks::new(
+                self.table,
+                Fts5CallbackRow {
+                    cursor_id: self.row.cursor_id,
+                    plan: self.row.plan,
+                    rowid: self.row.rowid,
+                    special: self.row.special,
+                    expression: self.row.expression.as_deref_mut(),
+                    sorted: self.row.sorted,
+                    content: self.row.content,
+                    cache: self.row.cache,
+                },
+            );
+            context.auxiliary =
+                Some(ActiveAuxiliary::Registered(id, auxiliary.user_data.as_deref()));
+            auxiliary.implementation.call(&mut context, sql, args);
+            Ok(())
+        }) {
+            report_error(sql, error);
+        }
     }
 
     pub fn column<'rank, 'values>(
@@ -1610,16 +1673,10 @@ fn next_column(
     Ok(None)
 }
 
-impl Fts5ExtensionApi for Fts5CursorCallbacks<'_, '_, '_, '_> {
+impl Fts5ExtensionApi for Fts5CursorCallbacks<'_, '_, '_> {
     fn user_data(&self) -> Option<&Fts5UserData> {
-        match *self.auxiliary.as_ref()? {
-            ActiveAuxiliary::Registered(id) => self
-                .table
-                .registry
-                .auxiliaries
-                .get(id.0)
-                .and_then(|(_, auxiliary)| auxiliary.user_data.as_deref()),
-            ActiveAuxiliary::QueryPhrase(data) => data,
+        match self.auxiliary.as_ref()? {
+            ActiveAuxiliary::Registered(_, data) | ActiveAuxiliary::QueryPhrase(data) => *data,
         }
     }
 
@@ -1739,7 +1796,7 @@ impl Fts5ExtensionApi for Fts5CursorCallbacks<'_, '_, '_, '_> {
                 .map(|expr| (id, expr))
         });
         let cursor = match expr {
-            Ok((id, ref expr)) => Fts5ExprCursor::new(expr).map(|cursor| (id, cursor)),
+            Ok((id, expr)) => Fts5ExprCursor::new(Arc::new(expr)).map(|cursor| (id, cursor)),
             Err(error) => Err(error),
         };
         let mut state = Fts5CursorState {
@@ -1948,11 +2005,11 @@ pub fn sqlite3_fts5_table_from_csrid<T: Fts5CursorDirectory>(
     cursors.table_for_cursor(cursor_id)
 }
 
-pub fn fts5_api_callback<'a, 'table: 'a, 'row, 'expr: 'row>(
+pub fn fts5_api_callback<'a, 'table: 'a, 'row>(
     id: Fts5AuxiliaryId,
     sql: &mut dyn FunctionContext,
     args: &[FunctionValue<'_>],
-    resolve: impl FnOnce(i64) -> Option<Fts5CursorCallbacks<'a, 'table, 'row, 'expr>>,
+    resolve: impl FnOnce(i64) -> Option<Fts5CursorCallbacks<'a, 'table, 'row>>,
     clear_table_error: impl FnOnce(),
 ) {
     let cursor_id = args.first().map_or(0, |value| value.int_value());
@@ -2759,7 +2816,7 @@ mod tests {
         let mut host = CallbackHost::default();
         let (mut storage, mut config_state) = callback_storage(&mut host);
         let expr = term_expr(&storage.config);
-        let mut cursor = Fts5ExprCursor::new(&expr).unwrap();
+        let mut cursor = Fts5ExprCursor::new(Arc::new(expr)).unwrap();
         let mut table = Fts5CallbackTable {
             table: &mut storage,
             state: &mut config_state,
@@ -2865,7 +2922,7 @@ mod tests {
             let events = host.events.clone();
             let (mut storage, mut config_state) = callback_storage(&mut host);
             let expr = term_expr(&storage.config);
-            let mut expression = Fts5ExprCursor::new(&expr).unwrap();
+            let mut expression = Fts5ExprCursor::new(Arc::new(expr)).unwrap();
             let mut table = Fts5CallbackTable {
                 table: &mut storage,
                 state: &mut config_state,
@@ -2973,7 +3030,7 @@ mod tests {
         let events = host.events.clone();
         let (mut storage, mut config_state) = callback_storage(&mut host);
         let expr = term_expr(&storage.config);
-        let mut expression = Fts5ExprCursor::new(&expr).unwrap();
+        let mut expression = Fts5ExprCursor::new(Arc::new(expr)).unwrap();
         let mut table = Fts5CallbackTable {
             table: &mut storage,
             state: &mut config_state,
@@ -3165,7 +3222,7 @@ mod tests {
         let mut host = CallbackHost::default();
         let (mut storage, mut state) = callback_storage(&mut host);
         let expr = term_expr(&storage.config);
-        let mut cursor = Fts5ExprCursor::new(&expr).unwrap();
+        let mut cursor = Fts5ExprCursor::new(Arc::new(expr)).unwrap();
         let sorted = Fts5SortedPoslists::new(&[1, 8, 2], 1, Fts5Detail::Full).unwrap();
         let mut table = Fts5CallbackTable {
             table: &mut storage,

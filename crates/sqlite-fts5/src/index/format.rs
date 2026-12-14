@@ -694,18 +694,18 @@ pub struct Fts5IterOutput {
 }
 
 pub type Fts5SetOutputs<TokenData> =
-    fn(&mut Fts5Iter<'_, TokenData>, segment: usize) -> DbResult<()>;
+    fn(&mut Fts5Iter<TokenData>, segment: usize) -> DbResult<()>;
 
 /// Re-export the tokendata forward declarations from their definition owner.
 pub use super::query::{Fts5TokenDataIter, Fts5TokenDataMap};
 
 /// `TokenData` is the sidecar defined by the tokendata query implementation
 /// (its C declarations are here but the definitions are outside this range).
-pub struct Fts5Iter<'columns, TokenData = ()> {
+pub struct Fts5Iter<TokenData = ()> {
     pub output: Option<Fts5IterOutput>,
     pub token_data: Option<Box<TokenData>>,
     pub poslist: Fts5Buffer,
-    pub columns: Option<&'columns Fts5Colset>,
+    pub columns: Option<Fts5Colset>,
     pub set_outputs: Option<Fts5SetOutputs<TokenData>>,
     pub reverse: bool,
     pub skip_empty: bool,
@@ -714,8 +714,8 @@ pub struct Fts5Iter<'columns, TokenData = ()> {
     pub segments: Vec<Fts5SegIter>,
 }
 
-impl<'columns, TokenData> Fts5Iter<'columns, TokenData> {
-    pub fn new(segment_count: usize, columns: Option<&'columns Fts5Colset>) -> DbResult<Self> {
+impl<TokenData> Fts5Iter<TokenData> {
+    pub fn new(segment_count: usize, columns: Option<&Fts5Colset>) -> DbResult<Self> {
         let capacity = segment_count
             .max(2)
             .checked_next_power_of_two()
@@ -726,6 +726,14 @@ impl<'columns, TokenData> Fts5Iter<'columns, TokenData> {
         reserve(&mut segments, capacity)?;
         first.resize(capacity, Fts5CResult::default());
         segments.resize_with(capacity, Fts5SegIter::default);
+        let columns = columns
+            .map(|set| {
+                let mut columns = Vec::new();
+                reserve(&mut columns, set.columns.len())?;
+                columns.extend_from_slice(&set.columns);
+                Ok::<_, DbError>(Fts5Colset { columns })
+            })
+            .transpose()?;
         Ok(Self {
             output: None,
             token_data: None,

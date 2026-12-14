@@ -348,7 +348,7 @@ pub type Fts5IntegrityQuery = fn(
     &Fts5Config,
     &[u8],
     Fts5IndexQueryFlags,
-) -> DbResult<Fts5Iter<'static>>;
+) -> DbResult<Fts5Iter>;
 
 struct TermCheck {
     query: Fts5IntegrityQuery,
@@ -480,7 +480,7 @@ fn integrity_check(
     for segment in structure.levels.iter().flat_map(|level| &level.segments) {
         fts5_index_integrity_check_segment(index, host, config, segment, debug.is_some())?;
     }
-    let mut iter: Fts5Iter<'_> = fts5_multi_iter_new(
+    let mut iter: Fts5Iter = fts5_multi_iter_new(
         index,
         host,
         config,

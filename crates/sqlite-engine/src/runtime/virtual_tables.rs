@@ -1,5 +1,6 @@
 //! Connection-local virtual-table registration and callback dispatch.
 
+mod fts5;
 mod rtree;
 pub(super) use rtree::NodeBlob;
 
@@ -203,7 +204,10 @@ impl ConnectionRuntime {
             super::super::report(&error);
             return Err(error);
         }
-        let statement = SqlHost::prepare(self, sql, flags)?;
+        let statement = self
+            .prepare_v3(Some(sql), -1, flags.0)
+            .map_err(|error| error.error)?
+            .statement;
         if let Some(id) = statement {
             let i = self.slot(id).expect("prepared statement has a slot");
             self.statements[i].vtab_internal = true;
@@ -212,6 +216,13 @@ impl ConnectionRuntime {
     }
 
     pub(super) fn install_runtime_modules(&mut self) -> DbResult<()> {
+        if let Some(registry) = &self.db.fts5 {
+            vtab::sqlite3_vtab_create_module(
+                self,
+                b"fts5",
+                Some(fts5::registration(registry.runtime_registry())),
+            )?;
+        }
         for name in [b"rtree".as_slice(), b"rtree_i32"] {
             if let Some(module) = self.lifecycle.rtree_module(name) {
                 vtab::sqlite3_vtab_create_module(self, name, Some(rtree::registration(module)))?;

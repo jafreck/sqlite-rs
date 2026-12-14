@@ -704,10 +704,10 @@ impl Fts5ExprOrder {
 /// Node-level first/next dispatch belongs to the expression evaluator.
 /// `from`, when present, is an inclusive seek in the cursor's iteration order.
 pub trait Fts5ExprIteration {
-    fn first(&mut self, cursor: &mut Fts5ExprCursor<'_>, node: Fts5ExprNodeId) -> DbResult<()>;
+    fn first(&mut self, cursor: &mut Fts5ExprCursor, node: Fts5ExprNodeId) -> DbResult<()>;
     fn next(
         &mut self,
-        cursor: &mut Fts5ExprCursor<'_>,
+        cursor: &mut Fts5ExprCursor,
         node: Fts5ExprNodeId,
         from: Option<i64>,
     ) -> DbResult<()>;
@@ -720,12 +720,12 @@ pub struct Fts5ExprIndex<'a> {
     pub encoding: Encoding,
 }
 
-struct PhraseState<'expr> {
+struct PhraseState {
     poslist: Fts5Buffer,
     poslist_len: usize,
     collist: Fts5Buffer,
     // Each term has one iterator slot for its primary token, then its synonyms.
-    iters: Vec<Vec<Option<Fts5QueryIter<'expr>>>>,
+    iters: Vec<Vec<Option<Fts5QueryIter>>>,
 }
 
 #[derive(Clone, Default)]
@@ -734,11 +734,11 @@ struct NodeState {
     matched: Option<bool>,
 }
 
-pub struct Fts5ExprCursor<'expr> {
-    expr: &'expr Fts5Expr,
+pub struct Fts5ExprCursor {
+    expr: std::sync::Arc<Fts5Expr>,
     order: Fts5ExprOrder,
     nodes: Vec<NodeState>,
-    phrases: Vec<PhraseState<'expr>>,
+    phrases: Vec<PhraseState>,
 }
 
 #[derive(Debug, Default)]
@@ -756,8 +756,8 @@ pub struct Fts5ExprInstance {
     pub offset: i32,
 }
 
-impl<'expr> Fts5ExprCursor<'expr> {
-    pub fn new(expr: &'expr Fts5Expr) -> DbResult<Self> {
+impl Fts5ExprCursor {
+    pub fn new(expr: std::sync::Arc<Fts5Expr>) -> DbResult<Self> {
         let mut nodes = Vec::new();
         nodes.try_reserve_exact(expr.nodes.len())?;
         nodes.resize(expr.nodes.len(), NodeState::default());
@@ -788,8 +788,12 @@ impl<'expr> Fts5ExprCursor<'expr> {
         })
     }
 
-    pub fn expression(&self) -> &'expr Fts5Expr {
-        self.expr
+    pub fn expression(&self) -> &Fts5Expr {
+        &self.expr
+    }
+
+    pub(super) fn shared_expression(&self) -> std::sync::Arc<Fts5Expr> {
+        self.expr.clone()
     }
 
     pub fn order(&self) -> Fts5ExprOrder {
@@ -829,7 +833,7 @@ impl<'expr> Fts5ExprCursor<'expr> {
         &mut self,
         phrase: usize,
         term: usize,
-    ) -> &mut [Option<Fts5QueryIter<'expr>>] {
+    ) -> &mut [Option<Fts5QueryIter>] {
         &mut self.phrases[phrase].iters[term]
     }
 
@@ -1039,7 +1043,7 @@ impl<'expr> Fts5ExprCursor<'expr> {
     }
 
     fn clear_subtree_poslists(&mut self, node: Fts5ExprNodeId) {
-        match self.expr.node(node) {
+        match self.shared_expression().node(node) {
             Fts5ExprNode::Near {
                 access: Fts5ExprAccess::Eof,
                 ..
@@ -1059,7 +1063,7 @@ impl<'expr> Fts5ExprCursor<'expr> {
 
     fn check_node_poslists(&mut self, node: Fts5ExprNodeId, rowid: i64) -> bool {
         self.set_node_match(node, Fts5ExprMatch::Match(rowid));
-        let matched = match self.expr.node(node) {
+        let matched = match self.shared_expression().node(node) {
             Fts5ExprNode::Near { phrases, .. } => self.phrases[phrases.start].poslist_len != 0,
             Fts5ExprNode::Boolean {
                 op: Fts5ExprOperator::And,
@@ -1184,6 +1188,7 @@ pub fn sqlite3_fts5_expr_init() -> DbResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use super::*;
     use crate::index::format::{Fts5IterOutput, Fts5PoslistSource};
     use crate::spine::{Fts5Column, Fts5TokenCallback};
@@ -1447,7 +1452,7 @@ mod tests {
     }
 
     impl Fts5ExprIteration for Rows<'_> {
-        fn first(&mut self, cursor: &mut Fts5ExprCursor<'_>, node: Fts5ExprNodeId) -> DbResult<()> {
+        fn first(&mut self, cursor: &mut Fts5ExprCursor, node: Fts5ExprNodeId) -> DbResult<()> {
             self.position = 0;
             cursor.set_node_match(
                 node,
@@ -1458,7 +1463,7 @@ mod tests {
 
         fn next(
             &mut self,
-            cursor: &mut Fts5ExprCursor<'_>,
+            cursor: &mut Fts5ExprCursor,
             node: Fts5ExprNodeId,
             from: Option<i64>,
         ) -> DbResult<()> {
@@ -1493,7 +1498,7 @@ mod tests {
         use Fts5ExprMatch::{Candidate, Match};
         let config = config(Fts5Detail::Full);
         let expr = Fts5Expr::parse_finished(leaf(b"test", config.detail), &config).unwrap();
-        let mut cursor = Fts5ExprCursor::new(&expr).unwrap();
+        let mut cursor = Fts5ExprCursor::new(Arc::new(expr)).unwrap();
         let range = [
             Match(i64::MIN),
             Candidate(-1),
@@ -1544,8 +1549,8 @@ mod tests {
             .unwrap();
         let root = Fts5ParseNode::combine(Fts5ExprOperator::Or, and, leaf(b"three", config.detail))
             .unwrap();
-        let expr = Fts5Expr::parse_finished(root, &config).unwrap();
-        let mut cursor = Fts5ExprCursor::new(&expr).unwrap();
+        let expr = Arc::new(Fts5Expr::parse_finished(root, &config).unwrap());
+        let mut cursor = Fts5ExprCursor::new(Arc::clone(&expr)).unwrap();
         let rowid = 9;
         cursor.set_node_match(expr.root(), Fts5ExprMatch::Match(rowid));
         for (phrase, id) in expr.phrases.iter().map(|(id, _)| *id).enumerate() {
@@ -1607,8 +1612,8 @@ mod tests {
             Fts5ExprPhrase::parse_term(None, script.text, false, false, None, &script).unwrap();
         let root = Fts5ParseNode::near(Fts5ExprNearset::new(phrase).unwrap(), config.detail, false)
             .unwrap();
-        let expr = Fts5Expr::parse_finished(root, &config).unwrap();
-        let mut cursor = Fts5ExprCursor::new(&expr).unwrap();
+        let expr = Arc::new(Fts5Expr::parse_finished(root, &config).unwrap());
+        let mut cursor = Fts5ExprCursor::new(Arc::clone(&expr)).unwrap();
         cursor.set_node_match(expr.root(), Fts5ExprMatch::Match(9));
         cursor.set_poslist(0, &[2]).unwrap();
         for (slot, rowid, bytes) in [(0, 9, &[2, 2][..]), (1, 10, &[8]), (2, 9, &[3])] {
@@ -1714,8 +1719,8 @@ mod tests {
             Fts5ExprPhrase::parse_term(None, query.text, true, true, None, &query).unwrap();
         let root = Fts5ParseNode::near(Fts5ExprNearset::new(phrase).unwrap(), config.detail, false)
             .unwrap();
-        let expr = Fts5Expr::parse_finished(root, &config).unwrap();
-        let mut cursor = Fts5ExprCursor::new(&expr).unwrap();
+        let expr = Arc::new(Fts5Expr::parse_finished(root, &config).unwrap());
+        let mut cursor = Fts5ExprCursor::new(Arc::clone(&expr)).unwrap();
         cursor.term_iters(0, 0)[0] = Some(Fts5QueryIter::new(1, None).unwrap());
         let rowid = i64::MIN + 9;
         cursor.set_node_match(expr.root(), Fts5ExprMatch::Match(rowid));

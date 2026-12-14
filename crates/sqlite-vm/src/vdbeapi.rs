@@ -6,8 +6,9 @@ use std::{any::Any, cell::OnceCell, mem};
 use core::malloc::ConnectionMemory;
 use core::printf::{sqlite3_str_reset, AccumulatorAllocator};
 use core::sqliteint::{
-    ChangeOp, ConnectionId, DbError, DbResult, Encoding, FuncDestructor, FunctionContext, KeyInfo,
-    PreUpdate, PreUpdateValues, ResultCode, StatementId, StrAccum, Value, SQLITE_UTF16NATIVE,
+    ChangeOp, ConnectionId, DbError, DbResult, Encoding, FuncDestructor, FunctionContext,
+    FunctionValue, KeyInfo, PreUpdate, PreUpdateValues, ResultCode, StatementId, StrAccum, Value,
+    SQLITE_UTF16NATIVE,
 };
 use core::util::{strlen30, vlist_name_to_num, vlist_num_to_name};
 use core::vdbemem::{ByteLength, ByteSource, Mem, ValueRef};
@@ -1280,6 +1281,18 @@ impl Statement {
     fn column_mem(&mut self, index: i32) -> DbResult<&mut Mem<'static>> {
         self.row_mut()
             .and_then(|row| row.get_mut(index as usize))
+            .ok_or_else(|| range("column index out of range"))
+    }
+
+    /// Borrow the live result cell without converting it or changing its flags.
+    pub fn borrow_column_value(&self, index: usize) -> DbResult<FunctionValue<'_>> {
+        let row = match &self.listing {
+            Some(listing) if listing.on_row => Some(listing.cells.as_slice()),
+            Some(_) => None,
+            None => self.code.vm.current_row(),
+        };
+        row.and_then(|row| row.get(index))
+            .map(Mem::callback_value)
             .ok_or_else(|| range("column index out of range"))
     }
 

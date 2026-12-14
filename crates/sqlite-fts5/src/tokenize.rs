@@ -636,13 +636,24 @@ pub fn tokenizer_pattern(
     registration: &Fts5LegacyTokenizerRegistration,
     args: &[&[u8]],
 ) -> DbResult<Fts5Pattern> {
-    match registration
-        .user_data
-        .as_deref()
-        .and_then(|data| data.downcast_ref::<BuiltinTokenizer>())
-    {
-        Some(BuiltinTokenizer::Trigram) => Ok(TrigramTokenizer::new(args)?.pattern()),
-        _ => Ok(Fts5Pattern::None),
+    pattern_for_tokenizer(is_trigram_tokenizer(registration), args)
+}
+
+pub(super) fn is_trigram_tokenizer(registration: &Fts5LegacyTokenizerRegistration) -> bool {
+    matches!(
+        registration
+            .user_data
+            .as_deref()
+            .and_then(|data| data.downcast_ref::<BuiltinTokenizer>()),
+        Some(BuiltinTokenizer::Trigram)
+    )
+}
+
+pub(super) fn pattern_for_tokenizer(trigram: bool, args: &[&[u8]]) -> DbResult<Fts5Pattern> {
+    if trigram {
+        Ok(TrigramTokenizer::new(args)?.pattern())
+    } else {
+        Ok(Fts5Pattern::None)
     }
 }
 

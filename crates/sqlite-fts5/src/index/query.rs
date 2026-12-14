@@ -942,7 +942,7 @@ fn fts5_visit_entries(
     let key = options
         .term
         .ok_or_else(|| misuse("FTS5 entry visit requires a term"))?;
-    let mut iter: Fts5Iter<'_> = fts5_multi_iter_new(index, host, config, structure, options)?;
+    let mut iter: Fts5Iter = fts5_multi_iter_new(index, host, config, structure, options)?;
     let mut previous = Fts5Buffer::default();
     while !fts5_multi_iter_eof(index, &iter) {
         let term = fts5_multi_iter_term(&iter);
@@ -969,7 +969,7 @@ fn setup_prefix_iter<'a, T>(
     key: &mut [u8],
     prefix_index: usize,
     options: Fts5QueryOptions<'a>,
-) -> DbResult<(Fts5Iter<'a, T>, Option<TokendataSetupCtx>)> {
+) -> DbResult<(Fts5Iter<T>, Option<TokendataSetupCtx>)> {
     let inst_token = prefix_index == 0
         && config.detail == Fts5Detail::Full
         && (config.settings.inst_token || options.inst_token_query);
@@ -1030,21 +1030,21 @@ impl Fts5TokenDataMap {
     }
 }
 
-struct TokenIter<'a> {
+struct TokenIter {
     term: Fts5Buffer,
-    iter: Fts5Iter<'a>,
+    iter: Fts5Iter,
 }
 
 #[derive(Default)]
-pub struct Fts5TokenDataIter<'a> {
+pub struct Fts5TokenDataIter {
     map: Vec<Fts5TokenDataMap>,
     terms: Fts5Buffer,
-    iterators: Vec<TokenIter<'a>>,
+    iterators: Vec<TokenIter>,
 }
 
-pub type Fts5QueryIter<'a> = Fts5Iter<'a, Fts5TokenDataIter<'a>>;
+pub type Fts5QueryIter = Fts5Iter<Fts5TokenDataIter>;
 
-impl Fts5TokenDataIter<'_> {
+impl Fts5TokenDataIter {
     fn append_map(
         &mut self,
         token: usize,
@@ -1162,7 +1162,7 @@ impl TokendataSetupCtx {
         Ok(())
     }
 
-    fn finish<'a>(self) -> DbResult<Box<Fts5TokenDataIter<'a>>> {
+    fn finish(self) -> DbResult<Box<Fts5TokenDataIter>> {
         let mut data = Fts5TokenDataIter {
             map: self.map,
             terms: self.terms,
@@ -1182,14 +1182,14 @@ fn fts5_seg_iter_set_eof(seg: &mut Fts5SegIter) {
     seg.leaf = None;
 }
 
-fn fts5_setup_tokendata_iter<'a>(
+fn fts5_setup_tokendata_iter(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
     structure: &Fts5Structure,
     key: &[u8],
-    columns: Option<&'a Fts5Colset>,
-) -> DbResult<Fts5QueryIter<'a>> {
+    columns: Option<&Fts5Colset>,
+) -> DbResult<Fts5QueryIter> {
     let mut data = Fts5TokenDataIter::default();
     let mut seek = Fts5Buffer::default();
     loop {
@@ -1297,7 +1297,7 @@ fn fts5_setup_tokendata_iter<'a>(
 
 fn fts5_iter_set_outputs_tokendata(
     detail: Fts5Detail,
-    iter: &mut Fts5QueryIter<'_>,
+    iter: &mut Fts5QueryIter,
 ) -> DbResult<()> {
     iter.output = None;
     iter.poslist.zero::<BufferOps>();
@@ -1364,7 +1364,7 @@ fn fts5_tokendata_iter_next(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &mut Fts5QueryIter<'_>,
+    iter: &mut Fts5QueryIter,
     from: Option<i64>,
 ) -> DbResult<()> {
     let Some(rowid) = iter.output.as_ref().map(|output| output.rowid) else {
@@ -1445,7 +1445,7 @@ fn exact_iter<'a, T>(
     structure: &Fts5Structure,
     key: &[u8],
     options: Fts5QueryOptions<'a>,
-) -> DbResult<Fts5Iter<'a, T>> {
+) -> DbResult<Fts5Iter<T>> {
     fts5_multi_iter_new(
         index,
         host,
@@ -1467,7 +1467,7 @@ pub fn sqlite3_fts5_index_query<'a>(
     encoding: Encoding,
     token: &[u8],
     options: Fts5QueryOptions<'a>,
-) -> DbResult<Fts5QueryIter<'a>> {
+) -> DbResult<Fts5QueryIter> {
     let result = (|| {
         if options.flags.contains(FTS5INDEX_QUERY_SCAN) && options.flags != FTS5INDEX_QUERY_SCAN {
             return Err(misuse(
@@ -1520,7 +1520,7 @@ pub fn fts5_query_for_integrity_check(
     config: &Fts5Config,
     token: &[u8],
     flags: Fts5IndexQueryFlags,
-) -> DbResult<Fts5Iter<'static>> {
+) -> DbResult<Fts5Iter> {
     let snapshot = index.structure_ref().ok_or_else(corrupt)?;
     let options = Fts5QueryOptions {
         flags: flags | FTS5INDEX_QUERY_NOTOKENDATA,
@@ -1549,7 +1549,7 @@ pub fn fts5_query_for_integrity_check(
 }
 
 pub fn sqlite3_fts5_iter_posting<'row>(
-    iter: &'row Fts5QueryIter<'_>,
+    iter: &'row Fts5QueryIter,
 ) -> DbResult<Fts5IndexIter<'row>> {
     iter.posting()
 }
@@ -1558,7 +1558,7 @@ pub fn sqlite3_fts5_iter_next(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &mut Fts5QueryIter<'_>,
+    iter: &mut Fts5QueryIter,
 ) -> DbResult<()> {
     let result = if iter.segments.is_empty() {
         fts5_tokendata_iter_next(index, host, config, iter, None)
@@ -1572,7 +1572,7 @@ pub fn sqlite3_fts5_iter_next_from(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &mut Fts5QueryIter<'_>,
+    iter: &mut Fts5QueryIter,
     rowid: i64,
 ) -> DbResult<()> {
     let result = if iter.segments.is_empty() {
@@ -1587,7 +1587,7 @@ pub fn sqlite3_fts5_iter_next_scan(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &Fts5Config,
-    iter: &mut Fts5QueryIter<'_>,
+    iter: &mut Fts5QueryIter,
 ) -> DbResult<()> {
     if iter.segments.is_empty() {
         return Err(misuse("FTS5 tokendata iterator cannot scan raw terms"));
@@ -1603,20 +1603,20 @@ pub fn sqlite3_fts5_iter_next_scan(
     finish(index, result)
 }
 
-pub fn sqlite3_fts5_iter_term<'a>(iter: &'a Fts5QueryIter<'_>) -> Option<&'a [u8]> {
+pub fn sqlite3_fts5_iter_term(iter: &Fts5QueryIter) -> Option<&[u8]> {
     if iter.segments.is_empty() {
         return None;
     }
     fts5_multi_iter_term(iter).get(1..)
 }
 
-fn fts5_setup_prefix_iter_tokendata<'a>(
+fn fts5_setup_prefix_iter_tokendata(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
     config: &mut Fts5Config,
     encoding: Encoding,
     token: &[u8],
-) -> DbResult<Box<Fts5TokenDataIter<'a>>> {
+) -> DbResult<Box<Fts5TokenDataIter>> {
     let key = term_key(0, token)?;
     let mut data = TokendataSetupCtx::default();
     let structure = index.read_structure(host, config, encoding)?;
@@ -1650,7 +1650,7 @@ pub fn sqlite3_fts5_iter_token<'row>(
     host: &mut dyn SqlHost,
     config: &mut Fts5Config,
     encoding: Encoding,
-    iter: &'row mut Fts5QueryIter<'_>,
+    iter: &'row mut Fts5QueryIter,
     prefix: Option<&[u8]>,
     location: Fts5TokenLocation,
 ) -> DbResult<Option<&'row [u8]>> {
@@ -1667,7 +1667,7 @@ pub fn sqlite3_fts5_iter_token<'row>(
     )
 }
 
-pub fn sqlite3_fts5_index_iter_clear_tokendata(iter: &mut Fts5QueryIter<'_>, detail: Fts5Detail) {
+pub fn sqlite3_fts5_index_iter_clear_tokendata(iter: &mut Fts5QueryIter, detail: Fts5Detail) {
     if iter.segments.is_empty() || detail != Fts5Detail::Full {
         if let Some(data) = &mut iter.token_data {
             data.map.clear();
@@ -1676,7 +1676,7 @@ pub fn sqlite3_fts5_index_iter_clear_tokendata(iter: &mut Fts5QueryIter<'_>, det
 }
 
 pub fn sqlite3_fts5_index_iter_write_tokendata(
-    iter: &mut Fts5QueryIter<'_>,
+    iter: &mut Fts5QueryIter,
     detail: Fts5Detail,
     token: &[u8],
     rowid: i64,
@@ -1711,7 +1711,7 @@ pub fn sqlite3_fts5_index_iter_write_tokendata(
 pub fn sqlite3_fts5_iter_close(
     index: &mut Fts5Index,
     host: &mut dyn SqlHost,
-    iter: Fts5QueryIter<'_>,
+    iter: Fts5QueryIter,
 ) -> DbResult<()> {
     drop(iter);
     sqlite3_fts5_index_close_reader(index, host);

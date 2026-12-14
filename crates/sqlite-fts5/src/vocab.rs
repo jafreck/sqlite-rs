@@ -358,7 +358,7 @@ struct Counts {
 }
 
 struct Scan {
-    iter: Fts5QueryIter<'static>,
+    iter: Fts5QueryIter,
     structure: Fts5StructureRef,
 }
 
@@ -1457,7 +1457,7 @@ mod tests {
                             )
                         },
                     )?;
-                    let mut cursor = Fts5ExprCursor::new(&expr)?;
+                    let mut cursor = Fts5ExprCursor::new(Arc::new(expr))?;
                     cursor.first(
                         &mut Fts5ExprIndex {
                             index,

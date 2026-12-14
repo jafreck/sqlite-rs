@@ -585,6 +585,71 @@ fn rtree_query_callback_filters_native_sql_and_preserves_its_error() {
 }
 
 #[test]
+fn fts5_indexes_and_reconnects_native_sql_documents() {
+    use crate::prepare::PrepareHost;
+
+    let mut runtime = memory();
+    runtime.exec(Some(b"CREATE VIRTUAL TABLE docs USING fts5(title, body)"), None).unwrap();
+    runtime.exec(Some(b"INSERT INTO docs VALUES ('rust', 'safe systems programming language'), \
+                         ('sqlite', 'embedded sql database engine')"), None).unwrap();
+    runtime.reset_schema(None).unwrap();
+    let query = b"SELECT title FROM docs WHERE docs MATCH 'embedded AND engine'";
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let captured = Arc::clone(&seen);
+    super::super::sqlite3_trace_v2(
+        &mut runtime.db,
+        1, // SQLITE_TRACE_STMT
+        Some(Arc::new(move |event| {
+            if matches!(event, TraceEvent::Statement { text, .. } if text == query) {
+                captured.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })),
+    );
+    let mut titles = Vec::new();
+    runtime
+        .exec(Some(query), Some(&mut |_, _, values| {
+            titles.push(values.unwrap()[0].clone().unwrap());
+            false
+        }))
+        .unwrap();
+    assert_eq!(titles, [b"sqlite".to_vec()]);
+    assert!(seen.load(std::sync::atomic::Ordering::Relaxed));
+    runtime.exec(Some(b"DROP TABLE docs"), None).unwrap();
+    assert_eq!(runtime.close(), ResultCode::OK);
+    assert!(runtime.is_closed());
+}
+
+#[test]
+fn fts5_rolls_back_indexed_terms_and_orders_ranked_matches() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE VIRTUAL TABLE docs USING fts5(body);
+                   INSERT INTO docs VALUES ('target target'), ('target other');
+                   BEGIN;
+                   SAVEPOINT edit;
+                   UPDATE docs SET body='different' WHERE rowid=1;
+                   ROLLBACK TO edit;
+                   RELEASE edit;
+                   COMMIT;"),
+            None,
+        )
+        .unwrap();
+    let mut rowids = Vec::new();
+    runtime
+        .exec(
+            Some(b"SELECT rowid FROM docs WHERE docs MATCH 'target' ORDER BY rank"),
+            Some(&mut |_, _, values| {
+                rowids.push(values.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(rowids, [b"1".to_vec(), b"2".to_vec()]);
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
 fn rtree_reconnects_from_the_catalog_and_drops_its_shadows() {
     use crate::prepare::PrepareHost;
     let mut runtime = memory();

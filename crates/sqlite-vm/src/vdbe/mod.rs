@@ -557,6 +557,13 @@ impl VmState {
         &self.bindings
     }
 
+    pub(crate) fn current_row(&self) -> Option<&[Mem<'static>]> {
+        let Status::Yielded { range, .. } = &self.status else {
+            return None;
+        };
+        Some(&self.frame.registers[range.clone()])
+    }
+
     /// Borrow the live result registers while execution is paused on a row.
     pub(crate) fn current_row_mut(&mut self) -> Option<&mut [Mem<'static>]> {
         let Status::Yielded { range, .. } = &self.status else {

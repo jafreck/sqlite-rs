@@ -18,6 +18,7 @@ use super::{
 };
 use crate::legacy::{copy_bytes, out_of_memory, sqlite3_exec, ExecCallback, ExecHost};
 use crate::prepare::{self, PrepareError, Prepared};
+use crate::vdbeblob;
 use catalog::Catalog;
 use core::mutex::MutexHandle;
 use core::printf::ErrorOffset;
@@ -135,6 +136,7 @@ pub struct ConnectionRuntime {
     execution_depth: u32,
     prepare_admission_error: Option<DbError>,
     vtabs: RuntimeVtabs,
+    sql_blobs: blob::SqlBlobs,
     transient_locks: BtreeLocks,
     transient_trees: Vec<Btree>,
 }
@@ -160,6 +162,7 @@ impl ConnectionRuntime {
                 execution_depth: 0,
                 prepare_admission_error: None,
                 vtabs: RuntimeVtabs::default(),
+                sql_blobs: blob::SqlBlobs::default(),
                 transient_locks: BtreeLocks::default(),
                 transient_trees: Vec::new(),
             }),
@@ -759,6 +762,9 @@ impl ExecHost for ConnectionRuntime {
 
 impl SqlHost for ConnectionRuntime {
     fn prepare(&mut self, sql: &[u8], flags: PrepareFlags) -> DbResult<Option<StatementId>> {
+        if self.vtabs.callback_depth != 0 {
+            return self.prepare_virtual_table_sql(sql, flags);
+        }
         self.prepare_v3(Some(sql), -1, flags.0)
             .map(|p| p.statement)
             .map_err(|e| e.error)
@@ -803,6 +809,14 @@ impl SqlHost for ConnectionRuntime {
             .ok_or_else(invalid_column)
     }
 
+    fn column_value(
+        &self,
+        id: StatementId,
+        column: usize,
+    ) -> DbResult<core::sqliteint::FunctionValue<'_>> {
+        self.statement(id)?.borrow_column_value(column)
+    }
+
     fn column_blob(&mut self, id: StatementId, column: usize) -> DbResult<Option<&[u8]>> {
         self.column_bytes(id, column, true)
     }
@@ -835,25 +849,38 @@ impl SqlHost for ConnectionRuntime {
         self.db.last_rowid = rowid;
     }
 
-    fn blob_open(&mut self, _: &[u8], _: &[u8], _: &[u8], _: i64, _: BlobMode) -> DbResult<BlobId> {
-        Err(unsupported(
-            "incremental BLOBs require the engine BLOB host",
-        ))
+    fn blob_open(
+        &mut self,
+        db: &[u8],
+        table: &[u8],
+        column: &[u8],
+        rowid: i64,
+        mode: BlobMode,
+    ) -> DbResult<BlobId> {
+        self.open_sql_blob(db, table, column, rowid, mode)
     }
-    fn blob_reopen(&mut self, _: BlobId, _: i64) -> DbResult<()> {
-        Err(invalid_blob())
+    fn blob_reopen(&mut self, id: BlobId, rowid: i64) -> DbResult<()> {
+        self.with_sql_blob(id, |runtime, blob| {
+            vdbeblob::sqlite3_blob_reopen(runtime, blob.as_mut(), rowid)
+        })
     }
-    fn blob_size(&self, _: BlobId) -> DbResult<usize> {
-        Err(invalid_blob())
+    fn blob_size(&self, id: BlobId) -> DbResult<usize> {
+        self.sql_blob_size(id)
     }
-    fn blob_read(&mut self, _: BlobId, _: usize, _: &mut [u8]) -> DbResult<()> {
-        Err(invalid_blob())
+    fn blob_read(&mut self, id: BlobId, offset: usize, output: &mut [u8]) -> DbResult<()> {
+        let (offset, count) = blob::io_range(offset, output.len())?;
+        self.with_sql_blob(id, |runtime, blob| {
+            vdbeblob::sqlite3_blob_read(runtime, blob.as_mut(), output, count, offset)
+        })
     }
-    fn blob_write(&mut self, _: BlobId, _: usize, _: &[u8]) -> DbResult<()> {
-        Err(invalid_blob())
+    fn blob_write(&mut self, id: BlobId, offset: usize, input: &[u8]) -> DbResult<()> {
+        let (offset, count) = blob::io_range(offset, input.len())?;
+        self.with_sql_blob(id, |runtime, blob| {
+            vdbeblob::sqlite3_blob_write(runtime, blob.as_mut(), input, count, offset)
+        })
     }
-    fn blob_close(&mut self, _: BlobId) -> DbResult<()> {
-        Err(invalid_blob())
+    fn blob_close(&mut self, id: BlobId) -> DbResult<()> {
+        self.with_sql_blob(id, vdbeblob::sqlite3_blob_close)
     }
 }
 

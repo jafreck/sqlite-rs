@@ -527,7 +527,7 @@ fn trim_segments(
     host: &mut dyn SqlHost,
     config: &Fts5Config,
     inputs: &mut [Fts5StructureSegment],
-    iter: &Fts5Iter<'_>,
+    iter: &Fts5Iter,
 ) -> DbResult<()> {
     let mut buffer = Fts5Buffer::default();
     for (segment, cursor) in inputs.iter_mut().rev().zip(&iter.segments) {
@@ -581,7 +581,7 @@ impl Fts5FlushCtx<'_> {
         &mut self,
         host: &mut dyn SqlHost,
         config: &Fts5Config,
-        iter: &mut Fts5Iter<'_>,
+        iter: &mut Fts5Iter,
         oldest: bool,
         budget: Option<i32>,
     ) -> DbResult<()> {

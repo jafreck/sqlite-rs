@@ -1,8 +1,10 @@
 //! Virtual-table planning, cursors, and updates.
 
+#[cfg(test)]
+use super::callbacks::Fts5Registry;
 use super::callbacks::{
     fts5_api_callback, Fts5AuxiliaryId, Fts5CallbackCache, Fts5CallbackRow, Fts5CallbackStorage,
-    Fts5CallbackTable, Fts5ContentCursor, Fts5CursorCallbacks, Fts5Rank, Fts5Registry,
+    Fts5CallbackTable, Fts5ContentCursor, Fts5CursorCallbacks, Fts5Rank, Fts5RuntimeRegistry,
     Fts5SortedPoslists, FTS5_INSTTOKEN_SUBTYPE,
 };
 use crate::buffer::fts5_mprintf;
@@ -37,6 +39,7 @@ use core::sqliteint::{FuncDestructor, ResolvedCollation};
 use core::util::atoi64;
 use core::vdbemem::{real_same_as_int, real_to_i64, Mem};
 use std::borrow::Cow;
+use std::sync::Arc;
 #[cfg(test)]
 use std::{any::Any, cmp::Ordering};
 
@@ -86,7 +89,7 @@ pub struct Fts5FullTable {
 impl Fts5FullTable {
     pub fn create(
         host: &mut impl Fts5ConnectHost,
-        registry: &Fts5Registry,
+        registry: &Fts5RuntimeRegistry,
         args: &[&[u8]],
         encoding: Encoding,
     ) -> DbResult<Self> {
@@ -95,7 +98,7 @@ impl Fts5FullTable {
 
     pub fn connect(
         host: &mut impl Fts5ConnectHost,
-        registry: &Fts5Registry,
+        registry: &Fts5RuntimeRegistry,
         args: &[&[u8]],
         encoding: Encoding,
     ) -> DbResult<Self> {
@@ -104,7 +107,7 @@ impl Fts5FullTable {
 
     fn init(
         host: &mut impl Fts5ConnectHost,
-        registry: &Fts5Registry,
+        registry: &Fts5RuntimeRegistry,
         args: &[&[u8]],
         encoding: Encoding,
         create: bool,
@@ -154,7 +157,7 @@ impl Fts5FullTable {
     pub fn callbacks<'a>(
         &'a mut self,
         host: &'a mut dyn SqlHost,
-        registry: &'a Fts5Registry,
+        registry: &'a Fts5RuntimeRegistry,
     ) -> Fts5CallbackTable<'a> {
         Fts5CallbackTable {
             table: &mut self.table,
@@ -467,8 +470,8 @@ impl RankSpec {
 
 enum QueryPlan {
     Match {
-        expression: Fts5Expr,
-        rank: RankSpec,
+        expression: Arc<Fts5Expr>,
+        rank: Arc<RankSpec>,
         sorted: bool,
     },
     Special(i64),
@@ -477,8 +480,7 @@ enum QueryPlan {
     },
 }
 
-/// Immutable filter input. The host keeps this in the query frame separately
-/// from the cursor that borrows the expression and owns its live iterators.
+/// Immutable filter input shared with the cursor's live iterators.
 pub struct Fts5Query {
     plan: QueryPlan,
     order: Fts5ExprOrder,
@@ -690,8 +692,8 @@ impl Fts5Query {
         let config = &table.table.config;
         let plan = if let Some(expression) = expression {
             QueryPlan::Match {
-                expression,
-                rank: RankSpec::parse(config, rank)?,
+                expression: Arc::new(expression),
+                rank: Arc::new(RankSpec::parse(config, rank)?),
                 sorted: idx_num & FTS5_BI_ORDER_RANK != 0,
             }
         } else if config.content_table.is_none() {
@@ -879,21 +881,21 @@ impl ResolvedRank {
     }
 }
 
-pub struct Fts5Cursor<'expr> {
+pub struct Fts5Cursor {
     id: i64,
     pub state: Fts5CursorState,
     rowid: Option<i64>,
     special: i64,
     last: i64,
     content: ContentCursor,
-    expression: Option<Fts5ExprCursor<'expr>>,
-    sorter: Option<Fts5Sorter<'expr>>,
-    rank_spec: Option<&'expr RankSpec>,
+    expression: Option<Fts5ExprCursor>,
+    sorter: Option<Fts5Sorter>,
+    rank_spec: Option<Arc<RankSpec>>,
     rank: Option<ResolvedRank>,
     cache: Fts5CallbackCache,
 }
 
-impl<'expr> Fts5Cursor<'expr> {
+impl Fts5Cursor {
     pub fn open<'cursor>(
         table: &mut Fts5CallbackTable<'_>,
         existing: impl IntoIterator<Item = &'cursor mut Fts5CursorState>,
@@ -948,10 +950,7 @@ impl<'expr> Fts5Cursor<'expr> {
     }
 
     /// Reset before replacing the immutable query owned by the host.
-    pub fn release_query<'next>(
-        mut self,
-        table: &mut Fts5CallbackTable<'_>,
-    ) -> DbResult<Fts5Cursor<'next>> {
+    pub fn release_query(mut self, table: &mut Fts5CallbackTable<'_>) -> DbResult<Self> {
         self.reset(table)?;
         Ok(Fts5Cursor {
             cache: std::mem::take(&mut self.cache),
@@ -962,7 +961,7 @@ impl<'expr> Fts5Cursor<'expr> {
     pub fn filter(
         &mut self,
         table: &mut Fts5CallbackTable<'_>,
-        query: &'expr Fts5Query,
+        query: &Fts5Query,
     ) -> DbResult<()> {
         table.table.check_tokenizer_error()?;
         if self.state.plan.is_some() {
@@ -978,7 +977,7 @@ impl<'expr> Fts5Cursor<'expr> {
     fn first(
         &mut self,
         table: &mut Fts5CallbackTable<'_>,
-        query: &'expr Fts5Query,
+        query: &Fts5Query,
     ) -> DbResult<()> {
         self.last = query.last;
         match &query.plan {
@@ -1014,7 +1013,7 @@ impl<'expr> Fts5Cursor<'expr> {
                 rank,
                 sorted,
             } => {
-                self.rank_spec = Some(rank);
+                self.rank_spec = Some(Arc::clone(rank));
                 if *sorted {
                     self.state.plan = Some(Fts5Plan::SortedMatch);
                     self.first_sorted(table, query, expression, rank)?;
@@ -1036,12 +1035,14 @@ impl<'expr> Fts5Cursor<'expr> {
     fn start_match(
         &mut self,
         table: &mut Fts5CallbackTable<'_>,
-        expression: &'expr Fts5Expr,
+        expression: &Arc<Fts5Expr>,
         order: Fts5ExprOrder,
         first: i64,
         inst_token: bool,
     ) -> DbResult<()> {
-        let expr = self.expression.insert(Fts5ExprCursor::new(expression)?);
+        let expr = self
+            .expression
+            .insert(Fts5ExprCursor::new(Arc::clone(expression))?);
         // The current expression port reads the persistent bit for prefix
         // mappings. Limit the query override to opening these iterators.
         let old = table.table.config.settings.inst_token;
@@ -1139,7 +1140,7 @@ impl<'expr> Fts5Cursor<'expr> {
         if is_rank && self.rank.is_none() {
             self.rank = Some(ResolvedRank::resolve(
                 table,
-                self.rank_spec.expect("rank specification"),
+                self.rank_spec.as_deref().expect("rank specification"),
             )?);
         }
         let rank = self.rank.as_ref().filter(|_| is_rank);
@@ -1149,7 +1150,9 @@ impl<'expr> Fts5Cursor<'expr> {
                     table_error(
                         ResultCode::ERROR,
                         b"no such function: %s",
-                        &[Text(Some(&self.rank_spec.expect("rank specification").name))],
+                        &[Text(Some(
+                            &self.rank_spec.as_deref().expect("rank specification").name,
+                        ))],
                     )
                 })
             })
@@ -1186,7 +1189,7 @@ impl<'expr> Fts5Cursor<'expr> {
         &mut self,
         table: &mut Fts5CallbackTable<'_>,
         query: &Fts5Query,
-        expression: &'expr Fts5Expr,
+        expression: &Arc<Fts5Expr>,
         spec: &RankSpec,
     ) -> DbResult<()> {
         let comma = if spec.args.is_empty() {
@@ -1228,7 +1231,7 @@ impl<'expr> Fts5Cursor<'expr> {
             statement,
             table_id,
             source: None,
-            expression,
+            expression: Arc::clone(expression),
             first,
             last,
             inst_token: query.inst_token,
@@ -1239,22 +1242,22 @@ impl<'expr> Fts5Cursor<'expr> {
     }
 }
 
-struct Fts5Sorter<'expr> {
+struct Fts5Sorter {
     statement: StatementId,
     table_id: VirtualTableId,
-    source: Option<Box<Fts5Cursor<'expr>>>,
-    expression: &'expr Fts5Expr,
+    source: Option<Box<Fts5Cursor>>,
+    expression: Arc<Fts5Expr>,
     first: i64,
     last: i64,
     inst_token: bool,
     poslists: Vec<u8>,
 }
 
-impl<'expr> Fts5Sorter<'expr> {
+impl Fts5Sorter {
     fn with_source<T>(
         &mut self,
         table: &mut Fts5CallbackTable<'_>,
-        expression: &mut Option<Fts5ExprCursor<'expr>>,
+        expression: &mut Option<Fts5ExprCursor>,
         operation: impl FnOnce(
             &mut dyn SqlHost,
             StatementId,
@@ -1273,7 +1276,7 @@ impl<'expr> Fts5Sorter<'expr> {
                 encoding: table.encoding,
                 cursor: &mut self.source,
                 expression,
-                query: self.expression,
+                query: &self.expression,
                 first: self.first,
                 last: self.last,
                 inst_token: self.inst_token,
@@ -1284,7 +1287,7 @@ impl<'expr> Fts5Sorter<'expr> {
     fn next(
         &mut self,
         table: &mut Fts5CallbackTable<'_>,
-        expression: &mut Option<Fts5ExprCursor<'expr>>,
+        expression: &mut Option<Fts5ExprCursor>,
     ) -> DbResult<Option<i64>> {
         let step = self.with_source(table, expression, |host, stmt, id, source| {
             host.step_with_vtab_source(stmt, id, source)
@@ -1305,7 +1308,7 @@ impl<'expr> Fts5Sorter<'expr> {
     fn finalize(
         &mut self,
         table: &mut Fts5CallbackTable<'_>,
-        expression: &mut Option<Fts5ExprCursor<'expr>>,
+        expression: &mut Option<Fts5ExprCursor>,
     ) -> DbResult<()> {
         if self.source.is_none() {
             return table.host.finalize(self.statement);
@@ -1320,24 +1323,24 @@ impl<'expr> Fts5Sorter<'expr> {
     }
 }
 
-struct SortSource<'a, 'expr> {
+struct SortSource<'a> {
     table: &'a mut Fts5CallbackStorage,
     state: &'a mut Fts5ConfigState,
-    registry: &'a Fts5Registry,
+    registry: &'a Fts5RuntimeRegistry,
     encoding: Encoding,
-    cursor: &'a mut Option<Box<Fts5Cursor<'expr>>>,
-    expression: &'a mut Option<Fts5ExprCursor<'expr>>,
-    query: &'expr Fts5Expr,
+    cursor: &'a mut Option<Box<Fts5Cursor>>,
+    expression: &'a mut Option<Fts5ExprCursor>,
+    query: &'a Arc<Fts5Expr>,
     first: i64,
     last: i64,
     inst_token: bool,
 }
 
-impl<'expr> SortSource<'_, 'expr> {
+impl SortSource<'_> {
     fn with_cursor<T>(
         &mut self,
         host: &mut dyn SqlHost,
-        callback: impl FnOnce(&mut Fts5Cursor<'expr>, &mut Fts5CallbackTable<'_>) -> DbResult<T>,
+        callback: impl FnOnce(&mut Fts5Cursor, &mut Fts5CallbackTable<'_>) -> DbResult<T>,
     ) -> DbResult<T> {
         let cursor = self
             .cursor
@@ -1359,13 +1362,13 @@ impl<'expr> SortSource<'_, 'expr> {
         result
     }
 
-    fn opened_cursor(&self) -> DbResult<&Fts5Cursor<'expr>> {
+    fn opened_cursor(&self) -> DbResult<&Fts5Cursor> {
         self.cursor
             .as_deref()
             .ok_or_else(|| misuse("FTS5 sort source is not open"))
     }
 
-    fn outcome(cursor: &Fts5Cursor<'_>) -> StepOutcome {
+    fn outcome(cursor: &Fts5Cursor) -> StepOutcome {
         if cursor.eof() {
             StepOutcome::Done
         } else {
@@ -1374,7 +1377,7 @@ impl<'expr> SortSource<'_, 'expr> {
     }
 }
 
-impl ScopedVtabSource for SortSource<'_, '_> {
+impl ScopedVtabSource for SortSource<'_> {
     fn open(&mut self, _: &mut dyn SqlHost) -> DbResult<()> {
         if self.cursor.is_some() {
             return Err(misuse("FTS5 sort source is already open"));

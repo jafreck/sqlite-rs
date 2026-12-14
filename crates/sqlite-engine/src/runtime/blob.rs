@@ -1,15 +1,112 @@
-use super::{invalid_stmt, ConnectionRuntime};
-use crate::vdbeblob::{BlobHost, BlobPreUpdate};
-use core::sqliteint::{DbError, DbId, DbResult, ResultCode, StatementId, TableId};
+use super::{invalid_blob, invalid_stmt, ConnectionRuntime};
+use crate::vdbeblob::{self, BlobHost, BlobPreUpdate, Incrblob};
+use core::sqliteint::{
+    BlobId, BlobMode, DbError, DbId, DbResult, ResultCode, StatementId, TableId,
+};
 use storage::btmutex::BtreeGuard;
 use storage::btree::Btree;
 use vm::vdbeapi::Statement;
 use vm::vdbeaux::part_01::PreparedCode;
 use vm::{Pc, Step};
 
+#[derive(Default)]
+pub(super) struct SqlBlobs {
+    slots: Vec<(BlobId, Option<Incrblob>)>,
+    next: u32,
+}
+
+pub(super) fn io_range(offset: usize, count: usize) -> DbResult<(i32, i32)> {
+    let invalid = |_| DbError::new(ResultCode::ERROR, "BLOB offset or count is out of range");
+    Ok((
+        i32::try_from(offset).map_err(invalid)?,
+        i32::try_from(count).map_err(invalid)?,
+    ))
+}
+
+impl ConnectionRuntime {
+    pub(super) fn open_sql_blob(
+        &mut self,
+        db: &[u8],
+        table: &[u8],
+        column: &[u8],
+        rowid: i64,
+        mode: BlobMode,
+    ) -> DbResult<BlobId> {
+        self.sql_blobs.slots.try_reserve(1)?;
+        let id = BlobId(self.sql_blobs.next);
+        self.sql_blobs.next = id
+            .0
+            .checked_add(1)
+            .ok_or_else(|| DbError::new(ResultCode::FULL, "BLOB handle identifiers exhausted"))?;
+        self.sql_blobs.slots.push((id, None));
+        let result = vdbeblob::sqlite3_blob_open(
+            self,
+            Some(db),
+            table,
+            column,
+            rowid,
+            i32::from(mode == BlobMode::ReadWrite),
+        );
+        let slot = self.sql_blob_slot(id)?;
+        match result {
+            Ok(blob) => {
+                self.sql_blobs.slots[slot].1 = Some(blob);
+                Ok(id)
+            }
+            Err(error) => {
+                self.sql_blobs.slots.swap_remove(slot);
+                Err(error)
+            }
+        }
+    }
+
+    fn sql_blob_slot(&self, id: BlobId) -> DbResult<usize> {
+        self.sql_blobs
+            .slots
+            .iter()
+            .position(|(key, _)| *key == id)
+            .ok_or_else(invalid_blob)
+    }
+
+    pub(super) fn sql_blob_size(&self, id: BlobId) -> DbResult<usize> {
+        let blob = self.sql_blobs.slots[self.sql_blob_slot(id)?]
+            .1
+            .as_ref()
+            .ok_or_else(invalid_blob)?;
+        Ok(vdbeblob::sqlite3_blob_bytes(Some(blob)) as usize)
+    }
+
+    pub(super) fn with_sql_blob<T>(
+        &mut self,
+        id: BlobId,
+        run: impl FnOnce(&mut Self, &mut Option<Incrblob>) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let slot = self.sql_blob_slot(id)?;
+        let mut blob = Some(
+            self.sql_blobs.slots[slot]
+                .1
+                .take()
+                .ok_or_else(invalid_blob)?,
+        );
+        let result = run(self, &mut blob);
+        let slot = self.sql_blob_slot(id)?;
+        if let Some(blob) = blob {
+            self.sql_blobs.slots[slot].1 = Some(blob);
+        } else {
+            self.sql_blobs.slots.swap_remove(slot);
+        }
+        result
+    }
+}
+
 impl BlobHost for ConnectionRuntime {
     fn register_blob_statement(&mut self, code: PreparedCode) -> DbResult<StatementId> {
-        self.register_statement(code)
+        let id = self.register_statement(code)?;
+        if self.vtabs.callback_depth != 0 {
+            let i = self.slot(id).expect("registered BLOB statement has a slot");
+            self.statements[i].vtab_internal = true;
+        }
+        Ok(id)
     }
 
     fn seek_blob_statement(&mut self, id: StatementId, pc: Pc, rowid: i64) -> DbResult<bool> {
