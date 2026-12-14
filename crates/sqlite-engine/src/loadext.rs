@@ -13,7 +13,7 @@ use crate::main::part_01::{
 use core::malloc::{global_heap, Allocation, ConnectionMemory};
 use core::mutex::MutexHandle;
 use core::random::{sqlite3_randomness, EntropySource};
-use core::sqliteint::{ConnectionFlags, DbError, DbResult, ResultCode};
+use core::sqliteint::{ConnectionFlags, ConnectionId, DbError, DbResult, OpenState, ResultCode};
 use core::util;
 use core::vdbemem::FunctionHost;
 use std::ffi::OsStr;
@@ -108,25 +108,154 @@ impl FunctionHost for Connection {
         if !self.extension_loading_allowed() {
             return Err(DbError::new(ResultCode::ERROR, "not authorized"));
         }
-        load_extension(self, c_string(path), entry.map(c_string))
+        load_extension(self, path, entry)
     }
 }
 
-type Init = dyn FnOnce(&mut dyn ExtensionHost) -> DbResult<ExtensionLifetime> + Send;
+type NativeInit = dyn FnOnce(&mut dyn ExtensionHost) -> DbResult<ExtensionLifetime> + Send;
+type AdapterInit = dyn FnOnce(ConnectionId) -> DbResult<ExtensionLifetime> + Send;
+
+enum Initializer {
+    Native(Box<NativeInit>),
+    Adapter(Box<AdapterInit>),
+}
 
 /// The typed payload of a VFS extension symbol. Foreign adapters capture the
 /// ABI callback and its thunk here; no addresses cross into the engine.
-pub struct ExtensionEntry(Box<Init>);
+pub struct ExtensionEntry(Initializer);
 
 impl ExtensionEntry {
     pub fn new(
         initialize: impl FnOnce(&mut dyn ExtensionHost) -> DbResult<ExtensionLifetime> + Send + 'static,
     ) -> Self {
-        Self(Box::new(initialize))
+        Self(Initializer::Native(Box::new(initialize)))
+    }
+
+    /// `connection` identifies the adapter's own handle, not a foreign address.
+    pub fn new_adapter(
+        initialize: impl FnOnce(ConnectionId) -> DbResult<ExtensionLifetime> + Send + 'static,
+    ) -> Self {
+        Self(Initializer::Adapter(Box::new(initialize)))
     }
 }
 
 type Library = Box<dyn ExtensionLibrary>;
+
+struct LoadingLibrary {
+    library: Option<Library>,
+    initialized: bool,
+}
+
+impl Drop for LoadingLibrary {
+    fn drop(&mut self) {
+        if let Some(library) = self.library.take() {
+            if self.initialized {
+                // Discarding a completion cannot unload installed callbacks.
+                std::mem::forget(library);
+            } else {
+                os::os_dl_close(library);
+            }
+        }
+    }
+}
+
+/// A library and its initializer, with no borrow of the connection or VM.
+#[must_use]
+pub struct PendingExtension {
+    connection: ConnectionId,
+    library: LoadingLibrary,
+    initialize: Box<AdapterInit>,
+}
+
+#[must_use]
+pub struct ExtensionCompletion {
+    connection: ConnectionId,
+    library: LoadingLibrary,
+    result: DbResult<ExtensionLifetime>,
+}
+
+impl PendingExtension {
+    /// Invoke foreign code only after dropping any exclusive runtime guard.
+    pub fn initialize(mut self) -> ExtensionCompletion {
+        self.library.initialized = true;
+        let result = (self.initialize)(self.connection);
+        self.library.initialized = result.is_ok();
+        ExtensionCompletion {
+            connection: self.connection,
+            library: self.library,
+            result,
+        }
+    }
+}
+
+pub(crate) fn begin_adapter_load(
+    db: &mut Connection,
+    file: &[u8],
+    entry: Option<&[u8]>,
+) -> DbResult<PendingExtension> {
+    let result = (|| {
+        check_adapter_connection(db)?;
+        let (library, initialize) = open_enabled_library(db, file, entry)?;
+        let library = LoadingLibrary {
+            library: Some(library),
+            initialized: false,
+        };
+        let Initializer::Adapter(initialize) = initialize.0 else {
+            return Err(DbError::new(
+                ResultCode::ERROR,
+                "extension is not an adapter entry",
+            ));
+        };
+        Ok(PendingExtension {
+            connection: db.view().id,
+            library,
+            initialize,
+        })
+    })();
+    if result.is_err() {
+        load_api_exit(db, result)
+    } else {
+        result
+    }
+}
+
+pub(crate) fn complete_adapter_load(
+    db: &mut Connection,
+    mut completed: ExtensionCompletion,
+) -> DbResult<()> {
+    let result = (|| {
+        check_adapter_connection(db)?;
+        if db.view().id != completed.connection {
+            return Err(adapter_misuse(
+                "extension completion belongs to another connection",
+            ));
+        }
+        let library = completed
+            .library
+            .library
+            .take()
+            .expect("completion owns a library");
+        let memory = db.memory().memory();
+        finish_library(library, completed.result, |library| {
+            db.extension_libraries.remember(&memory, library)
+        })
+    })();
+    load_api_exit(db, result)
+}
+
+fn check_adapter_connection(db: &Connection) -> DbResult<()> {
+    if db.view().open_state == OpenState::Open {
+        Ok(())
+    } else {
+        Err(adapter_misuse("extension load requires an open connection"))
+    }
+}
+
+fn adapter_misuse(message: &'static str) -> DbError {
+    let error = DbError::new(ResultCode::MISUSE, message);
+    crate::main::part_01::report(&error);
+    error
+}
 
 #[derive(Default)]
 pub struct ExtensionLibraries {
@@ -211,8 +340,11 @@ pub fn sqlite3_load_extension(
 ) -> DbResult<()> {
     let admission = sqlite3_db_mutex(host.connection()).cloned();
     let _admission = admission.as_ref().map(MutexHandle::lock);
-    let result = load_extension(host, c_string(file), entry.map(c_string));
-    let db = host.connection();
+    let result = load_extension(host, file, entry);
+    load_api_exit(host.connection(), result)
+}
+
+fn load_api_exit<T>(db: &mut Connection, result: DbResult<T>) -> DbResult<T> {
     let input = result
         .as_ref()
         .err()
@@ -227,19 +359,27 @@ pub fn sqlite3_load_extension(
             error.code = code;
             Err(error)
         }
-        Ok(()) if oom => Err(out_of_memory()),
-        Ok(()) => Ok(()),
+        Ok(_) if oom => Err(out_of_memory()),
+        Ok(value) => Ok(value),
     }
 }
 
 fn load_extension(host: &mut dyn ExtensionHost, file: &[u8], entry: Option<&[u8]>) -> DbResult<()> {
     let db = host.connection();
+    let (library, initialize) = open_enabled_library(db, file, entry)?;
+    let memory = db.memory().memory();
+    initialize_library(host, &memory, library, initialize)
+}
+
+fn open_enabled_library(
+    db: &Connection,
+    file: &[u8],
+    entry: Option<&[u8]>,
+) -> DbResult<(Library, ExtensionEntry)> {
     if !db.flags.contains(ConnectionFlags::LOAD_EXTENSION) {
         return Err(DbError::new(ResultCode::ERROR, "not authorized"));
     }
-    let (library, initialize) = open_library(db.vfs.as_deref(), file, entry)?;
-    let memory = db.memory().memory();
-    initialize_library(host, &memory, library, initialize)
+    open_library(db.vfs.as_deref(), c_string(file), entry.map(c_string))
 }
 
 fn initialize_library(
@@ -248,8 +388,26 @@ fn initialize_library(
     library: Library,
     initialize: ExtensionEntry,
 ) -> DbResult<()> {
-    match (initialize.0)(host) {
-        Ok(ExtensionLifetime::Connection) => host.extension_libraries().remember(memory, library),
+    let Initializer::Native(initialize) = initialize.0 else {
+        os::os_dl_close(library);
+        return Err(DbError::new(
+            ResultCode::ERROR,
+            "adapter entry requires staged loading",
+        ));
+    };
+    let result = initialize(host);
+    finish_library(library, result, |library| {
+        host.extension_libraries().remember(memory, library)
+    })
+}
+
+fn finish_library(
+    library: Library,
+    result: DbResult<ExtensionLifetime>,
+    remember: impl FnOnce(Library) -> DbResult<()>,
+) -> DbResult<()> {
+    match result {
+        Ok(ExtensionLifetime::Connection) => remember(library),
         Ok(ExtensionLifetime::Process) => {
             std::mem::forget(library);
             Ok(())
@@ -444,6 +602,7 @@ mod tests {
         symbols: Mutex<Vec<Vec<u8>>>,
         closed: Mutex<Vec<usize>>,
         on_initialize: Option<fn(&mut dyn ExtensionHost)>,
+        adapter: Option<fn(ConnectionId) -> DbResult<ExtensionLifetime>>,
     }
 
     #[derive(Clone)]
@@ -457,6 +616,9 @@ mod tests {
         fn symbol(&self, name: &[u8]) -> DbResult<Box<dyn Any + Send>> {
             self.probe.symbols.lock().unwrap().push(name.to_vec());
             if name == self.matching_symbol {
+                if let Some(initialize) = self.probe.adapter {
+                    return Ok(Box::new(ExtensionEntry::new_adapter(initialize)));
+                }
                 let on_initialize = self.probe.on_initialize;
                 Ok(Box::new(ExtensionEntry::new(move |host| {
                     if let Some(initialize) = on_initialize {
@@ -511,6 +673,84 @@ mod tests {
 
     fn vfs(matching_path: Vec<u8>, matching_symbol: &'static [u8]) -> (UnixVfs, Arc<Probe>) {
         vfs_with_probe(matching_path, matching_symbol, Probe::default())
+    }
+
+    #[test]
+    fn staged_extension_reenters_before_completion_and_keeps_its_library_until_close() {
+        use crate::ConnectionRuntime;
+        use std::cell::RefCell;
+
+        thread_local! {
+            static RUNTIME: RefCell<Option<ConnectionRuntime>> = const { RefCell::new(None) };
+        }
+
+        let file = b"adapter";
+        let (vfs, probe) = vfs_with_probe(
+            file.to_vec(),
+            DEFAULT_ENTRY,
+            Probe {
+                adapter: Some(|connection| {
+                    RUNTIME.with_borrow_mut(|runtime| {
+                        let runtime = runtime.as_mut().unwrap();
+                        assert_eq!(runtime.connection().view().id, connection);
+                        runtime.exec(Some(b"CREATE TABLE loaded(value)"), None)
+                    })?;
+                    Ok(ExtensionLifetime::Connection)
+                }),
+                ..Probe::default()
+            },
+        );
+        let mut runtime = ConnectionRuntime::open(Some(b":memory:"))
+            .connection
+            .unwrap();
+        runtime.connection_mut().vfs = Some(Arc::new(vfs));
+        sqlite3_enable_load_extension(runtime.connection_mut(), true);
+        let admission = sqlite3_db_mutex(runtime.connection()).cloned();
+        let _admission = admission.as_ref().map(MutexHandle::lock);
+
+        let pending = runtime.begin_extension_load(file, None).unwrap();
+        RUNTIME.replace(Some(runtime));
+        let complete = pending.initialize();
+        let mut runtime = RUNTIME.take().unwrap();
+        runtime.finish_extension_load(complete).unwrap();
+        runtime
+            .exec(Some(b"INSERT INTO loaded VALUES(1)"), None)
+            .unwrap();
+        assert!(probe.closed.lock().unwrap().is_empty());
+        assert_eq!(runtime.close(), ResultCode::OK);
+        assert_eq!(*probe.closed.lock().unwrap(), [1]);
+    }
+
+    #[test]
+    fn staged_extension_reports_initialization_failure_and_closes_the_library() {
+        use crate::ConnectionRuntime;
+
+        let file = b"adapter";
+        let (vfs, probe) = vfs_with_probe(
+            file.to_vec(),
+            DEFAULT_ENTRY,
+            Probe {
+                adapter: Some(|_| Err(DbError::new(ResultCode::ERROR, "adapter failure"))),
+                ..Probe::default()
+            },
+        );
+        let mut runtime = ConnectionRuntime::open(Some(b":memory:"))
+            .connection
+            .unwrap();
+        runtime.connection_mut().vfs = Some(Arc::new(vfs));
+        sqlite3_enable_load_extension(runtime.connection_mut(), true);
+        let admission = sqlite3_db_mutex(runtime.connection()).cloned();
+        let _admission = admission.as_ref().map(MutexHandle::lock);
+        let completion = runtime
+            .begin_extension_load(file, None)
+            .unwrap()
+            .initialize();
+        let error = runtime.finish_extension_load(completion).unwrap_err();
+        assert_eq!(
+            error.message_bytes(),
+            b"error during initialization: adapter failure"
+        );
+        assert_eq!(*probe.closed.lock().unwrap(), [1]);
     }
 
     fn vfs_with_probe(

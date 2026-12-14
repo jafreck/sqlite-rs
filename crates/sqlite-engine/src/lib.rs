@@ -17,4 +17,6 @@ pub mod attach;
 pub mod loadext;
 pub mod vdbeblob;
 
-pub use main::part_01::{ConnectionRuntime, RuntimeOpenOutcome, RuntimePrepared};
+pub use main::part_01::{
+    ConnectionRuntime, RuntimeOpenOutcome, RuntimeOpening, RuntimePrepared, RuntimeSessionScope,
+};

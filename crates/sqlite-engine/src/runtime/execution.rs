@@ -16,7 +16,7 @@ use vm::exec::sorter_index_schema::{
     IntegrityAccess, SchemaObject, SorterIndexSchemaHost, SqlExecOptions,
 };
 use vm::exec::transaction_cursor::{
-    AdmittedTree, AutocommitChange, ChangeSite, PreUpdateInput, PreUpdateRecord,
+    AdmittedTree, AutocommitChange, ChangeSite, PreUpdateInput, PreUpdateInsert, PreUpdateRecord,
     TransactionCursorServices, TransactionState,
 };
 use vm::vdbe::VmFinalizationHost;
@@ -799,13 +799,15 @@ impl TransactionCursorServices for NativeVm<'_, '_> {
     }
     fn pre_update(
         &mut self,
-        _: &ChangeSite,
-        _: Option<PreUpdateRecord<'_>>,
-        _: Option<PreUpdateInput<'_>>,
+        site: &ChangeSite,
+        old: Option<PreUpdateRecord<'_>>,
+        new: Option<PreUpdateInput<'_>>,
     ) -> DbResult<()> {
-        Err(unsupported(
-            "native runtime preupdate records are not wired",
-        ))
+        self.runtime
+            .emit_preupdate(site, self.scope.guard(), old, new)
+    }
+    fn pre_update_insert(&mut self, insert: &PreUpdateInsert<'_>) -> DbResult<()> {
+        self.runtime.emit_preupdate_insert(insert)
     }
     fn post_update(&mut self, site: &ChangeSite) {
         if let (Some(hook), Ok(table), Some(rowid)) = (

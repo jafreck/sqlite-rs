@@ -5,9 +5,11 @@ use compiler::build::catalog::SchemaObjects;
 use core::sqliteint::*;
 use fts3_fts4::fts3::part_02::Fts3ModuleRegistry;
 use fts3_fts4::fts3_tokenize_vtab::Fts3TokenizeModule;
-use fts3_fts4::fts3_tokenizer::{Fts3Registry, TokenizerModuleRef, TokenizerSqlHost};
+use fts3_fts4::fts3_tokenizer::{
+    Fts3Registry, TokenizerModuleRef, TokenizerRegistry, TokenizerSqlHost,
+};
 use fts3_fts4::fts3int::{Fts3AuxRegistry, Fts3SharedRegistry};
-use fts5::table::callbacks::{Fts5ApiHandle, Fts5InitHost};
+use fts5::table::callbacks::{Fts5ApiHandle, Fts5AuxiliaryId, Fts5InitHost, Fts5RegistrationApi};
 use fts5::vocab::{Fts5VocabModule, Fts5VocabRegistry};
 use std::any::Any;
 use std::sync::Arc;
@@ -16,26 +18,125 @@ use storage::btree::Btree;
 use vm::vdbeaux::part_02::StatementExpiration;
 
 use super::super::{
-    sqlite3_create_func, sqlite3_overload_function, Connection, ConnectionLifecycle, OpenHost,
+    sqlite3_create_func, sqlite3_overload_function, Connection, ConnectionLifecycle,
+    FunctionRegistrations, OpenHost,
 };
 
 #[derive(Default)]
 pub(super) struct Lifecycle {
     modules: Vec<ModuleRegistration>,
     pub(super) schema_cleanup: super::catalog::Catalog,
+    tokenizer: Option<Arc<dyn TokenizerSqlHost>>,
 }
 
 struct ModuleRegistration {
     name: Box<[u8]>,
-    _module: Box<dyn Any + Send + Sync>,
+    module: Box<dyn Any + Send + Sync>,
 }
 
 impl Lifecycle {
+    pub(super) fn with_tokenizer(tokenizer: Option<Arc<dyn TokenizerSqlHost>>) -> Self {
+        Self {
+            tokenizer,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn module_names(&self) -> impl Iterator<Item = &[u8]> {
         self.modules
             .iter()
             .map(|registration| registration.name.as_ref())
     }
+}
+
+impl ConnectionRuntime {
+    /// The same registry used by `fts3_tokenizer()` and the FTS3/4 modules.
+    pub fn fts3_tokenizers(&self) -> DbResult<Arc<TokenizerRegistry>> {
+        let wrapper = self
+            .lifecycle
+            .modules
+            .iter()
+            .find(|registration| registration.name.as_ref() == b"fts3")
+            .and_then(|registration| registration.module.downcast_ref::<Fts3SharedRegistry>())
+            .ok_or_else(|| unsupported("FTS3 is not initialized"))?;
+        let wrapper = wrapper
+            .read()
+            .map_err(|_| DbError::new(ResultCode::INTERNAL, "FTS3 registry lock poisoned"))?;
+        Ok(Arc::clone(&wrapper.tokenizers))
+    }
+
+    pub fn fts5_handle(&self) -> DbResult<Fts5ApiHandle> {
+        self.db
+            .fts5
+            .as_ref()
+            .map(|registry| registry.handle())
+            .ok_or_else(no_fts5)
+    }
+
+    /// Stable identifier usable with `Fts5Cursor::invoke_auxiliary` in a
+    /// cursor callback. This does not open or retain a cursor.
+    pub fn fts5_auxiliary(&self, name: &[u8]) -> DbResult<Option<Fts5AuxiliaryId>> {
+        Ok(self
+            .db
+            .fts5
+            .as_ref()
+            .ok_or_else(no_fts5)?
+            .find_function(name))
+    }
+
+    /// A registration-only scope. Return owned results before invoking an
+    /// adapter callback that may reenter the connection.
+    pub fn with_fts5_registration<T>(
+        &mut self,
+        run: impl FnOnce(&mut Fts5RegistrationApi<'_>) -> T,
+    ) -> DbResult<T> {
+        self.admit(|runtime| {
+            let db = &mut runtime.db;
+            let registry = db.fts5.as_mut().ok_or_else(no_fts5)?;
+            let mut functions = FunctionRegistrations {
+                functions: &mut db.functions,
+                statements: &mut db.statements,
+                active: db.active_statements != 0,
+                prefer_builtin: db.db_flags.contains(DbFlags::PREFER_BUILTIN),
+            };
+            let mut overload = |name: &[u8]| functions.overload(name, -1);
+            Ok(run(&mut registry.registration_api(&mut overload)))
+        })
+    }
+
+    pub fn register_rtree_geometry(
+        &mut self,
+        name: &[u8],
+        callback: Arc<rtree::GeometryCallback>,
+    ) -> DbResult<()> {
+        self.admit(|runtime| {
+            rtree::sqlite3_rtree_geometry_callback(
+                &mut runtime.lifecycle.extension_registrations(&mut runtime.db),
+                name,
+                callback,
+            )
+        })
+    }
+
+    pub fn register_rtree_query(
+        &mut self,
+        name: &[u8],
+        callback: Arc<rtree::QueryCallback>,
+        destructor: Option<FuncDestructor>,
+    ) -> DbResult<()> {
+        self.admit(|runtime| {
+            rtree::sqlite3_rtree_query_callback(
+                &mut runtime.lifecycle.extension_registrations(&mut runtime.db),
+                name,
+                callback,
+                destructor,
+            )
+        })
+    }
+}
+
+fn no_fts5() -> DbError {
+    unsupported("FTS5 is not initialized")
 }
 
 struct NativeTokenizer;
@@ -70,7 +171,7 @@ impl Registrations<'_> {
         self.host.modules.try_reserve(1)?;
         self.host.modules.push(ModuleRegistration {
             name,
-            _module: Box::new(module),
+            module: Box::new(module),
         });
         Ok(())
     }
@@ -100,7 +201,9 @@ impl OpenHost for Lifecycle {
     type Extensions<'a> = Registrations<'a>;
 
     fn tokenizer_host(&mut self, _: &Connection) -> Arc<dyn TokenizerSqlHost> {
-        Arc::new(NativeTokenizer)
+        self.tokenizer
+            .take()
+            .unwrap_or_else(|| Arc::new(NativeTokenizer))
     }
 
     fn extension_registrations<'a>(&'a mut self, db: &'a mut Connection) -> Self::Extensions<'a> {
@@ -244,6 +347,18 @@ impl rtree::Registry for Registrations<'_> {
                     .and_then(|cell| cell.into_value())
                     .and_then(|value| rtree::rtreedepth(&value))
                     .map(Value::Integer),
+                (rtree::RtreeScalar::Match(callback), args) => {
+                    match rtree::RtreeMatchArg::new(callback.clone(), args) {
+                        Ok(argument) => context.set_result_pointer(
+                            Box::new(argument),
+                            rtree::RTREE_MATCH_ARG_TAG,
+                            None,
+                        ),
+                        Err(error) if error.code == ResultCode::NOMEM => context.set_error_nomem(),
+                        Err(error) => context.set_error(error),
+                    }
+                    return;
+                }
                 _ => Err(unsupported(
                     "R-tree function requires the connection SQL callback",
                 )),

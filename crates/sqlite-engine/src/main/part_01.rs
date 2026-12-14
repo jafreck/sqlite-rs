@@ -9,7 +9,9 @@ pub use backup::ConnectionBackup;
 
 #[path = "../runtime/mod.rs"]
 mod runtime;
-pub use runtime::{ConnectionRuntime, RuntimeOpenOutcome, RuntimePrepared};
+pub use runtime::{
+    ConnectionRuntime, RuntimeOpenOutcome, RuntimeOpening, RuntimePrepared, RuntimeSessionScope,
+};
 
 use super::part_02::{copy_bytes, ClientData, DatabaseLookup, FileControlHost};
 use crate::callback::{
@@ -1074,21 +1076,65 @@ pub struct OpenOutcome {
     pub code: ResultCode,
 }
 
-fn open_database<H: ConnectionLifecycle>(
+#[derive(Clone, Copy)]
+struct OpenDefaults {
+    slot_size: u16,
+    slot_count: u32,
+}
+
+impl OpenDefaults {
+    fn configure(self, db: &mut Connection) {
+        if let Err(error) = db
+            .memory
+            .configure_lookaside(self.slot_size, self.slot_count)
+        {
+            // An extension may already have allocated from its own pool.
+            if error.code != ResultCode::BUSY {
+                report(&error);
+            }
+        }
+        sqlite3_wal_autocheckpoint(db, SQLITE_DEFAULT_WAL_AUTOCHECKPOINT);
+    }
+}
+
+fn auto_extension_error(db: &mut Connection, error: &DbError) {
+    db.set_error_with_format(
+        error.code,
+        b"automatic extension loading failed: %s",
+        &[PrintfArg::Text(Some(error.message_bytes()))],
+    );
+}
+
+fn finish_open(db: &mut Connection, host: &mut impl ConnectionLifecycle) -> ResultCode {
+    let code = sqlite3_errcode(Some(db));
+    if code.primary() == ResultCode::NOMEM {
+        close(db, host, true);
+    } else if code != ResultCode::OK {
+        db.state = OpenState::Sick;
+    }
+    code
+}
+
+fn begin_open_database<H: ConnectionLifecycle>(
     filename: Option<&[u8]>,
     mut flags: u32,
     vfs: Option<&[u8]>,
     host: &mut H,
     builtin_extensions: impl FnOnce(&mut Connection, &mut H) -> DbResult<()>,
-) -> OpenOutcome {
-    let absent = |code| OpenOutcome {
-        connection: None,
-        code,
+) -> (OpenOutcome, Option<OpenDefaults>) {
+    let absent = |code| {
+        (
+            OpenOutcome {
+                connection: None,
+                code,
+            },
+            None,
+        )
     };
     if let Err(error) = sqlite3_initialize() {
         return absent(error.code);
     }
-    let (serialized, mmap, slot_size, slot_count) = {
+    let (serialized, mmap, defaults) = {
         let config = SQLITE3_CONFIG.read().expect("SQLite configuration lock");
         let serialized = config.core_mutex
             && flags & OPEN_NO_MUTEX == 0
@@ -1101,8 +1147,10 @@ fn open_database<H: ConnectionLifecycle>(
         (
             serialized,
             config.mmap_size,
-            config.lookaside_size,
-            config.lookaside_count,
+            OpenDefaults {
+                slot_size: config.lookaside_size,
+                slot_count: config.lookaside_count,
+            },
         )
     };
     flags &= !OPEN_SANITIZE;
@@ -1157,6 +1205,7 @@ fn open_database<H: ConnectionLifecycle>(
         db.state = OpenState::Open;
         sqlite3_register_per_connection_builtin_functions(&mut db.functions, builtins())
     })();
+    let mut pending = None;
     if let Err(error) = result {
         let code = if error.code == ResultCode::IOERR_NOMEM {
             ResultCode::NOMEM
@@ -1165,45 +1214,54 @@ fn open_database<H: ConnectionLifecycle>(
         };
         db.set_error(code, Some(error.message_bytes()));
     } else {
-        let configure_defaults = match builtin_extensions(&mut db, host) {
+        match builtin_extensions(&mut db, host) {
             Err(error) => {
                 db.set_error(error.code, None);
-                true
+                defaults.configure(&mut db);
             }
             Ok(()) => {
                 if let Err(error) = auto_load_extensions(&mut db) {
-                    db.set_error_with_format(
-                        error.code,
-                        b"automatic extension loading failed: %s",
-                        &[PrintfArg::Text(Some(error.message_bytes()))],
-                    );
+                    auto_extension_error(&mut db, &error);
                 }
-                sqlite3_errcode(Some(&db)) == ResultCode::OK
-            }
-        };
-        if configure_defaults {
-            if let Err(error) = db.memory.configure_lookaside(slot_size, slot_count) {
-                // An extension may already have allocated from its own pool.
-                if error.code != ResultCode::BUSY {
-                    report(&error);
+                if sqlite3_errcode(Some(&db)) == ResultCode::OK {
+                    pending = Some(defaults);
                 }
             }
-            sqlite3_wal_autocheckpoint(&mut db, SQLITE_DEFAULT_WAL_AUTOCHECKPOINT);
         }
     }
     drop(admission);
-    let code = sqlite3_errcode(Some(&db));
+    let code = finish_open(&mut db, host);
     if code.primary() == ResultCode::NOMEM {
-        close(&mut db, host, true);
         return absent(code);
     }
-    if code != ResultCode::OK {
-        db.state = OpenState::Sick;
+    (
+        OpenOutcome {
+            connection: Some(db),
+            code,
+        },
+        pending,
+    )
+}
+
+fn open_database<H: ConnectionLifecycle>(
+    filename: Option<&[u8]>,
+    flags: u32,
+    vfs: Option<&[u8]>,
+    host: &mut H,
+    builtin_extensions: impl FnOnce(&mut Connection, &mut H) -> DbResult<()>,
+) -> OpenOutcome {
+    let (mut outcome, pending) =
+        begin_open_database(filename, flags, vfs, host, builtin_extensions);
+    if let (Some(db), Some(defaults)) = (&mut outcome.connection, pending) {
+        let admission = sqlite3_db_mutex(db).cloned();
+        let _admission = admission.as_ref().map(MutexHandle::lock);
+        defaults.configure(db);
+        outcome.code = finish_open(db, host);
+        if outcome.code.primary() == ResultCode::NOMEM {
+            outcome.connection = None;
+        }
     }
-    OpenOutcome {
-        connection: Some(db),
-        code,
-    }
+    outcome
 }
 
 pub fn sqlite3_open_v2(
@@ -1234,18 +1292,12 @@ fn open_database16<H: ConnectionLifecycle>(
     host: &mut H,
     builtin_extensions: impl FnOnce(&mut Connection, &mut H) -> DbResult<()>,
 ) -> OpenOutcome {
-    if let Err(error) = sqlite3_initialize() {
-        return OpenOutcome {
-            connection: None,
-            code: error.code,
-        };
-    }
-    let name = match utf16_to_utf8(c_utf16(filename.unwrap_or_default()), SQLITE_UTF16NATIVE) {
+    let name = match open16_filename(filename) {
         Ok(name) => name,
         Err(error) => {
             return OpenOutcome {
                 connection: None,
-                code: error.code.primary(),
+                code: error.code,
             }
         }
     };
@@ -1255,31 +1307,45 @@ fn open_database16<H: ConnectionLifecycle>(
         .as_mut()
         .filter(|_| opened.code == ResultCode::OK)
     {
-        let result = (|| {
-            let tree = db.trees[0].as_ref().expect("open database has a main tree");
-            let guard = tree.enter(&db.locks)?;
-            let set_encoding = mutation::with_schema(tree, &guard, |schema| {
-                if schema.flags.contains(SchemaFlags::LOADED) {
-                    false
-                } else {
-                    schema.encoding = Some(SQLITE_UTF16NATIVE);
-                    true
-                }
-            })?;
-            drop(guard);
-            if set_encoding {
-                db.set_text_encoding(SQLITE_UTF16NATIVE)?;
-            }
-            Ok::<_, DbError>(())
-        })();
-        if let Err(error) = result {
-            db.set_error(error.code, Some(error.message_bytes()));
-            db.state = OpenState::Sick;
-            opened.code = sqlite3_errcode(Some(db));
-        }
+        opened.code = finish_open16(db);
     }
     opened.code = opened.code.primary();
     opened
+}
+
+fn open16_filename(filename: Option<&[u8]>) -> DbResult<Vec<u8>> {
+    sqlite3_initialize()?;
+    utf16_to_utf8(c_utf16(filename.unwrap_or_default()), SQLITE_UTF16NATIVE).map_err(|mut error| {
+        error.code = error.code.primary();
+        error
+    })
+}
+
+fn finish_open16(db: &mut Connection) -> ResultCode {
+    let result = (|| {
+        let tree = db.trees[0].as_ref().expect("open database has a main tree");
+        let guard = tree.enter(&db.locks)?;
+        let set_encoding = mutation::with_schema(tree, &guard, |schema| {
+            if schema.flags.contains(SchemaFlags::LOADED) {
+                false
+            } else {
+                schema.encoding = Some(SQLITE_UTF16NATIVE);
+                true
+            }
+        })?;
+        drop(guard);
+        if set_encoding {
+            db.set_text_encoding(SQLITE_UTF16NATIVE)?;
+        }
+        Ok::<_, DbError>(())
+    })();
+    if let Err(error) = result {
+        db.set_error(error.code, Some(error.message_bytes()));
+        db.state = OpenState::Sick;
+        sqlite3_errcode(Some(db))
+    } else {
+        ResultCode::OK
+    }
 }
 
 pub fn sqlite3_open16(filename: Option<&[u8]>, host: &mut impl OpenHost) -> OpenOutcome {
@@ -2287,36 +2353,69 @@ pub fn sqlite3_create_func(
     implementation: FunctionImplementation,
     destructor: Option<Arc<FuncDestructor>>,
 ) -> DbResult<()> {
-    let name = c_bytes(name);
-    if !(-1..=i32::from(SQLITE_MAX_FUNCTION_ARG)).contains(&arity)
-        || name.len() > u8::MAX as usize
-        || matches!(implementation, FunctionImplementation::Inline(_))
-    {
-        return Err(misuse("invalid function registration"));
+    db.function_registrations()
+        .create(name, arity, encoding_flags, implementation, destructor)
+}
+
+struct FunctionRegistrations<'a> {
+    functions: &'a mut FunctionRegistry,
+    statements: &'a mut [StatementExpiration],
+    active: bool,
+    prefer_builtin: bool,
+}
+
+impl Connection {
+    fn function_registrations(&mut self) -> FunctionRegistrations<'_> {
+        FunctionRegistrations {
+            functions: &mut self.functions,
+            statements: &mut self.statements,
+            active: self.active_statements != 0,
+            prefer_builtin: self.db_flags.contains(DbFlags::PREFER_BUILTIN),
+        }
     }
-    let encoding = match encoding_flags & 7 {
-        2 => FunctionEncoding::One(Encoding::Utf16Le),
-        3 => FunctionEncoding::One(Encoding::Utf16Be),
-        4 => FunctionEncoding::One(SQLITE_UTF16NATIVE),
-        5 => FunctionEncoding::Any,
-        _ => FunctionEncoding::One(Encoding::Utf8),
-    };
-    let name = Arc::from(copy_bytes(name)?);
-    db.functions.create_func(
-        builtins(),
-        FuncDef {
-            name,
-            arity: arity as i16,
-            encoding: Encoding::Utf8,
-            flags: encoding_flags,
-            implementation,
-            destructor,
-        },
-        encoding,
-        db.active_statements != 0,
-        db.db_flags.contains(DbFlags::PREFER_BUILTIN),
-        || StatementExpiration::expire_all(&mut db.statements, false),
-    )
+}
+
+impl FunctionRegistrations<'_> {
+    fn create(
+        &mut self,
+        name: &[u8],
+        arity: i32,
+        encoding_flags: u32,
+        implementation: FunctionImplementation,
+        destructor: Option<Arc<FuncDestructor>>,
+    ) -> DbResult<()> {
+        let name = c_bytes(name);
+        if !(-1..=i32::from(SQLITE_MAX_FUNCTION_ARG)).contains(&arity)
+            || name.len() > u8::MAX as usize
+            || matches!(implementation, FunctionImplementation::Inline(_))
+        {
+            return Err(misuse("invalid function registration"));
+        }
+        let encoding = match encoding_flags & 7 {
+            2 => FunctionEncoding::One(Encoding::Utf16Le),
+            3 => FunctionEncoding::One(Encoding::Utf16Be),
+            4 => FunctionEncoding::One(SQLITE_UTF16NATIVE),
+            5 => FunctionEncoding::Any,
+            _ => FunctionEncoding::One(Encoding::Utf8),
+        };
+        let name = Arc::from(copy_bytes(name)?);
+        let statements = &mut *self.statements;
+        self.functions.create_func(
+            builtins(),
+            FuncDef {
+                name,
+                arity: arity as i16,
+                encoding: Encoding::Utf8,
+                flags: encoding_flags,
+                implementation,
+                destructor,
+            },
+            encoding,
+            self.active,
+            self.prefer_builtin,
+            || StatementExpiration::expire_all(statements.iter_mut(), false),
+        )
+    }
 }
 
 pub enum FunctionCallbacks {
@@ -2452,21 +2551,26 @@ fn sqlite3_invalid_function(context: &mut dyn FunctionContext, name: &[u8]) {
 pub fn sqlite3_overload_function(db: &mut Connection, name: &[u8], arity: i32) -> ResultCode {
     let admission = db.admission.clone();
     let _admission = admission.as_ref().map(MutexHandle::lock);
-    let name = c_bytes(name);
-    let result = (|| {
+    let result = db.function_registrations().overload(name, arity);
+    registration_exit(db, result)
+}
+
+impl FunctionRegistrations<'_> {
+    fn overload(&mut self, name: &[u8], arity: i32) -> DbResult<()> {
+        let name = c_bytes(name);
         if arity < -2 {
             return Err(misuse("invalid overloaded function arity"));
         }
         // Wider positive arities can match variadic functions, but never fixed ones.
         let lookup_arity = i16::try_from(arity).unwrap_or(i16::MAX);
-        if db
+        if self
             .functions
             .find_function(
                 builtins(),
                 name,
                 lookup_arity,
                 Encoding::Utf8,
-                db.db_flags.contains(DbFlags::PREFER_BUILTIN),
+                self.prefer_builtin,
             )
             .callable()
             .is_some()
@@ -2474,8 +2578,7 @@ pub fn sqlite3_overload_function(db: &mut Connection, name: &[u8], arity: i32) -
             return Ok(());
         }
         let name_copy = copy_bytes(name)?;
-        sqlite3_create_func(
-            db,
+        self.create(
             name,
             arity,
             1,
@@ -2484,8 +2587,7 @@ pub fn sqlite3_overload_function(db: &mut Connection, name: &[u8], arity: i32) -
             })),
             None,
         )
-    })();
-    registration_exit(db, result)
+    }
 }
 
 #[cfg(test)]

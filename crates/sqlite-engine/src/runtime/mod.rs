@@ -3,13 +3,15 @@
 mod catalog;
 mod execution;
 mod extensions;
+mod session;
 #[cfg(test)]
 mod tests;
 
 use super::{
-    sqlite3_close, sqlite3_close_v2, sqlite3_db_mutex, sqlite3_errstr,
+    auto_extension_error, begin_open_database, finish_open, finish_open16, open16_filename,
+    sqlite3_builtin_extensions, sqlite3_close, sqlite3_close_v2, sqlite3_db_mutex, sqlite3_errstr,
     sqlite3_leave_mutex_and_close_zombie, sqlite3_open, sqlite3_open16, sqlite3_open_v2,
-    Connection, OpenOutcome,
+    Connection, OpenDefaults, OpenOutcome,
 };
 use crate::legacy::{copy_bytes, out_of_memory, sqlite3_exec, ExecCallback, ExecHost};
 use crate::prepare::{self, PrepareError, Prepared};
@@ -24,6 +26,9 @@ use core::util;
 use core::vdbemem::{Mem, ValueSettings};
 use execution::{NativeVm, TreeScope};
 use extensions::Lifecycle;
+use fts3_fts4::fts3_tokenizer::TokenizerSqlHost;
+pub use session::RuntimeSessionScope;
+use std::sync::Arc;
 use vm::vdbeapi::Statement;
 use vm::vdbeaux::part_01::PreparedCode;
 use vm::vdbeaux::part_02::StatementExpiration;
@@ -34,6 +39,58 @@ use vm::Step;
 pub struct RuntimeOpenOutcome {
     pub code: ResultCode,
     pub connection: Option<ConnectionRuntime>,
+}
+
+/// Open after built-ins and native auto-extensions, but before final defaults
+/// and UTF-16 initialization. Adapters can publish this as their opening
+/// handle, run auto-extensions without borrowing it, then complete the open.
+#[must_use]
+pub struct RuntimeOpening {
+    outcome: RuntimeOpenOutcome,
+    defaults: Option<OpenDefaults>,
+    utf16: bool,
+}
+
+impl RuntimeOpening {
+    /// Only available when open reached the adapter initialization phase.
+    pub fn connection_mut(&mut self) -> Option<&mut ConnectionRuntime> {
+        self.defaults.as_ref()?;
+        self.outcome.connection.as_mut()
+    }
+
+    pub fn complete(mut self, initialization: DbResult<()>) -> RuntimeOpenOutcome {
+        if let (Some(defaults), Some(runtime)) = (self.defaults, &mut self.outcome.connection) {
+            self.outcome.code = runtime.admit(|runtime| {
+                if runtime.db.state != OpenState::Open {
+                    let error = DbError::new(ResultCode::MISUSE, "opening connection was closed");
+                    super::report(&error);
+                    return error.code;
+                }
+                if let Err(error) = initialization {
+                    auto_extension_error(&mut runtime.db, &error);
+                }
+                if super::sqlite3_errcode(Some(&runtime.db)) == ResultCode::OK {
+                    defaults.configure(&mut runtime.db);
+                }
+                let code = finish_open(&mut runtime.db, &mut runtime.lifecycle);
+                if code == ResultCode::OK && self.utf16 {
+                    finish_open16(&mut runtime.db)
+                } else {
+                    code
+                }
+            });
+            if runtime.is_closed()
+                || (self.outcome.code.primary() == ResultCode::NOMEM
+                    && runtime.db.state == OpenState::Zombie)
+            {
+                self.outcome.connection = None;
+            }
+        }
+        if self.utf16 {
+            self.outcome.code = self.outcome.code.primary();
+        }
+        self.outcome
+    }
 }
 
 pub struct RuntimePrepared {
@@ -69,6 +126,10 @@ impl ConnectionRuntime {
     fn open_with(run: impl FnOnce(&mut Lifecycle) -> OpenOutcome) -> RuntimeOpenOutcome {
         let mut lifecycle = Lifecycle::default();
         let outcome = run(&mut lifecycle);
+        Self::from_open(outcome, lifecycle)
+    }
+
+    fn from_open(outcome: OpenOutcome, lifecycle: Lifecycle) -> RuntimeOpenOutcome {
         RuntimeOpenOutcome {
             code: outcome.code,
             connection: outcome.connection.map(|db| Self {
@@ -97,6 +158,47 @@ impl ConnectionRuntime {
         Self::open_with(|host| sqlite3_open16(filename, host))
     }
 
+    pub fn begin_open_v2(
+        filename: Option<&[u8]>,
+        flags: u32,
+        vfs: Option<&[u8]>,
+        tokenizer: Option<Arc<dyn TokenizerSqlHost>>,
+    ) -> RuntimeOpening {
+        let mut lifecycle = Lifecycle::with_tokenizer(tokenizer);
+        let (opened, defaults) = begin_open_database(
+            filename,
+            flags,
+            vfs,
+            &mut lifecycle,
+            sqlite3_builtin_extensions,
+        );
+        RuntimeOpening {
+            outcome: Self::from_open(opened, lifecycle),
+            defaults,
+            utf16: false,
+        }
+    }
+
+    pub fn begin_open16(
+        filename: Option<&[u8]>,
+        tokenizer: Option<Arc<dyn TokenizerSqlHost>>,
+    ) -> RuntimeOpening {
+        match open16_filename(filename) {
+            Ok(filename) => RuntimeOpening {
+                utf16: true,
+                ..Self::begin_open_v2(Some(&filename), 6, None, tokenizer)
+            },
+            Err(error) => RuntimeOpening {
+                outcome: RuntimeOpenOutcome {
+                    code: error.code,
+                    connection: None,
+                },
+                defaults: None,
+                utf16: false,
+            },
+        }
+    }
+
     pub fn connection(&self) -> &Connection {
         &self.db
     }
@@ -105,6 +207,23 @@ impl ConnectionRuntime {
     /// the existing engine APIs. Close the runtime using its own close methods.
     pub fn connection_mut(&mut self) -> &mut Connection {
         &mut self.db
+    }
+
+    /// The caller must retain logical connection admission across all three
+    /// stages, without retaining its runtime data guard during `initialize`.
+    pub fn begin_extension_load(
+        &mut self,
+        file: &[u8],
+        entry: Option<&[u8]>,
+    ) -> DbResult<crate::loadext::PendingExtension> {
+        self.admit(|runtime| crate::loadext::begin_adapter_load(&mut runtime.db, file, entry))
+    }
+
+    pub fn finish_extension_load(
+        &mut self,
+        completed: crate::loadext::ExtensionCompletion,
+    ) -> DbResult<()> {
+        self.admit(|runtime| crate::loadext::complete_adapter_load(&mut runtime.db, completed))
     }
 
     pub fn is_closed(&self) -> bool {
