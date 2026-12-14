@@ -16,7 +16,9 @@ use syntax::parse::{
 };
 
 use super::terms_stats::{est_log, where_find_term, where_scan_init};
-use crate::expr::ast_affinity::with_expr_collation_name;
+use crate::expr::ast_affinity::{
+    comparison_collation_for_transient_table, expr_collations_match, with_expr_collation_name,
+};
 use crate::expr::matching_aggregates::{expr_compare_skip, ExprComparison};
 use crate::spine::CompileContext;
 use crate::wherecode::WhereCodeServices;
@@ -320,9 +322,10 @@ impl PathOrder<'_> {
                     order_name.extend_from_slice(name);
                     Ok(order_name)
                 })?;
+                let local = comparison_collation_for_transient_table(context, &term.expr)?;
                 if !context.with_collations(|parse, collations| {
                     Ok(collations
-                        .expr_compare_coll_seq(parse, &term.expr)?
+                        .expr_compare_coll_seq(parse, local.as_ref().unwrap_or(&term.expr))?
                         .name
                         .eq_ignore_ascii_case(&order_name))
                 })? {
@@ -517,11 +520,7 @@ fn where_path_satisfies_order_by(
                         (cursor, depth),
                         flags & WHERE_COROUTINE != 0,
                         &mut matched,
-                        |lhs, rhs| {
-                            context.with_collations(|parse, host| {
-                                host.expr_coll_seq_match(parse, lhs, rhs)
-                            })
-                        },
+                        |lhs, rhs| expr_collations_match(context, lhs, rhs),
                     )? {
                         matched.order_distinct = false;
                         continue;

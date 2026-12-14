@@ -1581,12 +1581,18 @@ impl GroupConcatCtx {
                 .checked_add(used)
                 .filter(|&size| size <= limit)
                 .unwrap_or(needed);
-            // group_concat's StrAccum has no connection allocator. Use the
-            // global heap bound, including Darwin's 16-byte tiny-heap quantum.
             let allocation = global_heap().roundup(requested);
             let allocation = if cfg!(target_os = "macos") {
+                // The scalable allocator rounds tiny and small requests in
+                // different classes; larger requests are at least page sized.
+                let quantum = match allocation {
+                    0..=1008 => 16,
+                    1009..=32768 => 512,
+                    _ if cfg!(target_arch = "aarch64") => 16384,
+                    _ => 4096,
+                };
                 allocation
-                    .checked_next_multiple_of(16)
+                    .checked_next_multiple_of(quantum)
                     .ok_or_else(too_big)?
             } else {
                 allocation
@@ -3223,6 +3229,29 @@ mod tests {
                 }
                 assert_eq!(ctx.read(compute).map_err(|err| err.code), expected);
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn group_concat_uses_darwin_small_allocation_capacity_before_checking_growth() {
+        let builtins = builtins();
+        let def = builtins
+            .overloads(b"group_concat")
+            .find(|def| def.arity == 1)
+            .unwrap();
+        let (step, finalize, window) = callbacks(def);
+        let mut expected = vec![b'x'; 1024];
+        expected.push(b',');
+        expected.extend_from_slice(&[b'y'; 15]);
+        for compute in [finalize, &window.value] {
+            let mut ctx = WindowContext {
+                length_limit: Some(expected.len()),
+                ..WindowContext::default()
+            };
+            ctx.run(step, &[text(&expected[..1024])]).unwrap();
+            ctx.run(step, &[text(&expected[1025..])]).unwrap();
+            assert_eq!(ctx.read(compute).unwrap(), text(&expected));
         }
     }
 

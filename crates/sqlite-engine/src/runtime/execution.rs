@@ -17,6 +17,7 @@ use storage::btmutex::{BtreeAdmission, BtreeGuard, BtreeId};
 use storage::btree::{mutation, transaction, BtCursor, Btree, TransactionRequest};
 use storage::pager::ClosePolicy;
 use vfs::os::OpenFlags;
+use vm::exec::exit::AbortError;
 use vm::exec::sorter_index_schema::{
     DdlActivity, DeferredForeignKeys, IndexAccess, IndexFallback, IndexRecords, IndexSourceRun,
     IntegrityAccess, SchemaObject, SorterIndexSchemaHost, SqlExecOptions,
@@ -694,7 +695,12 @@ impl VmHost for NativeVm<'_, '_> {
         self.runtime.with_vtab_callback(|runtime| instance.integrity(runtime, flags))
     }
 
-    fn virtual_update(&mut self, table: VirtualTableId, args: &mut [Mem<'static>], conflict: ConflictAction) -> DbResult<(bool, DbResult<i64>)> {
+    fn virtual_update(
+        &mut self,
+        table: VirtualTableId,
+        args: &mut [Mem<'static>],
+        conflict: ConflictAction,
+    ) -> DbResult<(bool, Result<i64, AbortError>)> {
         self.sync_transaction();
         self.runtime.update_vtab(table, args, conflict)
     }

@@ -10,6 +10,7 @@ use core::vdbemem::FunctionHost;
 use storage::btmutex::{BtreeGuard, BtreeId};
 use storage::btree::{BtCursor, Btree};
 
+use crate::exec::exit::AbortError;
 use crate::exec::sorter_index_schema::{IndexAccess, SorterIndexSchemaHost};
 use crate::program::invalid;
 use crate::vdbeint::{IndexSorterCursor, SorterHost};
@@ -348,12 +349,13 @@ pub trait VmHost {
 
     /// Scope the conflict action to xUpdate. Return constraint support and
     /// the callback's result separately from errors setting up the call.
+    /// A code-only failure does not replace a pending statement message.
     fn virtual_update(
         &mut self,
         _table: VirtualTableId,
         _args: &mut [Mem<'static>],
         _conflict: ConflictAction,
-    ) -> DbResult<(bool, DbResult<i64>)> {
+    ) -> DbResult<(bool, Result<i64, AbortError>)> {
         Err(missing("virtual table update"))
     }
 

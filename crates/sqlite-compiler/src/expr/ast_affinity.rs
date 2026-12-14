@@ -377,6 +377,37 @@ pub(crate) fn with_expr_collation_name<T>(
     })
 }
 
+pub(crate) fn expr_collations_match(
+    ctx: &mut CompileContext<'_, '_, '_>,
+    left: &Expr,
+    right: &Expr,
+) -> DbResult<bool> {
+    let is_local = |expr| -> DbResult<bool> {
+        Ok(matches!(
+            collation_source(Some(expr))?,
+            Some(CollationSource::Column(id, _)) if CompileContext::is_transient_table_id(id)
+        ))
+    };
+    if !is_local(left)? && !is_local(right)? {
+        return ctx.with_collations(|parse, host| host.expr_coll_seq_match(parse, left, right));
+    }
+    let mut missing = None;
+    let lhs = continue_on_missing(
+        with_expr_collation_name(ctx, left, |name| copy_bytes(name).map(Some)),
+        &mut missing,
+    )?;
+    let matches = continue_on_missing(
+        with_expr_collation_name(ctx, right, |name| {
+            Ok(Some(lhs.is_some_and(|lhs| lhs.eq_ignore_ascii_case(name))))
+        }),
+        &mut missing,
+    )?;
+    missing.map_or_else(
+        || matches.ok_or_else(|| internal("missing expression collation comparison")),
+        Err,
+    )
+}
+
 fn checked_default_collation<'h>(
     parse: &mut Parse<'_>,
     host: &'h mut dyn CollationHost,
@@ -581,7 +612,7 @@ pub(crate) fn comparison_collation_for_transient_table(
     Ok(Some(comparison))
 }
 
-pub(super) fn with_binary_comparison_collation<T>(
+pub(crate) fn with_binary_comparison_collation<T>(
     ctx: &mut CompileContext<'_, '_, '_>,
     left: Option<&Expr>,
     right: Option<&Expr>,

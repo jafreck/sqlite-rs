@@ -20,7 +20,9 @@ use syntax::parse::{
     TK_SELECT, TK_SELECT_COLUMN, TK_STRING, TK_UMINUS, TK_UPLUS, TK_VARIABLE, TK_VECTOR,
 };
 
-use crate::expr::ast_affinity::{expr_vector_size, original_opcode};
+use crate::expr::ast_affinity::{
+    comparison_collation_for_transient_table, expr_vector_size, original_opcode,
+};
 use crate::expr::emit::ExprEmitServices;
 use crate::expr::matching_aggregates::{
     expr_compare, expr_compare_skip, expr_covered_by_index, expr_implies_expr, ExprComparison,
@@ -1008,7 +1010,10 @@ fn term_collation<T>(
     expr: &Expr,
     output: impl FnOnce(&[u8]) -> DbResult<T>,
 ) -> DbResult<T> {
-    context.edit_parse(|parse, host| resolve_term_collation(parse, host, expr, output))
+    let local = comparison_collation_for_transient_table(context, expr)?;
+    context.edit_parse(|parse, host| {
+        resolve_term_collation(parse, host, local.as_ref().unwrap_or(expr), output)
+    })
 }
 
 fn resolve_term_collation<T>(

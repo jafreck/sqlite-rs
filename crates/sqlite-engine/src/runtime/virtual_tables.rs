@@ -14,6 +14,7 @@ use compiler::{CompileHost, CompileOptions, VtabPlan, VtabPlanRequest};
 use core::sqliteint::*;
 use core::vdbemem::Mem;
 use std::sync::Arc;
+use vm::exec::exit::AbortError;
 use vm::vdbe::VirtualCursorId;
 use vm::vdbeaux::part_02::StatementExpiration;
 
@@ -82,11 +83,12 @@ pub trait RuntimeVtabTable: Send + Sync {
         _runtime: &mut ConnectionRuntime,
         _args: &mut [Mem<'static>],
         _conflict: ConflictAction,
-    ) -> DbResult<i64> {
+    ) -> Result<i64, AbortError> {
         Err(DbError::new(
             ResultCode::READONLY,
             "virtual table is read-only",
-        ))
+        )
+        .into())
     }
 
     fn function(
@@ -338,7 +340,7 @@ impl ConnectionRuntime {
         id: VirtualTableId,
         args: &mut [Mem<'static>],
         conflict: ConflictAction,
-    ) -> DbResult<(bool, DbResult<i64>)> {
+    ) -> DbResult<(bool, Result<i64, AbortError>)> {
         let supports_conflict = self
             .vtabs
             .registry

@@ -307,21 +307,6 @@ fn where_vector_term_coll_seq<T>(
     )
 }
 
-fn term_collation<T>(
-    parse: &mut core::sqliteint::Parse<'_>,
-    host: &mut dyn CompileHost,
-    expr: &Expr,
-    use_name: impl FnOnce(&[u8]) -> DbResult<T>,
-) -> DbResult<T> {
-    match expr.left.as_deref() {
-        None => use_name(BINARY),
-        Some(left) if opcode(left) == TK_VECTOR => {
-            where_vector_term_coll_seq(parse, host, expr, use_name)
-        }
-        Some(_) => use_name(host.comparison_collation(parse, expr)?.name),
-    }
-}
-
 pub(super) fn where_scan_equiv_coll_ok(
     context: &mut Context<'_, '_, '_>,
     term: &WhereTerm,
@@ -456,11 +441,17 @@ impl WhereTermScan<'_, '_> {
                 ) {
                     return Ok(false);
                 }
-                context.edit_parse(|parse, host| {
-                    term_collation(parse, host, expr, |collation| {
-                        Ok(collation.eq_ignore_ascii_case(name))
+                if opcode(lhs) == TK_VECTOR {
+                    context.edit_parse(|parse, host| {
+                        where_vector_term_coll_seq(parse, host, expr, |collation| {
+                            Ok(collation.eq_ignore_ascii_case(name))
+                        })
                     })
-                })
+                } else {
+                    context.with_comparison_collation(expr, |collation| {
+                        Ok(collation.name.eq_ignore_ascii_case(name))
+                    })
+                }
             },
         )
     }

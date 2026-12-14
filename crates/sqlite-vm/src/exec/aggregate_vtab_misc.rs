@@ -20,6 +20,7 @@ use storage::pager::{
     PAGER_JOURNALMODE_WAL,
 };
 
+use crate::exec::exit::AbortError;
 use crate::exec::helpers::{allocate_cursor, filter_hash};
 use crate::opcodes::Opcode;
 use crate::program::{invalid, Instruction, Operand, P4};
@@ -919,7 +920,7 @@ fn virtual_update(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> 
     {
         return Err(DbError::new(ResultCode::NOMEM, "out of memory"));
     }
-    let constraint = vm.with_function_frame(|frame, _, _, _| {
+    let failure = vm.with_function_frame(|frame, _, _, _| {
         let range = register_span(frame.registers, op.p3, argc)?;
         let args = &mut frame.registers[range];
         if set_rowid && !args[0].is_null() {
@@ -927,12 +928,18 @@ fn virtual_update(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> 
         }
         let (constraint_support, result) = host.virtual_update(table, args, action)?;
         match result {
-            Err(error) if constraint_support && error.code.primary() == ResultCode::CONSTRAINT => {
-                Ok(Some(error))
+            Err(error)
+                if constraint_support && error.code().primary() == ResultCode::CONSTRAINT =>
+            {
+                Ok(Some((error, action)))
             }
             result => {
                 *frame.changes = frame.changes.wrapping_add(1);
-                let rowid = result?;
+                let rowid = match result {
+                    Ok(rowid) => rowid,
+                    Err(AbortError::Diagnostic(error)) => return Err(error),
+                    Err(error) => return Ok(Some((error, ConflictAction::Abort))),
+                };
                 if set_rowid {
                     host.transaction_cursor_host()?
                         .transaction_cursor_services()?
@@ -942,16 +949,18 @@ fn virtual_update(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> 
             }
         }
     })?;
-    match (constraint, action) {
-        (None, _) => Ok(Flow::Next),
-        (Some(error), ConflictAction::Ignore) => {
-            vm.record_statement_message(error);
+    match failure {
+        None => Ok(Flow::Next),
+        Some((error, ConflictAction::Ignore)) => {
+            if let AbortError::Diagnostic(error) = error {
+                vm.record_statement_message(error);
+            }
             Ok(Flow::Next)
         }
-        (Some(error), ConflictAction::Replace) => {
+        Some((error, ConflictAction::Replace)) => {
             Ok(vm.abort_with_action(error, ConflictAction::Abort))
         }
-        (Some(error), action) => Ok(vm.abort_with_action(error, action)),
+        Some((error, action)) => Ok(vm.abort_with_action(error, action)),
     }
 }
 
@@ -1086,7 +1095,7 @@ mod tests {
         checkpoint: Option<DbResult<CheckpointOutcome>>,
         checkpoint_args: Option<(Option<core::sqliteint::DbId>, CheckpointMode)>,
         integrity: Option<DbResult<Option<Vec<u8>>>>,
-        update: Option<(bool, DbResult<i64>)>,
+        update: Option<(bool, Result<i64, AbortError>)>,
         update_actions: Vec<ConflictAction>,
         published_rowids: Vec<i64>,
         progress: Option<(std::num::NonZeroU32, Box<dyn FnMut() -> bool>)>,
@@ -1264,7 +1273,7 @@ mod tests {
             table: VirtualTableId,
             args: &mut [Mem<'static>],
             action: ConflictAction,
-        ) -> DbResult<(bool, DbResult<i64>)> {
+        ) -> DbResult<(bool, Result<i64, AbortError>)> {
             assert_eq!(table, VirtualTableId(7));
             self.update_actions.push(action);
             assert_eq!(args[1].as_integer(), Some(33));
@@ -2037,7 +2046,7 @@ mod tests {
             (false, ConflictAction::Ignore, None, 1),
         ] {
             let mut host = Host {
-                update: Some((supported, Err(error.clone()))),
+                update: Some((supported, Err(error.clone().into()))),
                 ..Host::default()
             };
             let mut update = op4(
@@ -2054,7 +2063,7 @@ mod tests {
                 assert!(matches!(
                     result,
                     Ok(Flow::AbortWithAction { error: actual, action })
-                        if actual == error && action == expected
+                        if actual == AbortError::Diagnostic(error.clone()) && action == expected
                 ));
             } else {
                 assert!(matches!(result, Ok(Flow::Next)));
@@ -2073,7 +2082,7 @@ mod tests {
                 update: Some((
                     true,
                     if ignored {
-                        Err(diagnostic.clone())
+                        Err(diagnostic.clone().into())
                     } else {
                         Ok(71)
                     },
@@ -2116,38 +2125,55 @@ mod tests {
     }
 
     #[test]
-    fn virtual_update_ignored_message_survives_a_progress_interrupt_at_goto() {
+    fn virtual_update_ignores_the_constraint_but_only_imports_a_present_message() {
         use Opcode::*;
-        let diagnostic = DbError::new(ResultCode::CONSTRAINT_TRIGGER, "ignored module diagnostic");
-        let mut host = Host {
-            update: Some((true, Err(diagnostic.clone()))),
-            progress: Some((std::num::NonZeroU32::new(3).unwrap(), Box::new(|| true))),
-            ..Default::default()
-        };
-        let mut update = op4(
-            Instruction::new(VUpdate, 1, 2, 1),
-            P4::VirtualTable(VirtualTableId(7)),
-        );
-        update.p5 = ConflictAction::Ignore as u16;
-        let mut vm = vm(
-            &host,
-            2,
-            0,
-            0,
-            [
-                Instruction::new(Integer, 33, 2, 0),
-                update,
-                Instruction::new(Goto, 0, 3, 0),
-                Instruction::new(Halt, 0, 0, 0),
-            ],
-        );
-        let mut expected = diagnostic;
-        expected.code = ResultCode::INTERRUPT;
-        assert_eq!(vm.step(&mut host).err(), Some(expected.clone()));
-        let [(site, error)] = host.aborts.as_slice() else {
-            panic!("expected one abort at the jump");
-        };
-        assert_eq!((site.pc, site.opcode, error), (Pc(2), Goto, &expected));
+        let code = ResultCode::CONSTRAINT_TRIGGER;
+        for (error, prior, message) in [
+            (
+                DbError::new(code, "ignored module diagnostic").into(),
+                None,
+                "ignored module diagnostic",
+            ),
+            (DbError::new(code, "").into(), None, ""),
+            (AbortError::Code(code), None, "interrupted"),
+            (
+                AbortError::Code(code),
+                Some("prior diagnostic"),
+                "prior diagnostic",
+            ),
+        ] {
+            let mut host = Host {
+                update: Some((true, Err(error))),
+                progress: Some((std::num::NonZeroU32::new(3).unwrap(), Box::new(|| true))),
+                ..Default::default()
+            };
+            let mut update = op4(
+                Instruction::new(VUpdate, 1, 2, 1),
+                P4::VirtualTable(VirtualTableId(7)),
+            );
+            update.p5 = ConflictAction::Ignore as u16;
+            let mut vm = vm(
+                &host,
+                2,
+                0,
+                0,
+                [
+                    Instruction::new(Integer, 33, 2, 0),
+                    update,
+                    Instruction::new(Goto, 0, 3, 0),
+                    Instruction::new(Halt, 0, 0, 0),
+                ],
+            );
+            if let Some(prior) = prior {
+                vm.record_statement_message(DbError::new(ResultCode::OK, prior));
+            }
+            let expected = DbError::new(ResultCode::INTERRUPT, message);
+            assert_eq!(vm.step(&mut host).err(), Some(expected.clone()));
+            let [(site, error)] = host.aborts.as_slice() else {
+                panic!("expected one abort at the jump");
+            };
+            assert_eq!((site.pc, site.opcode, error), (Pc(2), Goto, &expected));
+        }
     }
 
     #[test]

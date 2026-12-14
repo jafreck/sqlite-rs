@@ -980,6 +980,39 @@ fn analyze_reports_missing_targets_from_the_live_catalog() {
 }
 
 #[test]
+fn indexed_recursive_cte_joins_against_the_current_queue_row() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(
+                b"CREATE TABLE edge(src,dst);
+                  CREATE INDEX edge_by_src ON edge(src);
+                  INSERT INTO edge VALUES(1,2),(2,3),(3,1),(4,5);",
+            ),
+            None,
+        )
+        .unwrap();
+    let mut rows = Vec::new();
+    runtime
+        .exec(
+            Some(
+                b"WITH RECURSIVE reachable(node) AS (
+                      VALUES(1)
+                      UNION
+                      SELECT edge.dst FROM edge JOIN reachable ON edge.src=reachable.node
+                  ) SELECT node FROM reachable ORDER BY node;",
+            ),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(rows, [b"1", b"2", b"3"]);
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
 fn indexed_aggregate_query_marks_its_live_table_for_reanalysis() {
     use compiler::CompileHost;
     use core::sqliteint::TableFlags;

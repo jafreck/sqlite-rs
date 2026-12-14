@@ -13,6 +13,7 @@ use fts5::table::cursor::{
 use fts5::Fts5TransactionOp;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
+use vm::exec::exit::AbortError;
 
 pub(super) fn registration(
     registry: Arc<Fts5RuntimeRegistry>,
@@ -243,7 +244,7 @@ impl RuntimeVtabTable for Table {
         host: &mut ConnectionRuntime,
         args: &mut [Mem<'static>],
         conflict: ConflictAction,
-    ) -> DbResult<i64> {
+    ) -> Result<i64, AbortError> {
         let values = callback_values(args)?;
         self.0.callbacks(host, |table, cursors| {
             fts5_update(
@@ -254,6 +255,7 @@ impl RuntimeVtabTable for Table {
             )
             .map(|rowid| rowid.unwrap_or_else(|| table.host.last_insert_rowid()))
         })
+        .map_err(Into::into)
     }
 
     fn supports_rename(&self) -> bool {

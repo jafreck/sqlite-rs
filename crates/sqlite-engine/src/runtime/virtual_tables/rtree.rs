@@ -7,6 +7,7 @@ use core::vdbemem::Mem;
 use rtree::{FilterArg, IndexConstraint, IndexOperator, Rtree, RtreeCursor, RtreeModule, ScanStep};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
+use vm::exec::exit::AbortError;
 
 pub(super) fn registration(
     module: RtreeModule<ConnectionRuntime>,
@@ -173,13 +174,14 @@ impl RuntimeVtabTable for Table {
         host: &mut ConnectionRuntime,
         args: &mut [Mem<'static>],
         conflict: ConflictAction,
-    ) -> DbResult<i64> {
+    ) -> Result<i64, AbortError> {
         let mut values = Vec::new();
-        values.try_reserve_exact(args.len())?;
+        values.try_reserve_exact(args.len()).map_err(DbError::from)?;
         values.extend(args.iter().map(Mem::callback_value));
         self.tree
             .with(|tree| tree.update(host, &values, conflict))
             .map(|rowid| rowid.unwrap_or(host.db.last_rowid))
+            .map_err(Into::into)
     }
 
     fn supports_rename(&self) -> bool {

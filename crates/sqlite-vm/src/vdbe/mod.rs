@@ -92,7 +92,7 @@ pub enum Flow {
     },
     Abort(DbError),
     AbortWithAction {
-        error: DbError,
+        error: AbortError,
         action: ConflictAction,
     },
 }
@@ -1132,8 +1132,15 @@ impl VmState {
         self.statement_diagnostic = Some(diagnostic);
     }
 
-    pub(crate) fn abort_with_action(&mut self, error: DbError, action: ConflictAction) -> Flow {
-        Flow::AbortWithAction { error, action }
+    pub(crate) fn abort_with_action(
+        &mut self,
+        error: impl Into<AbortError>,
+        action: ConflictAction,
+    ) -> Flow {
+        Flow::AbortWithAction {
+            error: error.into(),
+            action,
+        }
     }
 
     fn abort(&mut self, host: &mut dyn VmHost, site: VmSite, error: impl Into<AbortError>) -> Exit {

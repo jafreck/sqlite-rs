@@ -26,6 +26,9 @@ use syntax::parse::{
 };
 use vm::{Instruction, Opcode, Operand};
 
+use crate::expr::ast_affinity::{
+    expr_collations_match, with_binary_comparison_collation, with_expr_collation,
+};
 use crate::expr::emit::ExprEmitServices;
 use crate::expr::matching_aggregates::{
     expr_compare, expr_compare_skip, get_temp_reg, release_temp_reg, ExprComparison,
@@ -889,12 +892,16 @@ impl WhereExprAnalyzer<'_, '_, '_, '_> {
         let different = if opcode(lhs) == TK_VECTOR || opcode(rhs) == TK_VECTOR {
             true
         } else {
-            self.context.with_collations(|parse, collations| {
-                let seq = collations.binary_compare_coll_seq(parse, lhs, rhs)?;
-                let (name, encoding) = (bytes_copy(seq.name)?, seq.encoding);
-                let seq = collations.binary_compare_coll_seq(parse, rhs, lhs)?;
-                Ok(!name.eq_ignore_ascii_case(seq.name) || encoding != seq.encoding)
+            let ltr =
+                with_binary_comparison_collation(self.context, Some(lhs), Some(rhs), |seq| {
+                    Ok((bytes_copy(seq.name)?, seq.encoding))
+                })?;
+            !with_binary_comparison_collation(self.context, Some(rhs), Some(lhs), |seq| {
+                Ok(ltr.as_ref().is_some_and(|(name, encoding)| {
+                    name.eq_ignore_ascii_case(seq.name) && *encoding == seq.encoding
+                }))
             })?
+            .unwrap_or(ltr.is_none())
         };
         if different {
             expr.flags = ExprFlags(expr.flags.0 ^ ExprFlags::COMMUTED.0);
@@ -918,20 +925,8 @@ impl WhereExprAnalyzer<'_, '_, '_, '_> {
         if expr.flags.contains(ExprFlags::COMMUTED) {
             std::mem::swap(&mut lhs, &mut rhs);
         }
-        self.context.with_collations(|parse, collations| {
-            if rhs.flags.contains(ExprFlags::COLLATE) && !lhs.flags.contains(ExprFlags::COLLATE) {
-                std::mem::swap(&mut lhs, &mut rhs);
-            }
-            if let Some(seq) = collations.expr_coll_seq(parse, lhs)? {
-                return Ok(Some((bytes_copy(seq.name)?, seq.encoding)));
-            }
-            if lhs.flags.contains(ExprFlags::COLLATE) {
-                return Ok(None);
-            }
-            collations
-                .expr_coll_seq(parse, rhs)?
-                .map(|seq| Ok((bytes_copy(seq.name)?, seq.encoding)))
-                .transpose()
+        with_binary_comparison_collation(self.context, Some(lhs), Some(rhs), |seq| {
+            Ok((bytes_copy(seq.name)?, seq.encoding))
         })
     }
 
@@ -953,8 +948,7 @@ impl WhereExprAnalyzer<'_, '_, '_, '_> {
         if a != b && !(a.is_numeric() && b.is_numeric()) {
             return Ok(false);
         }
-        self.context
-            .with_collations(|parse, collations| collations.expr_coll_seq_match(parse, lhs, rhs))
+        expr_collations_match(self.context, lhs, rhs)
     }
 
     fn expr_might_be_indexed(
@@ -1624,15 +1618,16 @@ impl WhereExprAnalyzer<'_, '_, '_, '_> {
             }
             let mut lhs = self.services.duplicate_expr(first_left)?;
             if let Some((name, encoding)) = collation {
-                lhs = self.context.with_collations(|parse, collations| {
-                    if collations.expr_coll_seq(parse, &lhs)?.is_some_and(|seq| {
+                let matches = with_expr_collation(self.context, &lhs, |seq| {
+                    Ok(seq.is_some_and(|seq| {
                         seq.name.eq_ignore_ascii_case(&name) && seq.encoding == encoding
-                    }) {
-                        Ok(lhs)
-                    } else {
-                        collations.expr_add_collate_string(parse, lhs, &name)
-                    }
+                    }))
                 })?;
+                if !matches {
+                    lhs = self.context.with_collations(|parse, collations| {
+                        collations.expr_add_collate_string(parse, lhs, &name)
+                    })?;
+                }
             }
             let mut expr = binary(TK_IN, parent.origin, Some(lhs), None);
             for arg in &args {
