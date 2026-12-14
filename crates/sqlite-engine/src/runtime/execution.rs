@@ -476,6 +476,30 @@ impl VmHost for NativeVm<'_, '_> {
         Ok((tree, self.scope.guard(), Some(&mut conn.busy)))
     }
 
+    fn set_journal_file_version(&mut self, db: DbId, version: u8) -> DbResult<()> {
+        let state = self.transaction_state();
+        let savepoints = state.savepoints.len() - usize::from(state.transaction_savepoint);
+        let flags = self.runtime.db.flags;
+        let journal_in_memory = super::super::sqlite3_temp_in_memory(self.runtime.db.temp_store);
+        let (tree, guard, mut busy) = self.btree_with_busy(BtreeSource::Database(db))?;
+        mutation::set_version(tree, guard, version, |tree, mode| {
+            transaction::begin_transaction(
+                tree,
+                guard,
+                mode,
+                None,
+                transaction::BeginOptions {
+                    savepoints,
+                    journal_in_memory,
+                    reset_database: flags.contains(ConnectionFlags::RESET_DATABASE),
+                    writable_schema: flags.contains(ConnectionFlags::WRITE_SCHEMA),
+                    busy: busy.as_deref_mut(),
+                    ..Default::default()
+                },
+            )
+        })
+    }
+
     fn close_btree_cursor(&mut self, source: BtreeSource, cursor: BtCursor) -> DbResult<()> {
         if let BtreeSource::Transient(id) = source {
             let tree = self.runtime.transient_trees.iter().find(|tree| tree.id() == id)

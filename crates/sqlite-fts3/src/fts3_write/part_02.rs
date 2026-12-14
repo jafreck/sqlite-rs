@@ -720,14 +720,8 @@ fn fts3_getint(input: &mut &[u8]) -> i32 {
     number
 }
 
-fn exec_sql(host: &mut dyn Fts3SqlHost, table: &Fts3Table, sql: &[u8]) -> DbResult<()> {
-    let stmt = fts3_prepare_stmt(
-        host,
-        table,
-        sql,
-        PrepareLifetime::Transient,
-        PrepareVtabs::Forbid,
-    )?;
+fn exec_sql(host: &mut (impl Fts3SqlHost + ?Sized), sql: &[u8]) -> DbResult<()> {
+    let stmt = host.prepare_from_ddl(sql, PrepareLifetime::Transient, PrepareVtabs::Forbid)?;
     let result = (|| {
         while host.step(stmt)? == Fts3Step::Row {}
         Ok(())
@@ -741,7 +735,7 @@ fn ensure_stat_table(host: &mut dyn Fts3SqlHost, table: &mut Fts3Table) -> DbRes
             b"CREATE TABLE IF NOT EXISTS %Q.'%q_stat'(id INTEGER PRIMARY KEY, value BLOB);",
             &[text(&table.database), text(&table.name)],
         )?;
-        exec_sql(host, table, &sql)?;
+        exec_sql(host, &sql)?;
         table.stat_table = StatTable::Present;
     }
     Ok(())
@@ -1289,22 +1283,27 @@ pub fn fts3_optimize(
     host: &mut dyn Fts3SqlHost,
     table: &mut Fts3Table,
 ) -> DbResult<Fts3OptimizeOutcome> {
-    let result = (|| {
-        exec_sql(host, table, b"SAVEPOINT fts3")?;
-        match fts3_do_optimize(host, table, true) {
-            Ok(outcome) => {
-                exec_sql(host, table, b"RELEASE fts3")?;
-                Ok(outcome)
-            }
-            Err(error) => {
-                let _ = exec_sql(host, table, b"ROLLBACK TO fts3");
-                let _ = exec_sql(host, table, b"RELEASE fts3");
-                Err(error)
-            }
-        }
-    })();
+    let result = fts3_optimize_transaction(host, |host| fts3_do_optimize(host, table, true));
     fts3_segments_close(host, table);
     result
+}
+
+pub fn fts3_optimize_transaction<H: Fts3SqlHost + ?Sized>(
+    host: &mut H,
+    merge: impl FnOnce(&mut H) -> DbResult<Fts3OptimizeOutcome>,
+) -> DbResult<Fts3OptimizeOutcome> {
+    exec_sql(host, b"SAVEPOINT fts3")?;
+    match merge(host) {
+        Ok(outcome) => {
+            exec_sql(host, b"RELEASE fts3")?;
+            Ok(outcome)
+        }
+        Err(error) => {
+            let _ = exec_sql(host, b"ROLLBACK TO fts3");
+            let _ = exec_sql(host, b"RELEASE fts3");
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]

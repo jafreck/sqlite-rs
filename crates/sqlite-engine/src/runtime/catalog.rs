@@ -1035,6 +1035,10 @@ impl CompileHost for ConnectionRuntime {
         prepare::sqlite3_read_schema(self, parse)
     }
 
+    fn reset_all_schemas(&mut self) -> DbResult<()> {
+        PrepareHost::reset_schema(self, None)
+    }
+
     fn open_temp_database(&mut self, _: &mut Parse<'_>) -> DbResult<()> {
         self.db.open_temp_database()
     }
@@ -1068,6 +1072,23 @@ impl CompileHost for ConnectionRuntime {
         let tree = self.tree(db)?;
         let guard = tree.enter(&self.db.locks)?;
         transaction::set_spill_size(tree, &guard, pages_or_kib.unwrap_or(0))
+    }
+
+    fn database_locking_mode(
+        &mut self,
+        db: DbId,
+        mode: Option<LockingMode>,
+    ) -> DbResult<LockingMode> {
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        transaction::locking_mode(tree, &guard, mode)
+    }
+
+    fn default_locking_mode(&mut self, mode: Option<LockingMode>) -> DbResult<LockingMode> {
+        if let Some(mode) = mode {
+            self.db.default_locking_mode = mode;
+        }
+        Ok(self.db.default_locking_mode)
     }
 
     fn database_auto_vacuum(&self, db: DbId) -> DbResult<u8> {
@@ -1430,7 +1451,7 @@ impl AttachmentHost for LiveAttachment<'_> {
         AttachmentOptions {
             vfs_name: db.vfs.as_ref().expect("open connection VFS").name(),
             open_flags: db.open_flags,
-            locking_mode: LockingMode::Normal,
+            locking_mode: db.default_locking_mode,
             close_policy: if db.flags.contains(ConnectionFlags::NO_CHECKPOINT_ON_CLOSE) {
                 ClosePolicy::NoCheckpoint
             } else {

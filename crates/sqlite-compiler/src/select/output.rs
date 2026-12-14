@@ -1326,8 +1326,8 @@ pub(crate) fn code_distinct(
                 } else {
                     (Opcode::Ne, Operand::Label(save))
                 };
-                let coll = compile.with_collations(|parse, host| {
-                    Ok(match host.expr_coll_seq(parse, &term.expr)? {
+                let coll = with_expr_collation(compile, &term.expr, |seq| {
+                    Ok(match seq {
                         Some(seq) => P4::Collation {
                             name: Arc::from(copy_bytes(seq.name)?),
                             encoding: seq.encoding,

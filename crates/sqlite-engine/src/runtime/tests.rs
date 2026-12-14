@@ -417,6 +417,96 @@ fn cache_spill_uses_each_pager_threshold_and_the_connection_toggle() {
 }
 
 #[test]
+fn live_window_functions_are_available_in_nested_selects() {
+    let mut db = memory();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(p, x); INSERT INTO t VALUES (1, 8), (2, 7), (1, 6), (2, 9);\
+              SELECT x FROM (SELECT x, row_number() OVER (PARTITION BY p ORDER BY x) AS n FROM t)\
+              WHERE n=1 ORDER BY x;",
+        ),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"6".to_vec(), b"7".to_vec()]);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn distinct_over_a_compound_subquery_resolves_expression_collations() {
+    let mut db = memory();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"SELECT DISTINCT * FROM (SELECT 1, 2, 3 UNION SELECT 4, 5, 6)"),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap().to_vec());
+            false
+        }),
+    )
+    .unwrap();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            [b"1", b"2", b"3"].map(|v| Some(v.to_vec())).to_vec(),
+            [b"4", b"5", b"6"].map(|v| Some(v.to_vec())).to_vec(),
+        ]
+    );
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn journal_mode_wal_changes_the_persisted_header_and_preserves_rows() {
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::env::temp_dir().join(format!("engine-live-wal-{}.db", std::process::id()));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let open = || {
+        let opened = ConnectionRuntime::open(Some(path.as_os_str().as_bytes()));
+        assert_eq!(opened.code, ResultCode::OK);
+        opened.connection.unwrap()
+    };
+    let query = |db: &mut ConnectionRuntime, sql: &[u8]| {
+        let mut rows = Vec::new();
+        db.exec(
+            Some(sql),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+        rows
+    };
+
+    let mut db = open();
+    assert_eq!(
+        query(&mut db, b"PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (42);"),
+        [b"wal".to_vec()]
+    );
+    assert_eq!(db.close(), ResultCode::OK);
+    assert_eq!(&fs::read(&path).unwrap()[18..20], &[2, 2]);
+
+    let mut db = open();
+    assert_eq!(
+        query(&mut db, b"PRAGMA journal_mode; PRAGMA journal_mode=DELETE; SELECT x FROM t;"),
+        [b"wal".to_vec(), b"delete".to_vec(), b"42".to_vec()]
+    );
+    assert_eq!(db.close(), ResultCode::OK);
+    assert_eq!(&fs::read(&path).unwrap()[18..20], &[1, 1]);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn pager_pragmas_use_live_database_paths_and_page_sizes() {
     use std::fs::{self, OpenOptions};
     use std::os::unix::ffi::OsStrExt;
@@ -488,6 +578,80 @@ fn pager_pragmas_use_live_database_paths_and_page_sizes() {
     db.exec(Some(insert), None).unwrap();
     assert_eq!(fs::metadata(&file.0).unwrap().len(), 2048);
     db.exec(Some(b"ROLLBACK"), None).unwrap();
+
+    let extra = TestFile(file.0.with_extension("attached.db"));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&extra.0)
+        .unwrap();
+    let mut modes = Vec::new();
+    db.exec(
+        Some(
+            b"PRAGMA locking_mode=EXCLUSIVE; PRAGMA main.locking_mode=NORMAL;\
+              PRAGMA locking_mode; PRAGMA main.locking_mode;",
+        ),
+        Some(&mut |_, _, row| {
+            modes.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        modes,
+        [b"exclusive".as_slice(), b"normal", b"exclusive", b"normal"].map(<[u8]>::to_vec)
+    );
+    let attach = db
+        .prepare_v2(Some(b"ATTACH ?1 AS later"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    SqlHost::bind(
+        &mut db,
+        attach,
+        1,
+        &Value::Text {
+            bytes: extra.0.as_os_str().as_bytes().to_vec(),
+            encoding: Encoding::Utf8,
+        },
+    )
+    .unwrap();
+    assert_eq!(db.step(attach).unwrap(), StepOutcome::Done);
+    db.finalize(attach).unwrap();
+    let query = db
+        .prepare_v2(Some(b"PRAGMA later.locking_mode"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    assert_eq!(db.step(query).unwrap(), StepOutcome::Row);
+    db.with_statement(query, |stmt, host| {
+        assert_eq!(stmt.column_text(host, 0, Encoding::Utf8)?.unwrap(), b"exclusive");
+        Ok(())
+    })
+    .unwrap();
+    db.finalize(query).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn writable_schema_reset_reloads_edited_schema_and_disables_writes() {
+    let mut db = memory();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 42);\
+              PRAGMA writable_schema=ON;\
+              UPDATE sqlite_schema SET sql='CREATE TABLE t(a, renamed)' WHERE name='t';\
+              PRAGMA writable_schema=RESET;\
+              SELECT renamed FROM t; PRAGMA writable_schema;",
+        ),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"42".to_vec(), b"0".to_vec()]);
     assert_eq!(db.close(), ResultCode::OK);
 }
 
@@ -1886,6 +2050,46 @@ fn rolled_back_fts3_drop_restores_only_committed_rows_and_terms() {
             assert_eq!(rows, expected, "{}", String::from_utf8_lossy(sql));
         }
     }
+}
+
+#[test]
+fn fts3_optimize_merges_segments_with_a_live_match_cursor() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE VIRTUAL TABLE ft USING fts3(x);\
+              INSERT INTO ft VALUES ('one a'), ('one b'), ('one c');\
+              BEGIN; INSERT INTO ft VALUES ('one d'), ('one e'), ('one f');",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"SELECT docid, optimize(ft) FROM ft WHERE ft MATCH 'one'"),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap().to_vec());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        (1..=6)
+            .map(|docid| {
+                vec![
+                    Some(docid.to_string().into_bytes()),
+                    Some(if docid == 1 {
+                        b"Index optimized".to_vec()
+                    } else {
+                        b"Index already optimal".to_vec()
+                    }),
+                ]
+            })
+            .collect::<Vec<_>>(),
+    );
+    db.exec(Some(b"ROLLBACK"), None).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
 }
 
 #[test]

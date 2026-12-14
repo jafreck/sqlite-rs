@@ -2250,7 +2250,11 @@ fn optimize_func(
         report_function_error(ctx, error);
         return;
     }
-    match write::fts3_optimize(host, table) {
+    fts3_optimize_result(ctx, write::fts3_optimize(host, table));
+}
+
+pub fn fts3_optimize_result(ctx: &mut dyn FunctionContext, result: DbResult<Fts3OptimizeOutcome>) {
+    match result {
         Ok(Fts3OptimizeOutcome::Optimized) => {
             ctx.set_result_transient(b"Index optimized", Some(Encoding::Utf8))
         }

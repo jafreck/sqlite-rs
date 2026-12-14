@@ -69,7 +69,7 @@ use std::thread::{self, ThreadId};
 use std::time::Duration;
 use storage::btmutex::{BtreeGuard, BtreeLocks};
 use storage::btree::{self, mutation, transaction, Btree, TransactionState};
-use storage::pager::ClosePolicy;
+use storage::pager::{ClosePolicy, LockingMode};
 use storage::pcache::CacheBackendFactory;
 use storage::{memdb, pcache, pcache1};
 use vfs::os::{self, OpenFlags, Vfs};
@@ -176,6 +176,7 @@ fn initialize() -> DbResult<()> {
     if SQLITE3_BUILTIN_FUNCTIONS.get().is_none() {
         let mut functions = FuncDefHash::default();
         sqlite3_register_builtin_functions(&mut functions, Arc::new(NativeJsonCodec))?;
+        compiler::window::window_functions(&mut functions)?;
         compiler::alter::sqlite3_alter_functions(&mut functions)?;
         let _ = SQLITE3_BUILTIN_FUNCTIONS.set(functions);
     }
@@ -715,6 +716,7 @@ pub struct Connection {
     analysis_limit: u32,
     next_page_size: i32,
     next_auto_vacuum: Option<u8>,
+    default_locking_mode: LockingMode,
     pub disabled_optimizations: u64,
     pub open_flags: u32,
     pub auto_commit: bool,
@@ -818,6 +820,7 @@ impl Connection {
             analysis_limit: 0,
             next_page_size: 0,
             next_auto_vacuum: None,
+            default_locking_mode: LockingMode::Normal,
             disabled_optimizations: 0,
             open_flags,
             auto_commit: true,

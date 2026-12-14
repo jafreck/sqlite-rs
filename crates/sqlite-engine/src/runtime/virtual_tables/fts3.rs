@@ -5,9 +5,11 @@ use compiler::{VtabConstraintUse, VtabPlan, VtabPlanRequest};
 use core::sqliteint::*;
 use core::vdbemem::{Mem, ScalarInvocation};
 use fts3_fts4::fts3::part_01::{
-    fts3_drop_shadow_tables, fts3_function_arg, Fts3ConnectArgs, Fts3Constraint, Fts3ConstraintOp,
-    Fts3CursorId, Fts3VtabHost, FTS3_MODULE,
+    fts3_drop_shadow_tables, fts3_function_arg, fts3_optimize_result, Fts3ConnectArgs,
+    Fts3Constraint, Fts3ConstraintOp, Fts3CursorId, Fts3VtabHost, FTS3_MODULE,
 };
+use fts3_fts4::fts3_write::part_01::{fts3_do_optimize, fts3_segments_close};
+use fts3_fts4::fts3_write::part_02::fts3_optimize_transaction;
 use fts3_fts4::fts3int::{
     Fts3Cursor, Fts3SharedRegistry, Fts3SqlHost, Fts3Step, Fts3Table, PrepareLifetime,
     PrepareVtabs, SegmentBlobId,
@@ -325,19 +327,34 @@ pub(super) fn invoke_scalar(
         let cursor = (cursor as &mut dyn std::any::Any)
             .downcast_mut::<Cursor>()
             .ok_or_else(illegal_argument)?;
-        cursor.table.with(|table| {
-            output.call_scoped_callback(
-                |ctx, _| {
-                    callback(ctx, host, table, &mut cursor.cursor, id, args);
-                    Ok(())
-                },
-                args,
-                None,
-                ScalarInvocation::default(),
-                None,
-                None,
-            )
-        })
+        output.call_scoped_callback(
+            |ctx, _| {
+                if name == b"optimize" {
+                    // SAVEPOINT and RELEASE can call back into this table.
+                    let result = fts3_optimize_transaction(host, |host| {
+                        cursor
+                            .table
+                            .with(|table| fts3_do_optimize(host, table, true))
+                    });
+                    let cleanup = cursor.table.with(|table| {
+                        fts3_segments_close(host, table);
+                        Ok(())
+                    });
+                    fts3_optimize_result(ctx, result.and_then(|outcome| cleanup.map(|()| outcome)));
+                } else {
+                    cursor.table.with(|table| {
+                        callback(ctx, host, table, &mut cursor.cursor, id, args);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            },
+            args,
+            None,
+            ScalarInvocation::default(),
+            None,
+            None,
+        )
     })?;
     output.into_value().map(Some)
 }
