@@ -1774,7 +1774,7 @@ pub fn sqlite3_leave_mutex_and_close_zombie(
     db.allocation = None;
 }
 
-pub fn sqlite3_errstr(code: ResultCode) -> &'static str {
+pub const fn sqlite3_errstr(code: ResultCode) -> &'static str {
     const UNKNOWN: &str = "unknown error";
     const MESSAGES: [&str; 29] = [
         "not an error",
@@ -1811,10 +1811,14 @@ pub fn sqlite3_errstr(code: ResultCode) -> &'static str {
         516 => "abort due to ROLLBACK",
         100 => "another row available",
         101 => "no more rows available",
-        _ => MESSAGES
-            .get(code.primary().0 as usize)
-            .copied()
-            .unwrap_or(UNKNOWN),
+        _ => {
+            let primary = code.primary().0 as usize;
+            if primary < MESSAGES.len() {
+                MESSAGES[primary]
+            } else {
+                UNKNOWN
+            }
+        }
     }
 }
 

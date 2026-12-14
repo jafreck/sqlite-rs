@@ -118,7 +118,7 @@ impl ProgramBuilder {
     }
 }
 
-pub trait IndexSorterCursor: SorterCursor {
+pub trait IndexSorterCursor: SorterCursor + Send {
     /// Compare the serialized probe to the current sorter key using exactly
     /// this prefix (excluding the rowid or primary-key suffix). If any field
     /// of the current prefix is NULL, return `Less` even for a NULL probe.

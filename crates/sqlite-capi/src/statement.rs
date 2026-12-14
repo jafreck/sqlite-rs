@@ -1,0 +1,373 @@
+//! C statement handles retain their native connection through finalization.
+
+use super::connection::Handle;
+use super::library::{c_bytes, code, misuse};
+use super::sqlite3::{sqlite3, sqlite3_stmt, SQLITE_DONE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW};
+use core::sqliteint::{Encoding, ResultCode, StatementId, StepOutcome};
+use engine::main::part_01::sqlite3_set_errmsg;
+use engine::ConnectionRuntime;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void};
+use std::ptr;
+use std::slice;
+use std::sync::{Arc, Mutex};
+use vm::vdbeapi::Statement;
+use vm::vdbeint::ColumnNameSlot;
+
+struct HandleStmt {
+    db: Arc<Handle>,
+    id: StatementId,
+    strings: Mutex<StatementStrings>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum StringKey {
+    Column(c_int),
+    Parameter(c_int),
+    Sql,
+}
+
+#[derive(Default)]
+struct StatementStrings {
+    reprepare: u32,
+    buffers: HashMap<StringKey, Vec<u8>>,
+}
+
+impl HandleStmt {
+    /// A non-null pointer must be a live C statement allocated by prepare.
+    unsafe fn get<'a>(stmt: *mut sqlite3_stmt) -> Option<&'a Self> {
+        unsafe { stmt.cast::<Self>().as_ref() }
+    }
+
+    fn string(&self, key: StringKey) -> *const c_char {
+        let mut state = self.db.lock();
+        let Ok(statement) = state.runtime.statement(self.id) else {
+            return ptr::null();
+        };
+        let mut strings = self.strings.lock().expect("C statement metadata");
+        let reprepare = statement.code.reprepare_count();
+        if strings.reprepare != reprepare {
+            strings
+                .buffers
+                .retain(|key, _| !matches!(key, StringKey::Column(_)));
+            strings.reprepare = reprepare;
+        }
+        if let Some(buffer) = strings.buffers.get(&key) {
+            return buffer.as_ptr().cast();
+        }
+        let data = match key {
+            StringKey::Column(index) => statement.column_name(index, ColumnNameSlot::Name),
+            StringKey::Parameter(index) => statement.parameter_name(index),
+            StringKey::Sql => statement.sql(),
+        };
+        let Some(data) = data else {
+            return ptr::null();
+        };
+        let mut buffer = Vec::new();
+        if strings.buffers.try_reserve(1).is_err()
+            || buffer.try_reserve_exact(data.len() + 1).is_err()
+        {
+            sqlite3_set_errmsg(state.runtime.connection_mut(), ResultCode::NOMEM, None);
+            return ptr::null();
+        }
+        buffer.extend_from_slice(data);
+        buffer.push(0);
+        let text = buffer.as_ptr().cast();
+        strings.buffers.insert(key, buffer);
+        text
+    }
+}
+
+unsafe fn prepare(
+    db: *mut sqlite3,
+    sql: *const c_char,
+    size: c_int,
+    flags: Option<c_uint>,
+    stmt: *mut *mut sqlite3_stmt,
+    tail: *mut *const c_char,
+) -> c_int {
+    if stmt.is_null() {
+        return misuse("prepare requires a statement output pointer");
+    }
+    unsafe { stmt.write(ptr::null_mut()) };
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        return misuse("prepare requires a connection");
+    };
+    let bytes = if sql.is_null() {
+        None
+    } else if size < 0 {
+        unsafe { c_bytes(sql) }
+    } else {
+        Some(unsafe { slice::from_raw_parts(sql.cast(), size as usize) })
+    };
+    let mut state = handle.lock();
+    let result = match flags {
+        None => state.runtime.prepare(bytes, size),
+        Some(flags) => state.runtime.prepare_v3(bytes, size, flags),
+    };
+    let offset = match &result {
+        Ok(prepared) => Some(prepared.tail),
+        Err(error) => error.tail,
+    };
+    if !tail.is_null() && !sql.is_null() {
+        if let Some(offset) = offset {
+            debug_assert!(bytes.is_some_and(|bytes| offset <= bytes.len()));
+            unsafe { tail.write(sql.add(offset)) };
+        }
+    }
+    match result {
+        Ok(prepared) => {
+            if let Some(id) = prepared.statement {
+                let handle = Box::new(HandleStmt {
+                    db: unsafe { Handle::retain(db) },
+                    id,
+                    strings: Mutex::default(),
+                });
+                unsafe { stmt.write(Box::into_raw(handle).cast()) };
+            }
+            SQLITE_OK
+        }
+        Err(error) => error.error.code.0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare(
+    db: *mut sqlite3,
+    sql: *const c_char,
+    size: c_int,
+    stmt: *mut *mut sqlite3_stmt,
+    tail: *mut *const c_char,
+) -> c_int {
+    unsafe { prepare(db, sql, size, None, stmt, tail) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare_v2(
+    db: *mut sqlite3,
+    sql: *const c_char,
+    size: c_int,
+    stmt: *mut *mut sqlite3_stmt,
+    tail: *mut *const c_char,
+) -> c_int {
+    unsafe { prepare(db, sql, size, Some(0), stmt, tail) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare_v3(
+    db: *mut sqlite3,
+    sql: *const c_char,
+    size: c_int,
+    flags: c_uint,
+    stmt: *mut *mut sqlite3_stmt,
+    tail: *mut *const c_char,
+) -> c_int {
+    unsafe { prepare(db, sql, size, Some(flags), stmt, tail) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_handle(stmt: *mut sqlite3_stmt) -> *mut sqlite3 {
+    unsafe { HandleStmt::get(stmt) }.map_or(ptr::null_mut(), |stmt| {
+        Arc::as_ptr(&stmt.db).cast_mut().cast()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
+    let Some(handle) = (unsafe { HandleStmt::get(stmt) }) else {
+        return misuse("step requires a prepared statement");
+    };
+    match handle.db.lock().runtime.step(handle.id) {
+        Ok(StepOutcome::Row) => SQLITE_ROW,
+        Ok(StepOutcome::Done) => SQLITE_DONE,
+        Err(error) => error.code.0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
+    unsafe { HandleStmt::get(stmt) }.map_or(SQLITE_OK, |stmt| {
+        code(stmt.db.lock().runtime.reset(stmt.id))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
+    if stmt.is_null() {
+        return SQLITE_OK;
+    }
+    // Finalization consumes this C handle, regardless of the statement result.
+    let stmt = unsafe { Box::from_raw(stmt.cast::<HandleStmt>()) };
+    let result = stmt.db.lock().runtime.finalize(stmt.id);
+    code(result)
+}
+
+macro_rules! bind_value {
+    ($api:ident, $native:ident $(, $value:ident : $ty:ty)?) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $api(stmt: *mut sqlite3_stmt, index: c_int $(, $value: $ty)?) -> c_int {
+            let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+                return misuse("bind requires a prepared statement");
+            };
+            code(stmt.db.lock().runtime.with_statement(stmt.id, |statement, host| {
+                statement.$native(host, index $(, $value)?)
+            }))
+        }
+    };
+}
+
+bind_value!(sqlite3_bind_null, bind_null);
+bind_value!(sqlite3_bind_int, bind_int, value: c_int);
+bind_value!(sqlite3_bind_int64, bind_int64, value: i64);
+bind_value!(sqlite3_bind_double, bind_double, value: c_double);
+bind_value!(sqlite3_bind_zeroblob, bind_zeroblob, size: c_int);
+bind_value!(sqlite3_bind_zeroblob64, bind_zeroblob64, size: u64);
+
+fn inspect(stmt: &HandleStmt, read: impl FnOnce(&Statement) -> c_int) -> c_int {
+    stmt.db.lock().runtime.statement(stmt.id).map_or(0, read)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_bind_parameter_count(stmt: *mut sqlite3_stmt) -> c_int {
+    unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| {
+        inspect(stmt, |native| native.parameter_count() as c_int)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_bind_parameter_index(
+    stmt: *mut sqlite3_stmt,
+    name: *const c_char,
+) -> c_int {
+    match (unsafe { HandleStmt::get(stmt) }, unsafe { c_bytes(name) }) {
+        (Some(stmt), Some(name)) => inspect(stmt, |native| {
+            native.parameter_index(name).unwrap_or(0) as c_int
+        }),
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_bind_parameter_name(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+) -> *const c_char {
+    unsafe { HandleStmt::get(stmt) }
+        .map_or(ptr::null(), |stmt| stmt.string(StringKey::Parameter(index)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_sql(stmt: *mut sqlite3_stmt) -> *const c_char {
+    unsafe { HandleStmt::get(stmt) }.map_or(ptr::null(), |stmt| stmt.string(StringKey::Sql))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int {
+    unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| {
+        inspect(stmt, |native| native.column_count() as c_int)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_name(
+    stmt: *mut sqlite3_stmt,
+    column: c_int,
+) -> *const c_char {
+    unsafe { HandleStmt::get(stmt) }
+        .map_or(ptr::null(), |stmt| stmt.string(StringKey::Column(column)))
+}
+
+unsafe fn with_stmt<T>(
+    stmt: *mut sqlite3_stmt,
+    default: T,
+    read: impl FnOnce(&mut ConnectionRuntime, StatementId) -> Option<T>,
+) -> T {
+    let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+        return default;
+    };
+    read(&mut stmt.db.lock().runtime, stmt.id).unwrap_or(default)
+}
+
+macro_rules! column_result {
+    ($api:ident, $native:ident, $ret:ty, $default:expr, $to_c:expr $(, $arg:expr)?) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $api(stmt: *mut sqlite3_stmt, column: c_int) -> $ret {
+            unsafe {
+                with_stmt(stmt, $default, |runtime, id| {
+                    runtime.with_statement(id, |statement, host| {
+                        statement.$native(host, column $(, $arg)?).map($to_c)
+                    }).ok()
+                })
+            }
+        }
+    };
+}
+
+column_result!(
+    sqlite3_column_double,
+    column_double,
+    c_double,
+    0.0,
+    std::convert::identity
+);
+column_result!(
+    sqlite3_column_int,
+    column_int,
+    c_int,
+    0,
+    std::convert::identity
+);
+column_result!(
+    sqlite3_column_int64,
+    column_int64,
+    i64,
+    0,
+    std::convert::identity
+);
+column_result!(
+    sqlite3_column_type,
+    column_type,
+    c_int,
+    SQLITE_NULL,
+    |kind| kind as c_int
+);
+column_result!(
+    sqlite3_column_bytes,
+    column_bytes,
+    c_int,
+    0,
+    |n| n as c_int,
+    Encoding::Utf8
+);
+column_result!(
+    sqlite3_column_blob,
+    column_blob,
+    *const c_void,
+    ptr::null(),
+    |data: Option<&[u8]>| data
+        .filter(|data| !data.is_empty())
+        .map_or(ptr::null(), |data| data.as_ptr().cast())
+);
+column_result!(
+    sqlite3_column_text,
+    column_terminated_text,
+    *const c_uchar,
+    ptr::null(),
+    |data: Option<&[u8]>| data.map_or(ptr::null(), <[u8]>::as_ptr),
+    Encoding::Utf8
+);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_status(
+    stmt: *mut sqlite3_stmt,
+    op: c_int,
+    reset: c_int,
+) -> c_int {
+    unsafe {
+        with_stmt(stmt, 0, |runtime, id| {
+            runtime
+                .with_statement(id, |statement, _| statement.status(op, reset != 0))
+                .ok()
+        })
+    }
+}

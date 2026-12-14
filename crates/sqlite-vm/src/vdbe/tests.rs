@@ -44,7 +44,7 @@ struct Host {
     first_cursor_close_error: Option<DbError>,
     virtual_rowid: Option<i64>,
     sorter_opens: Vec<(Arc<KeyInfo>, Option<NonZeroU16>, usize)>,
-    sorter_closes: Rc<Cell<usize>>,
+    sorter_closes: Arc<AtomicUsize>,
     sorter_error: Option<DbError>,
     sorter_compare_error: Option<DbError>,
     sorter_close_error: Option<DbError>,
@@ -312,8 +312,11 @@ impl SorterHost for Host {
         key: Arc<KeyInfo>,
         stable_prefix: Option<NonZeroU16>,
     ) -> DbResult<Box<dyn IndexSorterCursor>> {
-        self.sorter_opens
-            .push((Arc::clone(&key), stable_prefix, self.sorter_closes.get()));
+        self.sorter_opens.push((
+            Arc::clone(&key),
+            stable_prefix,
+            self.sorter_closes.load(AtomicOrdering::Relaxed),
+        ));
         if let Some(error) = self.sorter_error.take() {
             return Err(error);
         }
@@ -333,7 +336,7 @@ impl SorterHost for Host {
             )?));
         }
         Ok(Box::new(TestSorter {
-            closes: Rc::clone(&self.sorter_closes),
+            closes: Arc::clone(&self.sorter_closes),
             compare_error: self.sorter_compare_error.take(),
             close_error: self.sorter_close_error.take(),
         }))
@@ -341,7 +344,7 @@ impl SorterHost for Host {
 }
 
 struct TestSorter {
-    closes: Rc<Cell<usize>>,
+    closes: Arc<AtomicUsize>,
     compare_error: Option<DbError>,
     close_error: Option<DbError>,
 }
@@ -369,7 +372,7 @@ impl SorterCursor for TestSorter {
     }
 
     fn close(self: Box<Self>) -> DbResult<()> {
-        self.closes.set(self.closes.get() + 1);
+        self.closes.fetch_add(1, AtomicOrdering::Relaxed);
         self.close_error.map_or(Ok(()), Err)
     }
 }
@@ -2841,7 +2844,7 @@ fn sorter_open_passes_key_and_prefix_and_replaces_the_cursor() {
         assert_eq!((*prefix, *closes), expected);
     }
     assert!(matches!(vm.step(&mut host), Ok(Step::Done)));
-    assert_eq!(host.sorter_closes.get(), 2);
+    assert_eq!(host.sorter_closes.load(AtomicOrdering::Relaxed), 2);
 }
 
 #[test]
@@ -2867,7 +2870,7 @@ fn sorter_open_reports_the_host_error_without_installing_a_cursor() {
     assert_eq!(vm.step(&mut host).err(), Some(failure.clone()));
     assert_eq!(host.errors, [(Pc(0), failure)]);
     assert!(vm.cursor_slot(CursorId(0)).unwrap().is_none());
-    assert_eq!(host.sorter_closes.get(), 0);
+    assert_eq!(host.sorter_closes.load(AtomicOrdering::Relaxed), 0);
 }
 
 #[test]
@@ -2951,7 +2954,10 @@ fn sorter_compare_failure_aborts_before_either_branch_and_closes_the_sorter() {
         .set_value(Value::Blob(vec![2, 8]));
     assert_eq!(vm.step(&mut host).err(), Some(failure.clone()));
     assert_eq!(host.errors, [(Pc(2), failure)]);
-    assert_eq!((host.rows, host.sorter_closes.get()), (0, 1));
+    assert_eq!(
+        (host.rows, host.sorter_closes.load(AtomicOrdering::Relaxed)),
+        (0, 1)
+    );
 }
 
 #[test]
@@ -3080,7 +3086,7 @@ fn cursor_opcodes_use_base_host_and_halt_ignores_consumed_sorter_status() {
     assert_eq!(row_value(&mut vm, &mut host), 51);
     assert!(matches!(vm.step(&mut host), Ok(Step::Done)));
     assert_eq!(host.finished, [(ConflictAction::None, None, 0)]);
-    assert_eq!(host.sorter_closes.get(), 1);
+    assert_eq!(host.sorter_closes.load(AtomicOrdering::Relaxed), 1);
 }
 
 #[test]

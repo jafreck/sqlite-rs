@@ -1,0 +1,258 @@
+//! Process-wide C entry points backed by the native library.
+
+use crate::sqlite3::SQLITE_ABORT_ROLLBACK;
+use core::malloc::{self, Allocation};
+use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
+use core::sqliteint::{DbResult, ResultCode};
+use core::{status, util};
+use engine::main::{part_01 as main, part_02};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ptr;
+use std::sync::{LazyLock, Mutex};
+
+pub(super) fn code(result: DbResult<()>) -> c_int {
+    result.map_or_else(|error| error.code.0, |()| ResultCode::OK.0)
+}
+
+pub(super) fn misuse(message: &'static str) -> c_int {
+    log(ResultCode::MISUSE, message.as_bytes());
+    ResultCode::MISUSE.0
+}
+
+fn log(code: ResultCode, message: &[u8]) {
+    sqlite3_log(
+        code,
+        b"%s",
+        &[PrintfArg::Text(Some(message))],
+        &mut PrintfContext::default(),
+    )
+    .expect("fixed log format");
+}
+
+/// The caller supplies a C string that is valid for the duration of the borrow.
+pub(super) unsafe fn c_bytes<'a>(text: *const c_char) -> Option<&'a [u8]> {
+    if text.is_null() {
+        None
+    } else {
+        Some(unsafe { CStr::from_ptr(text) }.to_bytes())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_initialize() -> c_int {
+    code(main::sqlite3_initialize())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_shutdown() -> c_int {
+    code(main::sqlite3_shutdown())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_reset_auto_extension() {
+    engine::loadext::sqlite3_reset_auto_extension();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_enable_shared_cache(enabled: c_int) -> c_int {
+    storage::btree::page::sqlite3_enable_shared_cache(enabled != 0).0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_sleep(ms: c_int) -> c_int {
+    match main::sqlite3_initialize().and_then(|()| part_02::sqlite3_sleep(ms)) {
+        Ok(elapsed) => elapsed,
+        Err(error) => {
+            log(error.code, error.message_bytes());
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_complete(sql: *const c_char) -> c_int {
+    syntax::complete::sqlite3_complete(unsafe { c_bytes(sql) }).into()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_incomplete(sql: *const c_char) -> i64 {
+    syntax::complete::sqlite3_incomplete(unsafe { c_bytes(sql) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stricmp(left: *const c_char, right: *const c_char) -> c_int {
+    util::stricmp(unsafe { c_bytes(left) }, unsafe { c_bytes(right) })
+}
+
+const ERROR_STRING_SIZE: usize = 40;
+
+const fn c_error(code: i32) -> [c_char; ERROR_STRING_SIZE] {
+    let message = main::sqlite3_errstr(ResultCode(code)).as_bytes();
+    assert!(message.len() < ERROR_STRING_SIZE);
+    let mut buffer = [0; ERROR_STRING_SIZE];
+    let mut i = 0;
+    while i < message.len() {
+        buffer[i] = message[i] as c_char;
+        i += 1;
+    }
+    buffer
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_errstr(code: c_int) -> *const c_char {
+    static MESSAGES: [[c_char; ERROR_STRING_SIZE]; 29] = {
+        let mut messages = [[0; ERROR_STRING_SIZE]; 29];
+        let mut i = 0;
+        while i < messages.len() {
+            messages[i] = c_error(i as i32);
+            i += 1;
+        }
+        messages
+    };
+    static ROW: [c_char; ERROR_STRING_SIZE] = c_error(ResultCode::ROW.0);
+    static DONE: [c_char; ERROR_STRING_SIZE] = c_error(ResultCode::DONE.0);
+    static ROLLBACK: [c_char; ERROR_STRING_SIZE] = c_error(SQLITE_ABORT_ROLLBACK);
+    static UNKNOWN: [c_char; ERROR_STRING_SIZE] = c_error(255);
+    match ResultCode(code) {
+        ResultCode::ROW => ROW.as_ptr(),
+        ResultCode::DONE => DONE.as_ptr(),
+        ResultCode(SQLITE_ABORT_ROLLBACK) => ROLLBACK.as_ptr(),
+        code => MESSAGES
+            .get(code.primary().0 as usize)
+            .unwrap_or(&UNKNOWN)
+            .as_ptr(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_release_memory(bytes: c_int) -> c_int {
+    malloc::sqlite3_release_memory(bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_soft_heap_limit64(bytes: i64) -> i64 {
+    if main::sqlite3_initialize().is_err() {
+        return -1;
+    }
+    malloc::sqlite3_soft_heap_limit64(bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_hard_heap_limit64(bytes: i64) -> i64 {
+    if main::sqlite3_initialize().is_err() {
+        return -1;
+    }
+    malloc::sqlite3_hard_heap_limit64(bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_memory_used() -> i64 {
+    malloc::sqlite3_memory_used()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_memory_highwater(reset: c_int) -> i64 {
+    malloc::sqlite3_memory_highwater(reset != 0)
+}
+
+macro_rules! status_api {
+    ($name:ident, $output:ty) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(
+            op: c_int,
+            current: *mut $output,
+            highwater: *mut $output,
+            reset: c_int,
+        ) -> c_int {
+            if current.is_null() || highwater.is_null() {
+                return misuse("status requires two output pointers");
+            }
+            match status::$name(op, reset != 0) {
+                Ok((now, peak)) => {
+                    // The C caller lends writable outputs; they may alias.
+                    unsafe {
+                        current.write(now);
+                        highwater.write(peak);
+                    }
+                    ResultCode::OK.0
+                }
+                Err(error) => {
+                    if error.code == ResultCode::MISUSE {
+                        log(error.code, error.message_bytes());
+                    }
+                    error.code.0
+                }
+            }
+        }
+    };
+}
+
+status_api!(sqlite3_status, c_int);
+status_api!(sqlite3_status64, i64);
+
+// Keep the native allocation (including its heap charge) alive until C
+// releases it. The address is only a key; never rebuild pointers from it.
+static ALLOCATIONS: LazyLock<Mutex<HashMap<usize, Allocation>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_malloc(size: c_int) -> *mut c_void {
+    sqlite3_malloc64(size.max(0) as u64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_malloc64(size: u64) -> *mut c_void {
+    if main::sqlite3_initialize().is_err() {
+        return ptr::null_mut();
+    }
+    let Ok(Some(mut allocation)) = malloc::sqlite3_malloc64(size) else {
+        return ptr::null_mut();
+    };
+    let data = allocation.as_mut().as_mut_ptr();
+    // The Unix default allocator returns malloc-aligned memory. Do not
+    // expose a buffer from a Rust allocator that does not meet the C ABI.
+    if data.addr() % 8 != 0 {
+        log(ResultCode::NOMEM, b"native heap block is not C-aligned");
+        return ptr::null_mut();
+    }
+    let mut blocks = ALLOCATIONS.lock().expect("C allocation registry");
+    if blocks.try_reserve(1).is_err() {
+        return ptr::null_mut();
+    }
+    blocks.insert(data.addr(), allocation);
+    data.cast()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_free(data: *mut c_void) {
+    if !data.is_null() {
+        let allocation = ALLOCATIONS
+            .lock()
+            .expect("C allocation registry")
+            .remove(&data.addr());
+        if allocation.is_none() {
+            misuse("sqlite3_free requires a SQLite allocation");
+        }
+        malloc::sqlite3_free(allocation);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_msize(data: *mut c_void) -> u64 {
+    if data.is_null() {
+        return 0;
+    }
+    let size = ALLOCATIONS
+        .lock()
+        .expect("C allocation registry")
+        .get(&data.addr())
+        .map(Allocation::size);
+    match size {
+        Some(size) => size as u64,
+        None => {
+            misuse("sqlite3_msize requires a SQLite allocation");
+            0
+        }
+    }
+}

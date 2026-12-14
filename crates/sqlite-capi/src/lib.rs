@@ -2,5 +2,9 @@
 
 #![deny(dead_code)]
 
+mod connection;
+mod library;
+mod statement;
+
 pub mod sqlite3;
 pub mod sqlite3ext;

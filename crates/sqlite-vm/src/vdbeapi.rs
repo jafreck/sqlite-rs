@@ -1333,6 +1333,16 @@ impl Statement {
         self.read_column(host, index, |value| value_text(value, encoding))
     }
 
+    /// Like column_text, but includes the terminator in the returned slice.
+    pub fn column_terminated_text(
+        &mut self,
+        host: &mut dyn StatementHost,
+        index: i32,
+        encoding: Encoding,
+    ) -> DbResult<Option<&[u8]>> {
+        self.read_column(host, index, |value| value.terminated_text(encoding))
+    }
+
     pub fn column_bytes(
         &mut self,
         host: &mut dyn StatementHost,

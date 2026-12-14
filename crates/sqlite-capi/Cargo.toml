@@ -10,6 +10,9 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 core = { path = "../core" }
 vfs = { path = "../sqlite-vfs" }
+storage = { path = "../sqlite-storage" }
+syntax = { path = "../sqlite-syntax" }
+vm = { path = "../sqlite-vm" }
 engine = { path = "../sqlite-engine" }
 fts3-fts4 = { path = "../sqlite-fts3" }
 fts5 = { path = "../sqlite-fts5" }

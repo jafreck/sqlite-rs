@@ -1950,14 +1950,14 @@ mod tests {
         finished_journal: Option<NonZeroU32>,
         cookie: Option<i32>,
         schema: Schema,
-        sorter_events: std::rc::Rc<std::cell::RefCell<Vec<Event>>>,
+        sorter_events: Arc<std::sync::Mutex<Vec<Event>>>,
         tree: Option<(&'a mut Btree, &'a BtreeGuard<'a>)>,
         inspect_preupdate: bool,
         preupdate_seen: bool,
         named_preupdate_table: Option<(DbId, u32)>,
     }
 
-    struct TestSorter(std::rc::Rc<std::cell::RefCell<Vec<Event>>>);
+    struct TestSorter(Arc<std::sync::Mutex<Vec<Event>>>);
 
     impl SorterCursor for TestSorter {
         fn write(&mut self, _: &Mem<'_>) -> DbResult<()> {
@@ -1981,7 +1981,7 @@ mod tests {
         }
 
         fn close(self: Box<Self>) -> DbResult<()> {
-            self.0.borrow_mut().push(Event::SorterClose);
+            self.0.lock().unwrap().push(Event::SorterClose);
             Ok(())
         }
     }
@@ -2147,7 +2147,8 @@ mod tests {
             stable_prefix: Option<NonZeroU16>,
         ) -> DbResult<Box<dyn IndexSorterCursor>> {
             self.sorter_events
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push(Event::SorterOpen(stable_prefix));
             Ok(Box::new(TestSorter(self.sorter_events.clone())))
         }
@@ -2980,7 +2981,7 @@ mod tests {
         assert!(matches!(stmt.step(&mut host), Ok(Step::Busy(error)) if error == failure));
         assert!(!stmt.busy());
         assert_eq!(
-            *host.sorter_events.borrow(),
+            *host.sorter_events.lock().unwrap(),
             [Event::SorterOpen(None), Event::SorterClose]
         );
         assert_eq!(host.halted_with, [Some(failure.code)]);
@@ -2989,7 +2990,7 @@ mod tests {
 
         assert!(matches!(stmt.step(&mut host), Ok(Step::Done)));
         assert_eq!(
-            *host.sorter_events.borrow(),
+            *host.sorter_events.lock().unwrap(),
             [
                 Event::SorterOpen(None),
                 Event::SorterClose,
@@ -3129,7 +3130,7 @@ mod tests {
         assert!(matches!(statement.step(&mut host), Ok(Step::Done)));
         assert!(host.lock_masks.is_empty());
         assert_eq!(
-            *host.sorter_events.borrow(),
+            *host.sorter_events.lock().unwrap(),
             [Event::SorterOpen(NonZeroU16::new(1)), Event::SorterClose]
         );
     }
@@ -3147,7 +3148,7 @@ mod tests {
             let mut statement = VmState::new(Arc::new(program.finish().unwrap()), &host).unwrap();
             assert!(matches!(statement.step(&mut host), Err(error) if error == expected));
         }
-        assert!(host.sorter_events.borrow().is_empty());
+        assert!(host.sorter_events.lock().unwrap().is_empty());
     }
 
     #[test]
