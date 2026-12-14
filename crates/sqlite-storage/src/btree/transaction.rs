@@ -27,7 +27,7 @@ use crate::pager::journal::JournalPager;
 use crate::pager::{ClosePolicy, DbPage, JournalMode, Pager, Pgno};
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
 use core::sqliteint::{
-    BusyHandler, DbError, DbResult, FileName, InterruptFlag, ResultCode, SavepointOp,
+    BusyHandler, DbError, DbResult, FileName, InterruptFlag, ResultCode, SavepointOp, Schema,
     SQLITE_DEFAULT_MMAP_SIZE, SQLITE_DEFAULT_SYNCHRONOUS, SQLITE_DEFAULT_WAL_SYNCHRONOUS,
 };
 use core::sqlitelimit::{SQLITE_DEFAULT_CACHE_SIZE, SQLITE_MAX_PAGE_SIZE};
@@ -431,9 +431,22 @@ fn remove_from_sharing_list(cache: Arc<BtShared>) -> Option<BtShared> {
 /// other connections' cursors remain registered on the shared cache.
 pub fn close(
     locks: &mut BtreeLocks,
+    tree: Btree,
+    policy: ClosePolicy,
+    interrupt: &InterruptFlag,
+) -> DbResult<()> {
+    close_with_schema(locks, tree, policy, interrupt, drop)
+}
+
+/// Like [`close`], but transfers an existing schema only on the final close
+/// of its cache. Cleanup runs after detaching, outside B-tree data and
+/// registry guards, before any error can be returned from pager teardown.
+pub fn close_with_schema(
+    locks: &mut BtreeLocks,
     mut tree: Btree,
     policy: ClosePolicy,
     interrupt: &InterruptFlag,
+    cleanup_schema: impl FnOnce(Schema),
 ) -> DbResult<()> {
     let rollback = {
         let guard = tree.enter(locks)?;
@@ -450,6 +463,9 @@ pub fn close(
     }
     if let Some(cache) = cache {
         let mut shared = cache.state.into_inner();
+        if let Some(schema) = shared.schema.take() {
+            cleanup_schema(schema);
+        }
         trip_all_cursors_locked(&mut shared, ABORT_ROLLBACK, false)?;
         unlock_btree_if_unused(&mut shared);
         free_temp_space(&mut shared);
@@ -2241,6 +2257,77 @@ mod tests {
         );
         drop(guard);
         close_tree(&mut reader_locks, reader);
+    }
+
+    #[test]
+    fn close_with_schema_transfers_only_the_last_shared_schema() {
+        if !isolated("close_with_schema_transfers_only_the_last_shared_schema") {
+            return;
+        }
+        let vfs = vfs();
+        let name = filename(b"shared-schema");
+        let flags = WRITE_FLAGS | OPEN_MEMORY | OPEN_SHARED_CACHE | OpenFlags::URI;
+        let mut locks = BtreeLocks::default();
+        let mut peer_locks = BtreeLocks::default();
+        let tree = open(&mut locks, Arc::clone(&vfs), Some(&name), 0, flags).unwrap();
+        let peer = open(&mut peer_locks, Arc::clone(&vfs), Some(&name), 0, flags).unwrap();
+        let cache_id = tree.id();
+        assert_eq!(peer.id(), cache_id);
+
+        let guard = tree.enter(&locks).unwrap();
+        mutation::with_schema(&tree, &guard, |schema| schema.cookie = 42).unwrap();
+        drop(guard);
+        let policy = ClosePolicy::NoCheckpoint;
+        let interrupt = InterruptFlag::default();
+        close_with_schema(&mut locks, tree, policy, &interrupt, |_| {
+            panic!("a peer still owns the schema");
+        })
+        .unwrap();
+
+        let guard = peer.enter(&peer_locks).unwrap();
+        let cookie = mutation::with_existing_schema(&peer, &guard, |schema| {
+            schema.map(|schema| schema.cookie)
+        })
+        .unwrap();
+        assert_eq!(cookie, Some(42));
+        drop(guard);
+
+        let mut transferred = None;
+        close_with_schema(&mut peer_locks, peer, policy, &interrupt, |schema| {
+            assert!(SHARED_CACHES.try_lock().is_ok());
+            let reopened = open(&mut locks, vfs, Some(&name), 0, flags).unwrap();
+            assert_ne!(reopened.id(), cache_id);
+            close_with_schema(&mut locks, reopened, policy, &interrupt, |_| {
+                panic!("reopened cache has no schema");
+            })
+            .unwrap();
+            transferred = Some(schema);
+        })
+        .unwrap();
+        assert_eq!(transferred.unwrap().cookie, 42);
+    }
+
+    #[test]
+    fn close_with_schema_transfers_a_private_schema() {
+        if !isolated("close_with_schema_transfers_a_private_schema") {
+            return;
+        }
+        let mut locks = BtreeLocks::default();
+        let tree = open(&mut locks, vfs(), None, BTREE_MEMORY, WRITE_FLAGS).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        mutation::with_schema(&tree, &guard, |schema| schema.generation = 7).unwrap();
+        drop(guard);
+
+        let mut generation = None;
+        close_with_schema(
+            &mut locks,
+            tree,
+            ClosePolicy::NoCheckpoint,
+            &InterruptFlag::default(),
+            |schema| generation = Some(schema.generation),
+        )
+        .unwrap();
+        assert_eq!(generation, Some(7));
     }
 
     #[test]
