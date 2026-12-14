@@ -5,8 +5,8 @@
 use crate::btmutex::{BtreeGuard, BtreeId, BtreeLocks, ConnectionId};
 use crate::btreeint::{BtSharedState, BtreeState, CursorData, TableLockKind};
 use crate::pager::{
-    dispatch_file_control, ClosePolicy, JournalFileIdentity, PagerFileAccess, PagerFileIdentity,
-    PagerFilenames, Pgno, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
+    dispatch_file_control, lock_database_file, ClosePolicy, JournalFileIdentity, PagerFileAccess,
+    PagerFileIdentity, PagerFilenames, Pgno, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
 };
 use core::sqliteint::{
     CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName, InterruptFlag, KeyInfo,
@@ -176,6 +176,15 @@ impl Btree {
     /// database has not opened a VFS file.
     pub fn database_file_identity(&self, guard: &BtreeGuard<'_>) -> DbResult<PagerFileIdentity> {
         self.with_pager_files(guard, |files| files.database_id)
+    }
+
+    /// Query the byte length through the live database file's VFS.
+    /// Returns `None` if the pager has no open database file.
+    pub fn database_file_size(&self, guard: &BtreeGuard<'_>) -> DbResult<Option<u64>> {
+        let file = self.with_pager_files(guard, |files| files.database_file.cloned())?;
+        file.as_deref()
+            .map(|file| lock_database_file(file)?.file_size())
+            .transpose()
     }
 
     /// The journal slot SQLite would return now: the live WAL if open,

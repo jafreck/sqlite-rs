@@ -1307,7 +1307,7 @@ mod tests {
     use std::time::Duration;
     use vfs::os::{
         vfs_register, FullPath, IoMethods, ShmLock, ShmMapping, ShmRegion, VfsEntropy,
-        IOERR_ACCESS, IOERR_FSYNC, IOERR_SHMMAP, IOERR_UNLOCK,
+        IOERR_ACCESS, IOERR_FSTAT, IOERR_FSYNC, IOERR_SHMMAP, IOERR_UNLOCK,
     };
 
     const DB: &[u8] = b"/pager-test";
@@ -1345,6 +1345,7 @@ mod tests {
         actual_db_lock: Option<LockLevel>,
         fail_full_unlock: bool,
         reserved_elsewhere: bool,
+        fail_db_size: bool,
         journal_reopen: Option<ReopenFault>,
         fail_journal_write: Option<u64>,
         fail_journal_sync: bool,
@@ -1527,7 +1528,11 @@ mod tests {
             Ok(())
         }
         fn file_size(&mut self) -> DbResult<u64> {
-            Ok(self.model.lock().unwrap().files[&self.name].len() as u64)
+            let model = self.model.lock().unwrap();
+            if self.name == DB && model.fail_db_size {
+                return Err(DbError::new(IOERR_FSTAT, "test database size failure"));
+            }
+            Ok(model.files[&self.name].len() as u64)
         }
         fn lock(&mut self, level: LockLevel) -> DbResult<()> {
             let mut model = self.model.lock().unwrap();
@@ -2001,6 +2006,54 @@ mod tests {
                 .code,
             ResultCode::NOTFOUND
         );
+    }
+
+    #[test]
+    fn btree_database_file_size_uses_the_open_vfs_file() {
+        if !isolated("btree_database_file_size_uses_the_open_vfs_file") {
+            return;
+        }
+        let (vfs, ops) = fixture(Vec::new(), 512);
+        let mut locks = BtreeLocks::default();
+        let flags = OpenFlags::READ_WRITE | OpenFlags::MAIN_DB;
+        let tree =
+            transaction::open(&mut locks, vfs.clone(), Some(&filename(DB)), 0, flags).unwrap();
+        let memory =
+            transaction::open(&mut locks, vfs, Some(&filename(b":memory:")), 0, flags).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        let memory_guard = memory.enter(&locks).unwrap();
+        ops.0.lock().unwrap().events.clear();
+
+        assert_eq!(
+            tree.database_file_size(&BtreeLocks::default().enter_all())
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(memory.database_file_size(&memory_guard).unwrap(), None);
+        assert_eq!(tree.database_file_size(&guard).unwrap(), Some(0));
+
+        ops.0
+            .lock()
+            .unwrap()
+            .files
+            .get_mut(DB)
+            .unwrap()
+            .resize(37, 0);
+        assert_eq!(tree.database_file_size(&guard).unwrap(), Some(37));
+
+        ops.0.lock().unwrap().fail_db_size = true;
+        assert_eq!(
+            tree.database_file_size(&guard),
+            Err(DbError::new(IOERR_FSTAT, "test database size failure"))
+        );
+        assert!(!ops
+            .0
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Open(..))));
     }
 
     #[test]
