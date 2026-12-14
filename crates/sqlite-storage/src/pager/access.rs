@@ -1292,7 +1292,7 @@ mod tests {
     use super::*;
     use crate::btmutex::BtreeLocks;
     use crate::btree::{mutation, transaction, TransactionRequest};
-    use crate::pager::journal::JournalOps;
+    use crate::pager::journal::{JournalOps, FCNTL_BUSYHANDLER};
     use crate::pager::state::read_super_journal;
     use crate::pager::JournalFileIdentity;
     use crate::wal::WalFrame;
@@ -1329,6 +1329,7 @@ mod tests {
         SyncControl(Option<Box<[u8]>>),
         Playback(u64),
         MmapLimit,
+        BusyHandler,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1606,6 +1607,14 @@ mod tests {
             match control {
                 FileControl::MmapSize(_) => {
                     self.model.lock().unwrap().events.push(Event::MmapLimit);
+                    Ok(())
+                }
+                FileControl::Custom {
+                    opcode: FCNTL_BUSYHANDLER,
+                    argument,
+                } => {
+                    assert!(argument.is::<BusyHandler>());
+                    self.model.lock().unwrap().events.push(Event::BusyHandler);
                     Ok(())
                 }
                 FileControl::Custom {
@@ -2425,6 +2434,97 @@ mod tests {
         assert!(ops.0.lock().unwrap().events.is_empty());
         pager.unref_not_null(cached);
         pager.unref_page_one(one, &mut ops);
+    }
+
+    #[test]
+    fn btree_retries_shared_lock_before_unlocking_and_registers_busy_handler_once() {
+        if !isolated("btree_retries_shared_lock_before_unlocking_and_registers_busy_handler_once") {
+            return;
+        }
+        use crate::btmutex::BtreeLocks;
+        use crate::btree::transaction::{self, BeginOptions};
+        use crate::btree::TransactionRequest;
+        use crate::pager::ClosePolicy;
+
+        let (vfs, ops) = fixture(Vec::new(), 512);
+        let mut locks = BtreeLocks::default();
+        let mut tree = transaction::open(
+            &mut locks,
+            vfs,
+            Some(&filename(DB)),
+            0,
+            OpenFlags::READ_WRITE | OpenFlags::MAIN_DB,
+        )
+        .unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        let open_events = ops.0.lock().unwrap().events.len();
+        // A refusal must not disable forwarding for subsequent operations.
+        for retry in [false, true] {
+            let model = Arc::clone(&ops.0);
+            let start = {
+                let mut model = model.lock().unwrap();
+                model.blocked.push_back(LockLevel::Shared);
+                model.events.len()
+            };
+            let mut busy = BusyHandler::new(Some(Box::new(move |count| {
+                assert_eq!(count, 0);
+                assert_eq!(
+                    model.lock().unwrap().events[start..],
+                    [Event::Lock(LockLevel::Shared)]
+                );
+                retry
+            })));
+            let result = transaction::begin_transaction(
+                &mut tree,
+                &guard,
+                TransactionRequest::Read,
+                None,
+                BeginOptions {
+                    busy: Some(&mut busy),
+                    ..BeginOptions::default()
+                },
+            );
+            let model = ops.0.lock().unwrap();
+            if retry {
+                result.unwrap();
+                assert_eq!(busy.count, 1);
+                assert_eq!(
+                    model.events[start..start + 2],
+                    [
+                        Event::Lock(LockLevel::Shared),
+                        Event::Lock(LockLevel::Shared)
+                    ]
+                );
+            } else {
+                assert_eq!(result.unwrap_err().code, ResultCode::BUSY);
+                assert_eq!(busy.count, -1);
+                assert_eq!(
+                    model.events[start..],
+                    [
+                        Event::Lock(LockLevel::Shared),
+                        Event::Unlock(LockLevel::None)
+                    ]
+                );
+            }
+        }
+        let model = ops.0.lock().unwrap();
+        assert_eq!(
+            model.events[..open_events]
+                .iter()
+                .filter(|event| **event == Event::BusyHandler)
+                .count(),
+            1
+        );
+        assert!(!model.events[open_events..].contains(&Event::BusyHandler));
+        drop(model);
+        drop(guard);
+        transaction::close(
+            &mut locks,
+            tree,
+            ClosePolicy::NoCheckpoint,
+            &InterruptFlag::default(),
+        )
+        .unwrap();
     }
 
     #[test]

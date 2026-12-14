@@ -13,6 +13,40 @@ fn memory() -> ConnectionRuntime {
 }
 
 #[test]
+fn incremental_vacuum_uses_the_live_database_mode_and_freelist() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"PRAGMA auto_vacuum=INCREMENTAL;\
+              CREATE TABLE t(x);\
+              INSERT INTO t VALUES(zeroblob(30000));\
+              DELETE FROM t;",
+        ),
+        None,
+    )
+    .unwrap();
+    let pragma_int = |db: &mut ConnectionRuntime, pragma: &[u8]| {
+        let mut value = None;
+        db.exec(
+            Some(pragma),
+            Some(&mut |_, _, row| {
+                let bytes = row.unwrap()[0].as_deref().unwrap();
+                value = Some(std::str::from_utf8(bytes).unwrap().parse::<i32>().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+        value.unwrap()
+    };
+    assert_eq!(pragma_int(&mut db, b"PRAGMA auto_vacuum"), 2);
+    let before = pragma_int(&mut db, b"PRAGMA freelist_count");
+    assert!(before > 1);
+    db.exec(Some(b"PRAGMA incremental_vacuum(1)"), None).unwrap();
+    assert_eq!(pragma_int(&mut db, b"PRAGMA freelist_count"), before - 1);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
 fn attach_and_detach_keep_live_catalogs_aligned() {
     let mut db = memory();
     db.exec(

@@ -576,23 +576,11 @@ fn owned_name(name: &FileName) -> FileName {
 }
 
 pub fn filename(tree: &Btree) -> Option<FileName> {
-    tree.shared
-        .state
-        .lock()
-        .expect("B-tree data lock")
-        .pager
-        .filename(true)
-        .map(owned_name)
+    tree.shared.filenames.as_deref()?.database().map(owned_name)
 }
 
 pub fn journal_name(tree: &Btree) -> Option<FileName> {
-    tree.shared
-        .state
-        .lock()
-        .expect("B-tree data lock")
-        .pager
-        .journal_name()
-        .map(owned_name)
+    tree.shared.filenames.as_deref()?.journal().map(owned_name)
 }
 
 pub fn checkpoint(
@@ -835,7 +823,7 @@ pub fn has_hint(cursor: &BtCursor, mask: u8) -> bool {
 }
 
 pub fn is_readonly(tree: &Btree) -> bool {
-    tree.shared.state.lock().expect("B-tree data lock").flags & BTS_READ_ONLY != 0
+    tree.shared.is_read_only()
 }
 
 pub const fn header_size() -> usize {
@@ -2421,6 +2409,7 @@ mod tests {
             max_one_byte_payload: 0,
             reserve_wanted: 0,
             flags: 0,
+            read_only_status: None,
             max_local: 0,
             min_local: 0,
             max_leaf: 0,

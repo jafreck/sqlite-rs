@@ -997,6 +997,18 @@ impl CompileHost for ConnectionRuntime {
         self.tree(db).map(transaction::page_size)
     }
 
+    fn database_auto_vacuum(&self, db: DbId) -> DbResult<u8> {
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        transaction::auto_vacuum(tree, &guard)
+    }
+
+    fn set_database_auto_vacuum(&mut self, db: DbId, mode: u8) -> DbResult<()> {
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        transaction::set_auto_vacuum(tree, &guard, mode)
+    }
+
     fn analysis_limit(&mut self, limit: Option<u32>) -> DbResult<u32> {
         if let Some(limit) = limit {
             self.db.analysis_limit = limit;

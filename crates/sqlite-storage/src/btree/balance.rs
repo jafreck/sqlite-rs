@@ -2123,6 +2123,7 @@ mod tests {
             cursors: Vec::new(),
             page_one: None,
             open_flags: 0,
+            read_only_status: None,
             auto_vacuum,
             incremental_vacuum: false,
             truncate_on_commit: false,

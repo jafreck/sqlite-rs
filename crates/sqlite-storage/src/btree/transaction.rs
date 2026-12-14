@@ -31,7 +31,6 @@ use core::sqliteint::{
     SQLITE_DEFAULT_MMAP_SIZE, SQLITE_DEFAULT_SYNCHRONOUS, SQLITE_DEFAULT_WAL_SYNCHRONOUS,
 };
 use core::sqlitelimit::{SQLITE_DEFAULT_CACHE_SIZE, SQLITE_MAX_PAGE_SIZE};
-use std::cell::Cell;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -397,6 +396,7 @@ fn open_shared(
         max_one_byte_payload: 0,
         reserve_wanted: 0,
         flags: bts_flags,
+        read_only_status: None,
         max_local: 0,
         min_local: 0,
         max_leaf: 0,
@@ -831,7 +831,7 @@ fn lock_image(
         return Err(not_a_database());
     }
     if header[18] > 2 {
-        shared.flags |= BTS_READ_ONLY;
+        shared.set_read_only(true);
     }
     if header[19] > 2 {
         return Err(not_a_database());
@@ -930,46 +930,17 @@ fn require_write(tree: &Btree, shared: &BtSharedState) -> DbResult<()> {
     }
 }
 
-thread_local! {
-    static PAGER_BUSY: Cell<bool> = const { Cell::new(false) };
-}
-
-// Probe under the data guard, then let the caller run the connection callback
-// after dropping the guard. Do not retain the probe on a shared pager.
-fn with_pager_busy_probe<T>(
-    shared: &mut BtSharedState,
-    enabled: bool,
-    operation: impl FnOnce(&mut BtSharedState) -> DbResult<T>,
-) -> (DbResult<T>, bool) {
-    if !enabled {
-        return (operation(shared), false);
-    }
-    PAGER_BUSY.set(false);
-    shared
-        .pager
-        .set_busy_handler(BusyHandler::new(Some(Box::new(|_| {
-            PAGER_BUSY.set(true);
-            false
-        }))));
-    let result = operation(shared);
-    let waited = PAGER_BUSY.replace(false);
-    shared.pager.set_busy_handler(BusyHandler::new(None));
-    (result, waited)
-}
-
 fn busy_retry(busy: &mut Option<&mut BusyHandler>) -> bool {
     busy.as_deref_mut().is_some_and(btree_invoke_busy_handler)
 }
 
 struct PagerBusy<'a> {
-    shared: &'a mut BtSharedState,
     caller: &'a mut BusyHandler,
-    handler: Arc<Mutex<BusyHandler>>,
+    handler: &'a Mutex<BusyHandler>,
 }
 
 impl Drop for PagerBusy<'_> {
     fn drop(&mut self) {
-        self.shared.pager.set_busy_handler(BusyHandler::new(None));
         let mut handler = self
             .handler
             .lock()
@@ -990,23 +961,14 @@ pub(super) fn with_pager_busy<T>(
     tree.binding.check(guard)?;
     with_page_diagnostics(|| {
         tree.shared.state.with_checked_out(|shared| {
-            let handler = Arc::new(Mutex::new(std::mem::replace(
+            let handler = &tree.shared.busy;
+            std::mem::swap(
                 caller,
-                BusyHandler::new(None),
-            )));
-            let forward = Arc::clone(&handler);
-            let scope = PagerBusy {
-                shared,
-                caller,
-                handler,
-            };
-            scope
-                .shared
-                .pager
-                .set_busy_handler(BusyHandler::new(Some(Box::new(move |_| {
-                    btree_invoke_busy_handler(&mut forward.lock().expect("connection busy handler"))
-                }))));
-            operation(scope.shared)
+                &mut handler.lock().expect("connection busy handler"),
+            );
+            let _scope = PagerBusy { caller, handler };
+            shared.pager.reset_busy_handler();
+            operation(shared)
         })
     })
 }
@@ -1082,11 +1044,12 @@ pub fn begin_transaction(
     options: BeginOptions<'_>,
 ) -> DbResult<()> {
     tree.binding.check(guard)?;
-    with_page_diagnostics(|| btree_begin_trans(tree, mode, schema_version, options))
+    with_page_diagnostics(|| btree_begin_trans(tree, guard, mode, schema_version, options))
 }
 
 fn btree_begin_trans(
     tree: &mut Btree,
+    guard: &BtreeGuard<'_>,
     mode: TransactionRequest,
     schema_version: Option<&mut u32>,
     mut options: BeginOptions<'_>,
@@ -1094,11 +1057,12 @@ fn btree_begin_trans(
     let write = mode != TransactionRequest::Read;
     let starting = tree.state.transaction == TransactionState::None;
     let open = tree.state.transaction == TransactionState::Write || (!starting && !write);
-    let mut shared = tree.shared.state.lock().expect("B-tree data lock");
+    let mut busy = options.busy.take();
+    let mut shared = tree.shared.state.lock()?;
     shared.check_transaction(tree.state.transaction);
     if !open {
         if options.reset_database && !shared.pager.is_readonly() {
-            shared.flags &= !BTS_READ_ONLY;
+            shared.set_read_only(false);
         }
         if write && shared.flags & BTS_READ_ONLY != 0 {
             return Err(readonly());
@@ -1115,31 +1079,26 @@ fn btree_begin_trans(
             shared.locks.try_reserve(1)?;
         }
         loop {
-            let (result, pager_waited) =
-                with_pager_busy_probe(&mut shared, options.busy.is_some(), |shared| {
+            let result = if let Some(handler) = busy.as_deref_mut() {
+                drop(shared);
+                let result = with_pager_busy(tree, guard, Some(handler), |shared| {
                     start_pager_transaction(shared, mode, &options)
                 });
+                shared = tree.shared.state.lock()?;
+                result
+            } else {
+                start_pager_transaction(&mut shared, mode, &options)
+            };
             match result {
                 Ok(()) => break,
                 Err(error) => {
-                    // An exclusive upgrade inside PagerBegin retains its
-                    // RESERVED/PENDING lock across the callback and retry.
-                    if pager_waited && error.code == ResultCode::BUSY {
-                        drop(shared);
-                        let retry = busy_retry(&mut options.busy);
-                        shared = tree.shared.state.lock().expect("B-tree data lock");
-                        if retry {
-                            continue;
-                        }
-                    }
                     unlock_btree_if_unused(&mut shared);
-                    if !pager_waited
-                        && error.code.primary() == ResultCode::BUSY
+                    if error.code.primary() == ResultCode::BUSY
                         && shared.transaction == TransactionState::None
                     {
                         drop(shared);
-                        if busy_retry(&mut options.busy) {
-                            shared = tree.shared.state.lock().expect("B-tree data lock");
+                        if busy_retry(&mut busy) {
+                            shared = tree.shared.state.lock()?;
                             continue;
                         }
                     }
@@ -1680,7 +1639,15 @@ fn final_db_size(geometry: PageGeometry, original: Pgno, free: Pgno) -> DbResult
 }
 
 pub fn incremental_vacuum(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<bool> {
-    with_shared(tree, guard, |shared| {
+    incremental_vacuum_with_busy(tree, guard, None)
+}
+
+pub fn incremental_vacuum_with_busy(
+    tree: &Btree,
+    guard: &BtreeGuard<'_>,
+    busy: Option<&mut BusyHandler>,
+) -> DbResult<bool> {
+    with_pager_busy(tree, guard, busy, |shared| {
         require_write(tree, shared)?;
         if !shared.auto_vacuum {
             return Ok(false);
@@ -3311,6 +3278,70 @@ mod tests {
         (root, original)
     }
 
+    fn prepare_vacuum_spill(tree: &mut Btree, guard: &BtreeGuard<'_>, root: Pgno, tail: Pgno) {
+        set_pager_flags(tree, guard, PAGER_CACHESPILL | PAGER_SYNCHRONOUS_NORMAL).unwrap();
+        begin(tree, guard, TransactionRequest::Write);
+        with_shared(tree, guard, |shared| {
+            let dirty = btree_get_page(shared, root, 0)?;
+            shared.pager.write(&dirty.page)?;
+            release_page_not_null(shared, dirty);
+            Ok(())
+        })
+        .unwrap();
+        set_cache_size(tree, guard, 1).unwrap();
+        set_spill_size(tree, guard, 1).unwrap();
+        with_shared(tree, guard, |shared| {
+            assert!(shared.pager.lookup(tail).is_none(), "vacuum tail is cached");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn incremental_vacuum_uses_the_connection_handler_for_spill_contention() {
+        if !isolated("incremental_vacuum_uses_the_connection_handler_for_spill_contention") {
+            return;
+        }
+        let directory = TestDb::new();
+        let contention = Contention::new(LockLevel::Exclusive, false);
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(
+            &mut locks,
+            contention.vfs(),
+            Some(&directory.name()),
+            0,
+            WRITE_FLAGS | OPEN_SHARED_CACHE,
+        )
+        .unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        let (root, original) = seed_vacuum_overflow(&mut tree, &guard);
+        prepare_vacuum_spill(&mut tree, &guard, root, original);
+        contention.blocked.store(true, AtomicOrdering::Relaxed);
+
+        let mut peer_locks = BtreeLocks::default();
+        let peer = Arc::new(Btree::attach(&mut peer_locks, Arc::clone(&tree.shared)).unwrap());
+        let metadata = Arc::clone(&peer);
+        let filename = mutation::filename(&tree).unwrap().path;
+        let journal = mutation::journal_name(&tree).unwrap().path;
+        let mut busy = BusyHandler::new(Some(Box::new(move |count| {
+            assert_eq!(count, 0);
+            assert!(contention.pending.load(AtomicOrdering::Relaxed));
+            assert_eq!(mutation::filename(&metadata).unwrap().path, filename);
+            assert_eq!(mutation::journal_name(&metadata).unwrap().path, journal);
+            assert!(!mutation::is_readonly(&metadata));
+            contention.blocked.store(false, AtomicOrdering::Relaxed);
+            true
+        })));
+        assert!(incremental_vacuum_with_busy(&tree, &guard, Some(&mut busy)).unwrap());
+        assert_eq!(busy.count, 1);
+        assert_eq!(tree.read_view(&guard).unwrap().page_count, original - 1);
+        commit_all(&mut tree, &guard);
+        drop(busy);
+        drop(guard);
+        close_tree(&mut peer_locks, Arc::into_inner(peer).unwrap());
+        close_tree(&mut locks, tree);
+    }
+
     #[test]
     fn auto_vacuum_handles_busy_at_the_advisory_spill() {
         if !isolated("auto_vacuum_handles_busy_at_the_advisory_spill") {
@@ -3325,26 +3356,8 @@ mod tests {
             let mut tree = open(&mut locks, contention.vfs(), Some(&name), 0, WRITE_FLAGS).unwrap();
             let guard = tree.enter(&locks).unwrap();
             let (root, original) = seed_vacuum_overflow(&mut tree, &guard);
-            set_pager_flags(&tree, &guard, PAGER_CACHESPILL | PAGER_SYNCHRONOUS_NORMAL).unwrap();
-            begin(&mut tree, &guard, TransactionRequest::Write);
+            prepare_vacuum_spill(&mut tree, &guard, root, original);
             set_auto_vacuum(&tree, &guard, BTREE_AUTOVACUUM_FULL).unwrap();
-            with_shared(&tree, &guard, |shared| {
-                let dirty = btree_get_page(shared, root, 0)?;
-                shared.pager.write(&dirty.page)?;
-                release_page_not_null(shared, dirty);
-                Ok(())
-            })
-            .unwrap();
-            set_cache_size(&tree, &guard, 1).unwrap();
-            set_spill_size(&tree, &guard, 1).unwrap();
-            with_shared(&tree, &guard, |shared| {
-                assert!(
-                    shared.pager.lookup(original).is_none(),
-                    "vacuum tail is cached"
-                );
-                Ok(())
-            })
-            .unwrap();
             contention.blocked.store(true, AtomicOrdering::Relaxed);
 
             let cache = Arc::clone(&tree.shared);

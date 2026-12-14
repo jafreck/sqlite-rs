@@ -5,10 +5,11 @@
 use crate::bitvec::Bitvec;
 use crate::btmutex::{BtreeId, BtreeMutex, ConnectionId};
 use crate::pager::{super_journal_page, DbPage, Pager, PagerFilenames, Pgno};
-use core::sqliteint::{DbError, DbResult, KeyInfo, ResultCode, Schema};
+use core::sqliteint::{BusyHandler, DbError, DbResult, KeyInfo, ResultCode, Schema};
 use core::sqlitelimit::SQLITE_MAX_PAGE_SIZE;
 use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut, Range};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, ThreadId};
 
@@ -362,6 +363,7 @@ pub struct BtSharedState {
     pub max_one_byte_payload: u8,
     pub reserve_wanted: u8,
     pub flags: u16,
+    pub(super) read_only_status: Option<Arc<AtomicBool>>,
     pub max_local: u16,
     pub min_local: u16,
     pub max_leaf: u16,
@@ -378,6 +380,13 @@ pub struct BtSharedState {
 }
 
 impl BtSharedState {
+    pub(super) fn set_read_only(&mut self, read_only: bool) {
+        self.flags = (self.flags & !BTS_READ_ONLY) | if read_only { BTS_READ_ONLY } else { 0 };
+        if let Some(status) = &self.read_only_status {
+            status.store(read_only, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn register_cursor(&mut self, cursor: Weak<Mutex<CursorData>>) -> DbResult<()> {
         self.cursors.retain(|entry| entry.strong_count() != 0);
         self.cursors
@@ -400,6 +409,8 @@ pub struct BtShared {
     pub(super) state: BtreeData,
     pub(super) sharable: bool,
     pub(super) filenames: Option<Arc<PagerFilenames>>,
+    pub(super) busy: Arc<Mutex<BusyHandler>>,
+    read_only: Arc<AtomicBool>,
 }
 
 pub(super) struct BtreeData {
@@ -503,7 +514,19 @@ impl Drop for DataCheckout<'_> {
 }
 
 impl BtShared {
-    pub fn new(state: BtSharedState, sharable: bool) -> Self {
+    pub fn new(mut state: BtSharedState, sharable: bool) -> Self {
+        // Metadata remains accessible during synchronous pager callbacks.
+        let read_only = Arc::new(AtomicBool::new(state.flags & BTS_READ_ONLY != 0));
+        state.read_only_status = Some(Arc::clone(&read_only));
+        // Register once with the VFS. Each admitted operation supplies its
+        // own connection's handler, even when the pager is shared.
+        let busy = Arc::new(Mutex::new(BusyHandler::new(None)));
+        let forward = Arc::clone(&busy);
+        state
+            .pager
+            .set_busy_handler(BusyHandler::new(Some(Box::new(move |_| {
+                forward.lock().expect("connection busy handler").invoke()
+            }))));
         Self {
             gate: Arc::new(BtreeMutex::default()),
             filenames: state.pager.filename_handle(),
@@ -515,7 +538,13 @@ impl BtShared {
                 returned: Condvar::new(),
             },
             sharable,
+            busy,
+            read_only,
         }
+    }
+
+    pub(super) fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Relaxed)
     }
 
     pub fn id(&self) -> BtreeId {

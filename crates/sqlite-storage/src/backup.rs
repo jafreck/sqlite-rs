@@ -631,7 +631,7 @@ fn same_cache_conflict(
     let blocker = {
         let mut shared = source.shared.state.lock()?;
         if options.reset_database && !shared.pager.is_readonly() {
-            shared.flags &= !BTS_READ_ONLY;
+            shared.set_read_only(false);
         }
         if shared.flags & BTS_READ_ONLY != 0 {
             return Err(DbError::new(ResultCode::READONLY, "B-tree is read-only"));

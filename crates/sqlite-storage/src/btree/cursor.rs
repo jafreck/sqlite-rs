@@ -1643,6 +1643,7 @@ mod tests {
             max_one_byte_payload: 102,
             reserve_wanted: 0,
             flags: 0,
+            read_only_status: None,
             max_local: 102,
             min_local: 39,
             max_leaf: 477,

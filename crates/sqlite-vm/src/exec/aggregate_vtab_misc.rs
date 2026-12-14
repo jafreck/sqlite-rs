@@ -88,8 +88,9 @@ pub(crate) fn run(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> 
             Ok(Flow::Next)
         }
         IncrVacuum => {
-            let (tree, guard) = host.btree(BtreeSource::Database(op.p1.as_database()?))?;
-            if transaction::incremental_vacuum(tree, guard)? {
+            let (tree, guard, busy) =
+                host.btree_with_busy(BtreeSource::Database(op.p1.as_database()?))?;
+            if transaction::incremental_vacuum_with_busy(tree, guard, busy)? {
                 Ok(Flow::Next)
             } else {
                 Ok(Flow::Jump(op.p2.as_address()?))

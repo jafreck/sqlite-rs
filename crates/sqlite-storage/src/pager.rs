@@ -190,6 +190,7 @@ pub trait Pager: Send {
     fn close(self: Box<Self>, policy: ClosePolicy, interrupt: &InterruptFlag) -> DbResult<()>;
     fn read_file_header(&mut self, output: &mut [u8]) -> DbResult<()>;
     fn set_busy_handler(&mut self, busy: BusyHandler);
+    fn reset_busy_handler(&mut self);
     fn set_page_size(&mut self, page_size: u32, reserve: Option<u8>) -> DbResult<u32>;
     fn max_page_count(&mut self, limit: Option<Pgno>) -> Pgno;
     fn set_cache_size(&mut self, pages_or_kib: i32);

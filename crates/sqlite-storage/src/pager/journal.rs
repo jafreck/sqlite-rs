@@ -33,7 +33,7 @@ use vfs::os::{
 const IOCAP_SEQUENTIAL: u32 = 0x0400;
 const IOCAP_POWERSAFE_OVERWRITE: u32 = 0x1000;
 const FCNTL_SIZE_HINT: i32 = 5;
-const FCNTL_BUSYHANDLER: i32 = 15;
+pub(super) const FCNTL_BUSYHANDLER: i32 = 15;
 const NOTICE_RECOVER_ROLLBACK: ResultCode = ResultCode(ResultCode::NOTICE.0 | (2 << 8));
 
 /// A pager with the storage-owned journal and cache I/O implementation.
@@ -931,6 +931,10 @@ impl Pager for JournalPager {
                 Err(error) => diagnostic(Err(error)),
             }
         }
+    }
+
+    fn reset_busy_handler(&mut self) {
+        self.access.busy.reset();
     }
 
     fn set_page_size(&mut self, page_size: u32, reserve: Option<u8>) -> DbResult<u32> {
