@@ -483,6 +483,14 @@ impl CompileHost for ConnectionRuntime {
         self.catalog.table(id)
     }
 
+    fn mark_table_for_reanalysis(&mut self, table: TableId) -> DbResult<()> {
+        self.catalog
+            .table_mut(table)?
+            .flags
+            .insert(TableFlags::MAYBE_REANALYZE);
+        Ok(())
+    }
+
     fn index(&self, id: IndexId) -> DbResult<&Index> {
         self.catalog
             .indexes

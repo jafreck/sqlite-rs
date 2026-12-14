@@ -286,6 +286,60 @@ fn analyze_reports_missing_targets_from_the_live_catalog() {
 }
 
 #[test]
+fn indexed_aggregate_query_marks_its_live_table_for_reanalysis() {
+    use compiler::CompileHost;
+    use core::sqliteint::TableFlags;
+
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(
+                b"CREATE TABLE t(a TEXT,b INT,c INT);
+                  INSERT INTO t VALUES ('second',1,2), ('first',1,1), ('skip',2,0);
+                  CREATE INDEX by_b ON t(b);",
+            ),
+            None,
+        )
+        .unwrap();
+    let table = *runtime
+        .schema(DbId::MAIN)
+        .unwrap()
+        .schema
+        .tables
+        .find(b"t")
+        .unwrap();
+    assert!(!runtime
+        .catalog
+        .table(table)
+        .unwrap()
+        .flags
+        .contains(TableFlags::MAYBE_REANALYZE));
+
+    let stmt = runtime
+        .prepare_v2(
+            Some(b"SELECT group_concat(a ORDER BY c) FROM t WHERE b=1"),
+            -1,
+        )
+        .unwrap()
+        .statement
+        .unwrap();
+    assert_eq!(runtime.step(stmt).unwrap(), StepOutcome::Row);
+    assert_eq!(
+        runtime.column_text(stmt, 0).unwrap(),
+        Some(b"first,second".as_slice())
+    );
+    assert_eq!(runtime.step(stmt).unwrap(), StepOutcome::Done);
+    runtime.finalize(stmt).unwrap();
+    assert!(runtime
+        .catalog
+        .table(table)
+        .unwrap()
+        .flags
+        .contains(TableFlags::MAYBE_REANALYZE));
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
 fn analyze_populates_stat1_and_reloads_planner_estimates() {
     use compiler::CompileHost;
     use storage::memdb::{DeserializeFlags, MemImage, SerializeMode, SerializedBytes};

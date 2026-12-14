@@ -474,6 +474,12 @@ pub trait UnixPlatform: Send + Sync {
     }
 }
 
+/// Native Unix VFS.
+///
+/// The built-in file locks use `/tmp` for inode-keyed rollback lock files.
+/// Restricted deployments can set `SQLITE_VFS_LOCK_DIR` to an existing absolute
+/// directory instead. Set it before using the VFS; all processes accessing the
+/// same database must use the same directory, including through hard links.
 pub struct UnixVfs {
     pub(super) name: &'static [u8],
     style: LockingStyle,
@@ -2355,21 +2361,25 @@ fn remove_staged_coordination(stage: &Path, gate: &Path) -> io::Result<()> {
     retry(|| fs::remove_dir(stage))
 }
 
-fn database_coordination_directory() -> PathBuf {
-    #[cfg(test)]
-    if let Some(dir) = env::var_os("SQLITE_VFS_TEST_GATE_DIR").map(PathBuf::from) {
-        return dir;
-    }
-    // Test subprocesses share the build's writable namespace even when a test
-    // changes TMPDIR. Production never uses process-specific temp settings here.
-    #[cfg(test)]
-    if let Some(dir) = option_env!("TMPDIR")
-        .map(Path::new)
-        .filter(|dir| dir.is_absolute())
-    {
-        return dir.to_path_buf();
-    }
-    PathBuf::from("/tmp")
+const LOCK_DIR_ENV: &str = "SQLITE_VFS_LOCK_DIR";
+
+fn database_coordination_directory() -> &'static Path {
+    static DIRECTORY: LazyLock<PathBuf> = LazyLock::new(|| {
+        if let Some(dir) = env::var_os(LOCK_DIR_ENV) {
+            return PathBuf::from(dir);
+        }
+        // Test subprocesses share the build's writable namespace even when
+        // a test changes TMPDIR.
+        #[cfg(test)]
+        if let Some(dir) = option_env!("TMPDIR")
+            .map(Path::new)
+            .filter(|dir| dir.is_absolute())
+        {
+            return dir.to_path_buf();
+        }
+        PathBuf::from("/tmp")
+    });
+    &DIRECTORY
 }
 
 #[cfg(test)]
@@ -2482,6 +2492,12 @@ impl StdInode {
     pub(super) fn coordination(&self, role: &str, create: bool) -> io::Result<File> {
         let path = self.coordination_path(role);
         if matches!(role, "pending" | "reserved") {
+            if !path.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SQLITE_VFS_LOCK_DIR must be an absolute path",
+                ));
+            }
             return match self.open_database_gate(&path) {
                 Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
                     self.publish_database_gate(&path)
@@ -4047,6 +4063,7 @@ mod tests {
     #[test]
     fn native_shared_admission_reuses_local_lock_during_external_pending() {
         const CHILD_DB: &str = "SQLITE_VFS_TEST_PENDING_CHILD";
+        const GATES: &str = "SQLITE_VFS_TEST_PENDING_GATES";
         let vfs = UnixVfs::default();
         let flags = OpenFlags::READ_WRITE | OpenFlags::MAIN_DB;
         if let Some(path) = env::var_os(CHILD_DB) {
@@ -4068,6 +4085,15 @@ mod tests {
             writer.lock(LockLevel::Exclusive).unwrap();
             return;
         }
+        let Some(gates) = env::var_os(GATES) else {
+            let dir = Scratch::new();
+            run_test_child(
+                test_child("native_shared_admission_reuses_local_lock_during_external_pending")
+                    .env(GATES, &dir.0)
+                    .env(LOCK_DIR_ENV, &dir.0),
+            );
+            return;
+        };
 
         let dir = Scratch::new();
         let path = dir.0.join("db");
@@ -4077,6 +4103,7 @@ mod tests {
             .0;
         let mut peer = os_open(&vfs, Some(&name), flags).unwrap().0;
         reader.lock(LockLevel::Shared).unwrap();
+        assert_eq!(fs::read_dir(gates).unwrap().count(), 1);
         let alias_dir = dir.0.join("alias");
         fs::create_dir(&alias_dir).unwrap();
         let alias = alias_dir.join("db-link");
@@ -4091,10 +4118,13 @@ mod tests {
             }
             Err(error) => panic!("create database hard link: {error}"),
         };
+        let child_tmp = dir.0.join("child-tmp");
+        fs::create_dir(&child_tmp).unwrap();
         let mut child =
             test_child("native_shared_admission_reuses_local_lock_during_external_pending")
                 .arg("--nocapture")
                 .env(CHILD_DB, &alias)
+                .env("TMPDIR", &child_tmp)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -4234,7 +4264,7 @@ mod tests {
             run_test_child(
                 test_child("failed_gate_initialization_leaves_no_gate_and_can_retry")
                     .env(CHILD, "1")
-                    .env("SQLITE_VFS_TEST_GATE_DIR", &dir.0),
+                    .env(LOCK_DIR_ENV, &dir.0),
             );
             return;
         }
@@ -4362,7 +4392,7 @@ mod tests {
                 .args(child.get_args())
                 .uid(uid)
                 .gid(GROUP)
-                .env("SQLITE_VFS_TEST_GATE_DIR", &gates)
+                .env(LOCK_DIR_ENV, &gates)
                 .env(CHILD_DB, path);
             command
         };
