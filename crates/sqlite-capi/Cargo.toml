@@ -3,6 +3,10 @@ name = "capi"
 version = "0.1.0"
 edition.workspace = true
 
+[lib]
+name = "sqlite3_capi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
 [dependencies]
 core = { path = "../core" }
 vfs = { path = "../sqlite-vfs" }
