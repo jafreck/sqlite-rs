@@ -2153,16 +2153,20 @@ fn check_tree_cells(
     let mut depth = -1;
     if !page.leaf {
         let child = get_4byte(&bytes[hdr + 8..])?;
-        check.location = CheckLocation::RightChild(root, number);
-        check.check_ptrmap(child, PointerMapKind::Btree, number);
-        check.location = CheckLocation::Tree(root, number);
+        if check.auto_vacuum {
+            check.location = CheckLocation::RightChild(root, number);
+            check.check_ptrmap(child, PointerMapKind::Btree, number);
+        }
         (depth, *max_key) = check_tree_page(check, root, child, *max_key, level + 1);
     }
     for index in (0..page.cell_count).rev() {
         if check.remaining == 0 {
             break;
         }
-        check.location = CheckLocation::Cell(root, number, index);
+        // Auto-vacuum keeps the right-child prefix for the whole interior page.
+        if page.leaf || !check.auto_vacuum {
+            check.location = CheckLocation::Cell(root, number, index);
+        }
         let offset = usize::from(get_2byte(&bytes[cell_start + 2 * usize::from(index)..])?);
         if !(content..=bytes.len() - 4).contains(&offset) {
             check.check_append_msg(format_args!(
@@ -3045,7 +3049,7 @@ mod tests {
             assert_eq!(
                 message,
                 format!(
-                    "Tree {root} page {root} cell 0: Bad ptr map entry key={left} expected=(5,{root}) got=({},{parent})",
+                    "Tree {root} page {root} right child: Bad ptr map entry key={left} expected=(5,{root}) got=({},{parent})",
                     kind as u8
                 )
                 .as_bytes()

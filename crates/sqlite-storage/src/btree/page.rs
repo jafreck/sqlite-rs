@@ -271,10 +271,7 @@ pub fn save_cursor_position(shared: &mut BtSharedState, cursor: &mut CursorData)
         _ => return Err(DbError::new(ResultCode::MISUSE, "cursor is not positioned")),
     };
     if cursor.flags & BTCF_PINNED != 0 {
-        return Err(DbError::new(
-            ResultCode(ResultCode::CONSTRAINT.0 | (11 << 8)),
-            "B-tree cursor is pinned",
-        ));
+        return Err(DbError::new(ResultCode::CONSTRAINT_PINNED, "constraint failed"));
     }
     cursor.state = CursorState::Valid;
     let key = save_cursor_key(shared, cursor);
@@ -687,7 +684,7 @@ fn replayed_page(shared: &BtSharedState, page: &MemPage) -> DbResult<Option<MemP
     Ok(Some(current))
 }
 
-fn replayed_page_with_free_space(
+pub(super) fn replayed_page_with_free_space(
     shared: &BtSharedState,
     page: &MemPage,
 ) -> DbResult<Option<MemPage>> {
@@ -1709,7 +1706,9 @@ fn free_space_inner(
     size: usize,
 ) -> DbResult<()> {
     writable_page(page)?;
-    if let Some(current) = replayed_page_with_free_space(shared, page)? {
+    if let Some(mut current) = replayed_page_with_free_space(shared, page)? {
+        // The layout comes from disk; staged divider cells belong to the caller.
+        current.overflow = std::mem::take(&mut page.overflow);
         *page = current;
     }
     let usable = shared.geometry.usable_size() as usize;
@@ -2162,6 +2161,12 @@ mod tests {
         if !isolated("freeing_a_divider_preserves_staging_for_the_replayed_image") {
             return;
         }
+        for refresh_before_staging in [false, true] {
+            check_freeing_a_divider_after_playback(refresh_before_staging);
+        }
+    }
+
+    fn check_freeing_a_divider_after_playback(refresh_before_staging: bool) {
         let mut shared = shared_with_flags(512, 0, PAGER_MEMORY);
         set_image(&mut shared, 2, |bytes| {
             bytes[0] = 5;
@@ -2182,8 +2187,10 @@ mod tests {
         });
 
         shared.pager.savepoint(SavepointOp::Rollback, 0).unwrap();
-        btree_compute_free_space(&shared, &mut page).unwrap();
-        assert!(page.overflow[0].is_none());
+        if refresh_before_staging {
+            btree_compute_free_space(&shared, &mut page).unwrap();
+            assert!(page.overflow[0].is_none());
+        }
         assert_eq!(btree_parse_cell(&shared, &page, 0).unwrap().key, 1);
         shared.pager.write(&page.page).unwrap();
         let divider = vec![0, 0, 0, 6, 2];

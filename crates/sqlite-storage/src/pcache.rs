@@ -884,22 +884,23 @@ impl PagePin {
 
     /// Scope access to the page and its pager-private metadata. The closure
     /// must not reenter a page cache or invoke application callbacks.
-    pub fn with_bytes_mut<R>(&self, f: impl FnOnce(&mut [u8], &mut [u8]) -> R) -> R {
+    pub(crate) fn with_bytes_mut<R>(&self, f: impl FnOnce(&mut [u8], &mut [u8]) -> R) -> R {
         self.access(|state, pgno| state.with_page(pgno, |data, extra, _| f(data, extra)))
             .expect("live page pin")
     }
 
-    pub fn make_dirty(&self) {
+    pub(crate) fn make_dirty(&self) {
         self.access(|state, pgno| state.dirty(pgno))
             .expect("live page pin");
     }
 
-    pub fn make_clean(&self) {
+    #[cfg(test)]
+    pub(crate) fn make_clean(&self) {
         self.access(|state, pgno| state.clean(pgno))
             .expect("live page pin");
     }
 
-    pub fn update_flags(&self, set: u16, clear: u16) -> DbResult<()> {
+    pub(crate) fn update_flags(&self, set: u16, clear: u16) -> DbResult<()> {
         self.access(|state, pgno| {
             let header = state.header_mut(pgno);
             let flags = (header.flags & !clear) | set;
@@ -916,7 +917,7 @@ impl PagePin {
         })?
     }
 
-    pub fn rekey(&self, new: Pgno) -> DbResult<()> {
+    pub(crate) fn rekey(&self, new: Pgno) -> DbResult<()> {
         validate_number(new)?;
         self.access(|state, old| {
             if old == new {
@@ -937,7 +938,7 @@ impl PagePin {
         })?
     }
 
-    pub fn discard(mut self) -> DbResult<()> {
+    pub(crate) fn discard(mut self) -> DbResult<()> {
         self.access(|state, pgno| {
             if state.header(pgno).references != 1 {
                 return Err(DbError::new(

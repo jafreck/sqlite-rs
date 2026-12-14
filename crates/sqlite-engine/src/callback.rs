@@ -95,6 +95,7 @@ pub(crate) struct OwnedCollation {
     encoding: Encoding,
     aligned: bool,
     compare: Arc<CollationComparator>,
+    builtin_binary: bool,
 }
 
 impl OwnedCollation {
@@ -186,7 +187,16 @@ impl ConnectionCollations {
     pub fn sqlite3_create_collation(
         &mut self,
         context: &mut CollationContext<'_>,
+        sequence: CollSeq,
+    ) -> DbResult<()> {
+        self.register_collation(context, sequence, false)
+    }
+
+    pub(crate) fn register_collation(
+        &mut self,
+        context: &mut CollationContext<'_>,
         mut sequence: CollSeq,
+        builtin_binary: bool,
     ) -> DbResult<()> {
         let existing = self.registry.find_coll_seq(
             sequence.encoding,
@@ -235,6 +245,7 @@ impl ConnectionCollations {
                 encoding: sequence.encoding,
                 aligned: sequence.aligned,
                 compare,
+                builtin_binary,
             })
         } else {
             None
@@ -261,6 +272,17 @@ impl ConnectionCollations {
         encoding: Encoding,
         name: &[u8],
     ) -> DbResult<ResolvedCollation<'_>> {
+        self.get_coll_seq_with_identity(parse, context, encoding, name)
+            .map(|(sequence, _)| sequence)
+    }
+
+    pub(crate) fn get_coll_seq_with_identity(
+        &mut self,
+        parse: &mut Parse<'_>,
+        context: &mut CollationContext<'_>,
+        encoding: Encoding,
+        name: &[u8],
+    ) -> DbResult<(ResolvedCollation<'_>, bool)> {
         let existing =
             self.registry
                 .find_coll_seq(encoding, name, CollationLookupMode::Existing)?;
@@ -293,7 +315,14 @@ impl ConnectionCollations {
                 error
             }
         });
-        preparation.and(lookup)
+        let sequence = preparation.and(lookup)?;
+        // A synthesized collation can resolve to a different encoding's slot.
+        let builtin_binary = sequence.encoding == encoding
+            && sequence.name.eq_ignore_ascii_case(SQLITE3_STR_BINARY)
+            && self.comparators.iter().any(|entry| {
+                entry.encoding == sequence.encoding && entry.builtin_binary
+            });
+        Ok((sequence, builtin_binary))
     }
 
     pub fn sqlite3_check_coll_seq(

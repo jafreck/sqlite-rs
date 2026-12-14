@@ -1292,9 +1292,9 @@ mod tests {
     use super::*;
     use crate::btmutex::BtreeLocks;
     use crate::btree::{mutation, transaction, TransactionRequest};
-    use crate::pager::journal::{JournalOps, FCNTL_BUSYHANDLER};
+    use crate::pager::journal::{JournalOps, JournalPager, FCNTL_BUSYHANDLER};
     use crate::pager::state::read_super_journal;
-    use crate::pager::JournalFileIdentity;
+    use crate::pager::{ClosePolicy, JournalFileIdentity, Pager};
     use crate::wal::WalFrame;
     use core::random::{sqlite3_randomness, Prng};
     use core::sqliteint::InterruptFlag;
@@ -1872,6 +1872,46 @@ mod tests {
             model.0.lock().unwrap().actual_db_lock,
             Some(LockLevel::Exclusive)
         );
+    }
+
+    #[test]
+    fn close_leaves_an_unsynced_journal_without_logging_the_vfs_failure() {
+        if !isolated("close_leaves_an_unsynced_journal_without_logging_the_vfs_failure") {
+            return;
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let log_calls = Arc::clone(&calls);
+        SQLITE3_CONFIG.write().unwrap().log = Some(Arc::new(move |_, _| {
+            log_calls.fetch_add(1, Ordering::Relaxed);
+        }));
+        let (vfs, model) = fixture(vec![0; PAGE], PAGE as u32);
+        let mut pager = Box::new(
+            JournalPager::open(
+                vfs,
+                Some(&filename(DB)),
+                12,
+                0,
+                OpenFlags::MAIN_DB | OpenFlags::READ_WRITE,
+                Box::new(|_| {}),
+            )
+            .unwrap(),
+        );
+        pager.shared_lock().unwrap();
+        let page = pager.get(1, 0).unwrap();
+        pager.begin(false, false).unwrap();
+        pager.write(&page).unwrap();
+        {
+            let mut model = model.0.lock().unwrap();
+            model.events.clear();
+            model.fail_journal_sync = true;
+        }
+
+        pager.close(ClosePolicy::Checkpoint, &InterruptFlag::default()).unwrap();
+
+        let model = model.0.lock().unwrap();
+        assert!(model.events.contains(&Event::Sync(JOURNAL.to_vec())));
+        assert!(model.files.contains_key(JOURNAL));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]

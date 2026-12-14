@@ -713,6 +713,8 @@ pub struct Connection {
     pub schema_load: SchemaInitInfo,
     pub limits: [i32; SQLITE_N_LIMIT],
     analysis_limit: u32,
+    next_page_size: i32,
+    next_auto_vacuum: Option<u8>,
     pub disabled_optimizations: u64,
     pub open_flags: u32,
     pub auto_commit: bool,
@@ -814,6 +816,8 @@ impl Connection {
             schema_load: SchemaInitInfo::default(),
             limits,
             analysis_limit: 0,
+            next_page_size: 0,
+            next_auto_vacuum: None,
             disabled_optimizations: 0,
             open_flags,
             auto_commit: true,
@@ -1172,6 +1176,7 @@ fn begin_open_database<H: ConnectionLifecycle>(
                 encoding as u8,
                 Some(Box::new(sqlite3_binary_compare)),
                 None,
+                true,
             )?;
         }
         register_collation(
@@ -1180,8 +1185,9 @@ fn begin_open_database<H: ConnectionLifecycle>(
             1,
             Some(Box::new(nocase_collating_func)),
             None,
+            false,
         )?;
-        register_collation(&mut db, b"RTRIM", 1, Some(Box::new(rtrim_coll_func)), None)?;
+        register_collation(&mut db, b"RTRIM", 1, Some(Box::new(rtrim_coll_func)), None, false)?;
         if !matches!(flags & OPEN_ACCESS, 1 | 2 | 6) {
             return Err(misuse(sqlite3_errstr(ResultCode::MISUSE)));
         }
@@ -2308,6 +2314,7 @@ fn register_collation(
     encoding: u8,
     compare: Option<Box<CollationComparator>>,
     destructor: Option<CollationDestructor>,
+    builtin_binary: bool,
 ) -> DbResult<()> {
     let sequence = collation_sequence(name, encoding, compare, destructor)?;
     let mut context = CollationContext {
@@ -2318,7 +2325,7 @@ fn register_collation(
         active_statements: db.active_statements != 0,
         statements: &mut db.statements,
     };
-    db.collations.sqlite3_create_collation(&mut context, sequence)
+    db.collations.register_collation(&mut context, sequence, builtin_binary)
 }
 
 pub fn sqlite3_create_collation_v2(
@@ -2330,7 +2337,7 @@ pub fn sqlite3_create_collation_v2(
 ) -> ResultCode {
     let admission = db.admission.clone();
     let _admission = admission.as_ref().map(MutexHandle::lock);
-    let result = register_collation(db, name, encoding as u8, compare, destructor);
+    let result = register_collation(db, name, encoding as u8, compare, destructor, false);
     registration_exit(db, result)
 }
 
@@ -2352,7 +2359,7 @@ pub fn sqlite3_create_collation16(
     let admission = db.admission.clone();
     let _admission = admission.as_ref().map(MutexHandle::lock);
     let result = utf16_to_utf8(c_utf16(name), SQLITE_UTF16NATIVE)
-        .and_then(|name| register_collation(db, &name, encoding as u8, compare, None));
+        .and_then(|name| register_collation(db, &name, encoding as u8, compare, None, false));
     registration_exit(db, result)
 }
 

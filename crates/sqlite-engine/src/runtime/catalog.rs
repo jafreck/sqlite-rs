@@ -1,7 +1,8 @@
 use super::{copy_bytes, unsupported, ConnectionRuntime};
 use crate::attach::{self, AttachmentHost, AttachmentOptions, AttachmentSlots};
-use crate::callback::{sqlite3_schema_clear, CollationContext, SchemaCleanup};
+use crate::callback::{close_btree_with_schema, sqlite3_schema_clear, CollationContext, SchemaCleanup};
 use crate::prepare::{self, PrepareHost, SchemaFile, SchemaLoadHost};
+use crate::vacuum::{VacuumHost, VacuumSource, VacuumState};
 use crate::vtab::{self, VtabHost};
 use compiler::alter::RenameDqsGuard;
 use compiler::analyze::{sqlite3_analysis_load, AnalysisHost};
@@ -16,14 +17,14 @@ use core::malloc::ConnectionMemory;
 use core::printf::ErrorOffset;
 use core::sqliteint::*;
 use core::util;
-use core::vdbemem::Mem;
+use core::vdbemem::{FunctionHost, Mem};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::{ControlFlow, Range};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use storage::btmutex::BtreeLocks;
+use storage::btmutex::{BtreeGuard, BtreeLocks};
 use storage::btree::{mutation, transaction, Btree, TransactionRequest, TransactionState};
 use storage::pager::{ClosePolicy, LockingMode};
 use vm::vdbeaux::part_02::StatementExpiration;
@@ -483,6 +484,16 @@ impl CompileHost for ConnectionRuntime {
         self.catalog.table(id)
     }
 
+    fn raise_table_row_estimate(&mut self, db: DbId, id: TableId, minimum: LogEst) -> DbResult<()> {
+        let schema = self.schema(db)?.id;
+        let table = self.catalog.table_mut(id)?;
+        if table.schema != schema {
+            return Err(stale());
+        }
+        table.row_estimate = table.row_estimate.max(minimum);
+        Ok(())
+    }
+
     fn cache_view_columns(
         &mut self,
         db: DbId,
@@ -686,7 +697,7 @@ impl CompileHost for ConnectionRuntime {
                     self.catalog.indexes.pop();
                     return Err(error);
                 }
-                self.catalog.table_mut(table)?.indexes.push(id);
+                self.catalog.table_mut(table)?.indexes.insert(0, id);
                 Ok(())
             }
             SchemaObject::Trigger(trigger) => {
@@ -898,11 +909,13 @@ impl CompileHost for ConnectionRuntime {
         parse: &mut Parse<'_>,
         expr: &Expr,
     ) -> DbResult<ComparisonCollation<'_>> {
-        let collation = self.expr_compare_coll_seq(parse, expr)?;
+        let (collation, is_builtin_binary) = self
+            .resolve_expression_collation_with_identity(parse, expr, None, true, true)?
+            .ok_or_else(stale)?;
         Ok(ComparisonCollation {
             name: collation.name,
             encoding: collation.encoding,
-            is_builtin_binary: false,
+            is_builtin_binary,
         })
     }
 
@@ -1024,8 +1037,21 @@ impl CompileHost for ConnectionRuntime {
         self.db.open_temp_database()
     }
 
+    fn database_filename(&self, db: DbId) -> DbResult<Option<Box<[u8]>>> {
+        let filenames = self.tree(db)?.pager_filenames()?;
+        let path = filenames.database().map_or(b"".as_slice(), |name| &name.path);
+        Ok(Some(copy_bytes(path)?.into_boxed_slice()))
+    }
+
     fn database_page_size(&self, db: DbId) -> DbResult<u32> {
         self.tree(db).map(transaction::page_size)
+    }
+
+    fn set_database_page_size(&mut self, db: DbId, requested: i32) -> DbResult<()> {
+        self.db.next_page_size = requested;
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        transaction::set_page_size(tree, &guard, self.db.next_page_size as u32, Some(0), false)
     }
 
     fn set_database_cache_size(&mut self, db: DbId, pages_or_kib: i32) -> DbResult<()> {
@@ -1049,6 +1075,7 @@ impl CompileHost for ConnectionRuntime {
     }
 
     fn set_database_auto_vacuum(&mut self, db: DbId, mode: u8) -> DbResult<()> {
+        self.db.next_auto_vacuum = Some(mode);
         let tree = self.tree(db)?;
         let guard = tree.enter(&self.db.locks)?;
         transaction::set_auto_vacuum(tree, &guard, mode)
@@ -1201,6 +1228,189 @@ impl PrepareHost for ConnectionRuntime {
 
     fn prepare_api_exit(&mut self, error: Option<&DbError>, offset: Option<usize>) -> ResultCode {
         self.publish_result(error, offset)
+    }
+}
+
+impl VacuumHost for ConnectionRuntime {
+    fn autocommit(&self) -> bool {
+        self.db.auto_commit
+    }
+
+    fn active_statements(&self) -> u32 {
+        self.db.active_statements
+    }
+
+    fn vacuum_state(&self) -> VacuumState {
+        let db = &self.db;
+        VacuumState {
+            flags: db.flags,
+            db_flags: db.db_flags,
+            open_flags: db.open_flags,
+            changes: db.changes,
+            total_changes: db.total_changes,
+            trace_mask: db.trace_mask,
+        }
+    }
+
+    fn set_vacuum_state(&mut self, state: VacuumState) {
+        let db = &mut self.db;
+        db.flags = state.flags;
+        db.db_flags = state.db_flags;
+        db.open_flags = state.open_flags;
+        db.changes = state.changes;
+        db.total_changes = state.total_changes;
+        db.trace_mask = state.trace_mask;
+    }
+
+    fn set_autocommit(&mut self, enabled: bool) {
+        self.db.auto_commit = enabled;
+    }
+
+    fn vacuum_source(&self, db: DbId) -> DbResult<VacuumSource> {
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        let slot = &self.db.databases[db.index()];
+        Ok(VacuumSource {
+            schema_name: copy_bytes(&slot.schema_name)?.into_boxed_slice(),
+            memory: mutation::pager_diagnostics(tree, &guard)?.is_memdb,
+            cache_size: self.catalog.schema(db)?.cache_size,
+            safety_level: slot.safety_level,
+        })
+    }
+
+    fn vacuum_randomness(&mut self) -> DbResult<u64> {
+        let mut bytes = [0; 8];
+        self.db.random_bytes(&mut bytes)?;
+        Ok(u64::from_ne_bytes(bytes))
+    }
+
+    fn vacuum_attachment(&self, schema: &[u8]) -> DbResult<DbId> {
+        let index = self.db.databases.len().checked_sub(1).ok_or_else(stale)?;
+        let db = u8::try_from(index)
+            .ok()
+            .and_then(DbId::new)
+            .ok_or_else(stale)?;
+        if index < 2 || self.db.databases[index].schema_name.as_ref() != schema {
+            return Err(stale());
+        }
+        self.tree(db)?;
+        Ok(db)
+    }
+
+    fn close_vacuum(&mut self, db: DbId) -> DbResult<()> {
+        let index = db.index();
+        if index < 2 || index + 1 != self.db.databases.len() {
+            return Err(stale());
+        }
+        self.tree(db)?;
+        let catalog = self.clear_schema_slot(db);
+        self.catalog.attached.pop();
+        self.db.databases.pop();
+        let tree = self.db.trees.pop().flatten().ok_or_else(stale)?;
+        let policy = if self.db.flags.contains(ConnectionFlags::NO_CHECKPOINT_ON_CLOSE) {
+            ClosePolicy::NoCheckpoint
+        } else {
+            ClosePolicy::Checkpoint
+        };
+        let close = close_btree_with_schema(
+            &mut self.db.locks,
+            tree,
+            policy,
+            &self.db.interrupt,
+            &mut self.catalog,
+        );
+        catalog.and(close)
+    }
+
+    fn force_create_schema(&mut self, db: Option<DbId>) {
+        self.db.schema_load.db = db;
+    }
+
+    fn reset_vacuum_schemas(&mut self) -> DbResult<()> {
+        self.reset_schema(None)
+    }
+
+    fn next_page_size(&self) -> u32 {
+        self.db.next_page_size as u32
+    }
+
+    fn clear_next_page_size(&mut self) {
+        self.db.next_page_size = 0;
+    }
+
+    fn next_auto_vacuum(&self) -> Option<u8> {
+        self.db.next_auto_vacuum
+    }
+
+    fn begin_vacuum_transaction(&mut self, db: DbId, request: TransactionRequest) -> DbResult<()> {
+        let admission = self.db.locks.admission_handle();
+        let guard = admission.enter_all()?;
+        let tree = self
+            .db
+            .trees
+            .get_mut(db.index())
+            .and_then(Option::as_mut)
+            .ok_or_else(stale)?;
+        transaction::begin_transaction(
+            tree,
+            &guard,
+            request,
+            None,
+            transaction::BeginOptions {
+                busy: Some(&mut self.db.busy),
+                writable_schema: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn commit_vacuum_transaction(&mut self, db: DbId) -> DbResult<()> {
+        let admission = self.db.locks.admission_handle();
+        let guard = admission.enter_all()?;
+        let tree = self
+            .db
+            .trees
+            .get_mut(db.index())
+            .and_then(Option::as_mut)
+            .ok_or_else(stale)?;
+        transaction::commit(
+            tree,
+            &guard,
+            transaction::CommitOptions {
+                busy: Some(&mut self.db.busy),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn with_vacuum_tree<T>(
+        &mut self,
+        db: DbId,
+        run: impl FnOnce(&mut Btree, &BtreeGuard<'_>) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let admission = self.db.locks.admission_handle();
+        let guard = admission.enter_all()?;
+        run(self.db.tree_mut(db).ok_or_else(stale)?, &guard)
+    }
+
+    fn with_vacuum_trees<T>(
+        &mut self,
+        main: DbId,
+        temporary: DbId,
+        run: impl FnOnce(&mut Btree, &mut Btree, &BtreeGuard<'_>) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let admission = self.db.locks.admission_handle();
+        let guard = admission.enter_all()?;
+        let [main, temporary] = self
+            .db
+            .trees
+            .get_disjoint_mut([main.index(), temporary.index()])
+            .map_err(|_| stale())?;
+        run(
+            main.as_mut().ok_or_else(stale)?,
+            temporary.as_mut().ok_or_else(stale)?,
+            &guard,
+        )
     }
 }
 
@@ -1662,6 +1872,18 @@ impl ConnectionRuntime {
         comparison: bool,
         default: bool,
     ) -> DbResult<Option<ResolvedCollation<'_>>> {
+        self.resolve_expression_collation_with_identity(parse, expr, other, comparison, default)
+            .map(|sequence| sequence.map(|(sequence, _)| sequence))
+    }
+
+    fn resolve_expression_collation_with_identity(
+        &mut self,
+        parse: &mut Parse<'_>,
+        expr: &Expr,
+        other: Option<&Expr>,
+        comparison: bool,
+        default: bool,
+    ) -> DbResult<Option<(ResolvedCollation<'_>, bool)>> {
         let encoding = self.db.collations.encoding();
         let name = {
             let (mut collations, tables) = self.expression_collations();
@@ -1709,7 +1931,7 @@ impl ConnectionRuntime {
             .or_else(|| default.then_some(b"BINARY".as_slice()));
         name.map(|name| {
             let (registry, mut context) = self.collation_context();
-            registry.sqlite3_get_coll_seq(parse, &mut context, encoding, name)
+            registry.get_coll_seq_with_identity(parse, &mut context, encoding, name)
         })
         .transpose()
     }

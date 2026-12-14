@@ -9,7 +9,8 @@ use super::page::{
     btree_get_page, btree_get_unused_page, btree_init_page, btree_page_lookup, btree_parse_cell,
     btree_payload_to_local, btree_set_has_content, corrupt, corrupt_page, defragment_page,
     find_cell, free_space, get_2byte_not_zero, get_and_init_page, ptrmap_get, ptrmap_put,
-    ptrmap_put_ovfl_ptr, release_page, release_page_not_null, with_page_diagnostics, zero_page,
+    ptrmap_put_ovfl_ptr, release_page, release_page_not_null, replayed_page_with_free_space,
+    with_page_diagnostics, zero_page,
 };
 use super::{BTREE_BULKLOAD, BtCursor, BtreePayload};
 use crate::btreeint::{
@@ -758,15 +759,7 @@ pub fn insert_cell(
     cell: &[u8],
     child: Pgno,
 ) -> DbResult<()> {
-    with_page_diagnostics(|| {
-        if page.leaf || child == 0 || cell.len() < 4 {
-            return Err(corrupt_page(
-                page.page_number(),
-                "invalid child pointer for interior cell",
-            ));
-        }
-        insert_cell_impl(shared, page, index, cell, Some(child))
-    })
+    with_page_diagnostics(|| insert_cell_impl(shared, page, index, cell, Some(child)))
 }
 
 pub fn insert_cell_fast(
@@ -785,7 +778,13 @@ fn insert_cell_impl(
     cell: &[u8],
     child: Option<Pgno>,
 ) -> DbResult<()> {
+    if let Some(current) = replayed_page_with_free_space(shared, page)? {
+        *page = current;
+    }
     let number = page.page_number();
+    if child.is_some_and(|child| page.leaf || child == 0 || cell.len() < 4) {
+        return Err(corrupt_page(number, "invalid child pointer for interior cell"));
+    }
     let size = usize::from((page.cell_size)(page, cell)?);
     if size != cell.len() {
         return Err(corrupt_page(
@@ -2050,7 +2049,7 @@ mod tests {
     use super::*;
     use crate::btreeint::{PageGeometry, TransactionState};
     use crate::pager::{
-        ClosePolicy, JournalMode, PAGER_MEMORY, PAGER_OMIT_JOURNAL, Pager, journal::JournalPager,
+        ClosePolicy, JournalMode, PAGER_MEMORY, Pager, journal::JournalPager,
     };
     use crate::pcache::{self, CacheBackend, CacheBackendFactory, Create};
     use core::global::{SQLITE3_CONFIG, SQLITE3_PENDING_BYTE};
@@ -2095,7 +2094,7 @@ mod tests {
         let (page_size, style, flags) = if filename.is_some() {
             (SQLITE_DEFAULT_SECTOR_SIZE, LockingStyle::DotFile, 0)
         } else {
-            (512, LockingStyle::None, PAGER_MEMORY | PAGER_OMIT_JOURNAL)
+            (512, LockingStyle::None, PAGER_MEMORY)
         };
         let geometry = PageGeometry::new(page_size, reserve).unwrap();
         let mut pager = JournalPager::open(
@@ -2161,6 +2160,41 @@ mod tests {
         }
         shared.page_one = Some(one);
         shared
+    }
+
+    #[test]
+    fn inserting_after_savepoint_playback_uses_the_restored_cell_count() {
+        if !isolated("inserting_after_savepoint_playback_uses_the_restored_cell_count") {
+            return;
+        }
+        let mut db = database(false, 0);
+        let mut cursor = edge_path(&mut db, 1, true);
+        let leaf = &mut cursor.path.pages_mut()[0].page;
+        let insert = |db: &mut BtSharedState, leaf: &mut MemPage, slot, rowid| {
+            let cell = fill_in_cell(
+                db,
+                leaf,
+                &BtreePayload::Table {
+                    rowid,
+                    data: b"data",
+                    zero_tail: 0,
+                },
+            )
+            .unwrap();
+            insert_cell_fast(db, leaf, slot, &cell).unwrap();
+        };
+        insert(&mut db, leaf, 0, 1);
+        db.pager.open_savepoints(1).unwrap();
+        insert(&mut db, leaf, 1, 3);
+        db.pager.savepoint(SavepointOp::Rollback, 0).unwrap();
+
+        insert(&mut db, leaf, 1, 2);
+        assert_eq!(leaf.cell_count, 2);
+        let fresh = get_and_init_page(&mut db, leaf.page_number(), 0).unwrap();
+        assert_eq!(fresh.cell_count, 2);
+        assert_eq!(btree_parse_cell(&db, &fresh, 0).unwrap().key, 1);
+        assert_eq!(btree_parse_cell(&db, &fresh, 1).unwrap().key, 2);
+        release_page_not_null(&mut db, fresh);
     }
 
     #[test]

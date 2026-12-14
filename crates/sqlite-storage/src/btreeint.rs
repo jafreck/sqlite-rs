@@ -268,7 +268,8 @@ impl MemPage {
         self.page.page_number()
     }
 
-    pub fn with_local_payload<T>(
+    #[cfg(test)]
+    pub(crate) fn with_local_payload<T>(
         &self,
         cell: &CellInfo,
         read: impl FnOnce(&[u8]) -> T,

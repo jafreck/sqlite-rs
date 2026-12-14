@@ -392,6 +392,11 @@ impl VmHost for NativeVm<'_, '_> {
     fn sorter_host(&mut self) -> DbResult<&mut dyn SorterHost> {
         Ok(self)
     }
+    fn vacuum_database(&mut self, db: DbId, destination: Option<&Mem<'static>>) -> DbResult<()> {
+        self.with_released_btrees(|runtime| {
+            crate::vacuum::sqlite3_run_vacuum(runtime, db, destination)
+        })
+    }
 
     fn open_transient_btree(&mut self, flags: u8) -> DbResult<BtreeId> {
         self.runtime.transient_trees.try_reserve(1)?;

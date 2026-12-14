@@ -231,8 +231,11 @@ impl CompilerActions {
                 })?
             }
             188 => {
-                let ty = tok(&rhs[4])?;
-                let mut expr = ast::expr_alloc(ExprOp::Token(TK_CAST), Some(ty), true)?;
+                let op = ExprOp::Token(TK_CAST);
+                let mut expr = match maybe_tok(&rhs[4])? {
+                    Some(ty) => ast::expr_alloc(op, Some(ty), true)?,
+                    None => ast::expr(op, None)?,
+                };
                 ast::expr_attach_subtrees(&mut expr, Some(*take!(rhs, 2, Expr)), None);
                 expr
             }

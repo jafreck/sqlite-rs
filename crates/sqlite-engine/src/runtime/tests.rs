@@ -16,6 +16,123 @@ fn memory() -> ConnectionRuntime {
 }
 
 #[test]
+fn vacuum_rebuilds_live_sql_rows_indexes_and_schema_objects() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT CHECK(length(v)>0));\
+              CREATE INDEX t_v ON t(v);\
+              CREATE TABLE history(k);\
+              CREATE VIEW v AS SELECT k FROM t INDEXED BY t_v WHERE v='kept';\
+              CREATE TRIGGER t_insert AFTER INSERT ON t BEGIN INSERT INTO history VALUES(new.k); END;\
+              INSERT INTO t VALUES(11,'kept'),(22,'removed');\
+              DELETE FROM t WHERE k=22;\
+              PRAGMA ignore_check_constraints=ON;\
+              INSERT INTO t VALUES(44,'');\
+              PRAGMA ignore_check_constraints=OFF;",
+        ),
+        None,
+    )
+    .unwrap();
+    let counts = (db.db.changes, db.db.total_changes);
+    db.exec(Some(b"VACUUM"), None).unwrap();
+    assert_eq!((db.db.changes, db.db.total_changes), counts);
+    assert_eq!(db.db.databases.len(), 2);
+
+    let mut rows = Vec::new();
+    db.exec(
+        Some(
+            b"SELECT k FROM v; SELECT k FROM t WHERE v='';\
+              INSERT INTO t VALUES(33,'new'); SELECT k FROM history ORDER BY k;",
+        ),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"11", b"44", b"11", b"22", b"33", b"44"].map(|v| v.to_vec()));
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn vacuum_into_writes_an_independent_attached_database_image() {
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    struct TestFile(PathBuf);
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("engine-vacuum-into-{}.db", std::process::id()));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let file = TestFile(path);
+    let path = file.0.as_os_str().as_bytes();
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(k); INSERT INTO t VALUES(1);\
+              ATTACH ':memory:' AS aux; CREATE TABLE aux.t(k); INSERT INTO aux.t VALUES(42);",
+        ),
+        None,
+    )
+    .unwrap();
+    let prepare = |db: &mut ConnectionRuntime| {
+        let stmt = db
+            .prepare_v2(Some(b"VACUUM aux INTO ?1"), -1)
+            .unwrap()
+            .statement
+            .unwrap();
+        SqlHost::bind(
+            db,
+            stmt,
+            1,
+            &Value::Text {
+                bytes: path.to_vec(),
+                encoding: Encoding::Utf8,
+            },
+        )
+        .unwrap();
+        stmt
+    };
+    let stmt = prepare(&mut db);
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Done);
+    db.finalize(stmt).unwrap();
+    assert_eq!(db.db.databases.len(), 3);
+
+    let stmt = prepare(&mut db);
+    let error = db.step(stmt).unwrap_err();
+    assert_eq!(error.message_bytes(), b"output file already exists");
+    assert!(db.finalize(stmt).is_err());
+    assert_eq!(db.db.databases.len(), 3);
+    assert!(db.db.auto_commit);
+    db.exec(Some(b"UPDATE aux.t SET k=99"), None).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+
+    let opened = ConnectionRuntime::open(Some(path));
+    assert_eq!(opened.code, ResultCode::OK);
+    let mut output = opened.connection.unwrap();
+    let stmt = output
+        .prepare_v2(Some(b"SELECT k FROM t"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    assert_eq!(output.step(stmt).unwrap(), StepOutcome::Row);
+    assert_eq!(output.with_statement(stmt, |s, h| s.column_int64(h, 0)).unwrap(), 42);
+    assert_eq!(output.step(stmt).unwrap(), StepOutcome::Done);
+    output.finalize(stmt).unwrap();
+    assert_eq!(output.close(), ResultCode::OK);
+}
+
+#[test]
 fn live_view_columns_are_derived_again_after_a_schema_change() {
     let mut db = memory();
     db.exec(
@@ -42,6 +159,35 @@ fn live_view_columns_are_derived_again_after_a_schema_change() {
     )
     .unwrap();
     assert_eq!(query(&mut db), [(b"y".to_vec(), b"42".to_vec())]);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn cast_with_an_empty_type_uses_numeric_affinity_and_survives_view_reparse() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(k);\
+              CREATE VIEW v AS SELECT CAST('01' AS) WINDOW w AS (RANGE BETWEEN \
+              UNBOUNDED PRECEDING AND count(*) OVER (PARTITION BY \
+              (WITH a AS (VALUES(LEFT) UNION VALUES(LEFT)) VALUES(0))) FOLLOWING);",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"SELECT CAST('01' AS), typeof(CAST('01' AS))"),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap().to_vec());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [vec![Some(b"1".to_vec()), Some(b"integer".to_vec())]]);
+    let error = db.exec(Some(b"ALTER TABLE t RENAME TO renamed"), None).unwrap_err();
+    assert_eq!(error.message_bytes(), b"error in view v: no such column: LEFT");
+    db.exec(Some(b"INSERT INTO t VALUES(1)"), None).unwrap();
     assert_eq!(db.close(), ResultCode::OK);
 }
 
@@ -107,6 +253,227 @@ fn cache_spill_uses_each_pager_threshold_and_the_connection_toggle() {
     assert_eq!(spill_sizes(&mut db), [b"0".to_vec(), b"0".to_vec()]);
     db.exec(Some(b"PRAGMA cache_spill=ON"), None).unwrap();
     assert_eq!(spill_sizes(&mut db), [b"2048".to_vec(), b"512".to_vec()]);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn pager_pragmas_use_live_database_paths_and_page_sizes() {
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    struct TestFile(PathBuf);
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("engine-pager-pragmas-{}.db", std::process::id()));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let file = TestFile(fs::canonicalize(path).unwrap());
+    let path = file.0.as_os_str().as_bytes();
+    let opened = ConnectionRuntime::open(Some(path));
+    assert_eq!(opened.code, ResultCode::OK);
+    let mut db = opened.connection.unwrap();
+    db.exec(
+        Some(b"PRAGMA page_size=1024; PRAGMA cache_size=100; CREATE TABLE t(x);\
+            ATTACH ':memory:' AS aux;"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::metadata(&file.0).unwrap().len(), 2048);
+
+    let mut databases = Vec::new();
+    db.exec(
+        Some(b"PRAGMA database_list"),
+        Some(&mut |_, _, row| {
+            databases.push(row.unwrap().to_vec());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        databases,
+        [
+            vec![
+                Some(b"0".to_vec()),
+                Some(b"main".to_vec()),
+                Some(path.to_vec()),
+            ],
+            vec![Some(b"2".to_vec()), Some(b"aux".to_vec()), Some(Vec::new())],
+        ]
+    );
+    db.exec(Some(b"PRAGMA page_size=4096"), None).unwrap();
+    let mut page_size = None;
+    db.exec(
+        Some(b"PRAGMA page_size"),
+        Some(&mut |_, _, row| {
+            page_size = row.unwrap()[0].clone();
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(page_size.as_deref(), Some(b"1024".as_slice()));
+
+    let insert = b"BEGIN; WITH s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<200)\
+        INSERT INTO t SELECT zeroblob(900) FROM s;";
+    db.exec(Some(insert), None).unwrap();
+    assert!(fs::metadata(&file.0).unwrap().len() > 50_000);
+    db.exec(Some(b"ROLLBACK; PRAGMA cache_spill=OFF;"), None).unwrap();
+    db.exec(Some(insert), None).unwrap();
+    assert_eq!(fs::metadata(&file.0).unwrap().len(), 2048);
+    db.exec(Some(b"ROLLBACK"), None).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn reindex_authorizes_explicit_indexes_newest_first() {
+    const SQLITE_REINDEX: i32 = 27;
+    let mut db = memory();
+    db.exec(
+        Some(b"CREATE TABLE t(a PRIMARY KEY, b); CREATE INDEX i1 ON t(b); CREATE INDEX i2 ON t(a);"),
+        None,
+    )
+    .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&calls);
+    db.set_authorizer(Some(Arc::new(move |request: AuthorizerRequest<'_>| {
+        if request.action == SQLITE_REINDEX {
+            log.lock().unwrap().push(request.detail1.unwrap().to_vec());
+        }
+        Ok(AuthorizerDecision::Allow)
+    })))
+    .unwrap();
+    db.exec(Some(b"REINDEX t"), None).unwrap();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [b"i2".to_vec(), b"i1".to_vec(), b"sqlite_autoindex_t_1".to_vec()]
+    );
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn pinned_replace_trigger_reports_constraint_and_rolls_back() {
+    let mut db = memory();
+    db.db.set_extended_results(true);
+    db.exec(
+        Some(b"PRAGMA recursive_triggers=ON; CREATE TABLE t(a, b UNIQUE);\
+            CREATE TRIGGER tr AFTER DELETE ON t BEGIN DELETE FROM t; END;\
+            INSERT INTO t VALUES (1,NULL),(2,NULL);"),
+        None,
+    )
+    .unwrap();
+    let error = db
+        .exec(Some(b"UPDATE OR REPLACE t SET b=1"), None)
+        .unwrap_err();
+    assert_eq!(error.code, ResultCode::CONSTRAINT_PINNED);
+    assert_eq!(error.message_bytes(), b"constraint failed");
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"SELECT a,b FROM t ORDER BY a"),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap().to_vec());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        [vec![Some(b"1".to_vec()), None], vec![Some(b"2".to_vec()), None]]
+    );
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn numeric_affinity_through_nested_outer_join_views() {
+    let mut db = memory();
+    db.exec(
+        Some(b"CREATE TABLE t(id INT PRIMARY KEY); CREATE TABLE rates(id INT PRIMARY KEY, x REAL);\
+            CREATE VIEW v AS SELECT t.id, x FROM t LEFT JOIN rates ON rates.id=t.id;\
+            CREATE VIEW w AS SELECT t.id, x FROM t LEFT JOIN v ON v.id=t.id;\
+            INSERT INTO t VALUES (1),(2),(3); INSERT INTO rates VALUES (1,12),(2,12.01);"),
+        None,
+    )
+    .unwrap();
+    let rows = |db: &mut ConnectionRuntime| {
+        let mut rows = Vec::new();
+        db.exec(
+            Some(b"SELECT x/100, typeof(x) FROM w ORDER BY id"),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap().to_vec());
+                false
+            }),
+        )
+        .unwrap();
+        rows
+    };
+    let expected = [
+        vec![Some(b"0.12".to_vec()), Some(b"real".to_vec())],
+        vec![Some(b"0.1201".to_vec()), Some(b"real".to_vec())],
+        vec![None, Some(b"null".to_vec())],
+    ];
+    assert_eq!(rows(&mut db), expected);
+    db.exec(Some(b"PRAGMA automatic_index=OFF"), None).unwrap();
+    assert_eq!(rows(&mut db), expected);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn automatic_index_bloom_filter_distinguishes_builtin_and_replaced_binary() {
+    let mut db = memory();
+    db.exec(
+        Some(b"CREATE TABLE l(k TEXT); CREATE TABLE r(k TEXT);\
+            INSERT INTO l VALUES ('ALPHA'),('beta'); INSERT INTO r VALUES ('alpha'),('beta');"),
+        None,
+    )
+    .unwrap();
+    let plan_for = |db: &mut ConnectionRuntime| {
+        let mut plan = Vec::new();
+        db.exec(
+            Some(b"EXPLAIN QUERY PLAN SELECT r.k FROM l CROSS JOIN r WHERE r.k=l.k"),
+            Some(&mut |_, _, row| {
+                plan.push(row.unwrap()[3].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+        assert!(plan.iter().any(|detail| detail.starts_with(b"SEARCH r USING AUTOMATIC ")));
+        plan
+    };
+    let query = |db: &mut ConnectionRuntime| {
+        let mut rows = Vec::new();
+        db.exec(
+            Some(b"SELECT r.k FROM l CROSS JOIN r WHERE r.k=l.k ORDER BY r.k"),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+        rows
+    };
+    let has_bloom = |plan: &[Vec<u8>]| plan.iter().any(|detail| detail.starts_with(b"BLOOM FILTER ON r"));
+    assert!(has_bloom(&plan_for(&mut db)));
+    assert_eq!(query(&mut db), [b"beta".to_vec()]);
+
+    assert_eq!(
+        crate::main::part_01::sqlite3_create_collation(
+            &mut db.db,
+            b"BINARY",
+            Encoding::Utf8 as i32,
+            Some(Box::new(|left, right| {
+                left.iter().map(u8::to_ascii_lowercase).cmp(right.iter().map(u8::to_ascii_lowercase))
+            })),
+        ),
+        ResultCode::OK,
+    );
+    assert!(!has_bloom(&plan_for(&mut db)));
+    assert_eq!(query(&mut db), [b"alpha".to_vec(), b"beta".to_vec()]);
     assert_eq!(db.close(), ResultCode::OK);
 }
 

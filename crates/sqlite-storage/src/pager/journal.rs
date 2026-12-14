@@ -93,7 +93,7 @@ fn zeroed(len: usize) -> DbResult<Vec<u8>> {
 fn backup_update(backups: &mut [Box<dyn BackupObserver + Send>], pgno: Pgno, data: &[u8]) {
     for backup in backups {
         // Backup failures belong to the backup, not to the source pager.
-        diagnostic(backup.update(pgno, data));
+        let _ = backup.update(pgno, data);
     }
 }
 
@@ -737,7 +737,7 @@ impl PagerAccessOps for JournalOps {
         match pager.state {
             PagerState::Open => {}
             PagerState::Reader if pager.locking_mode == LockingMode::Normal => {
-                diagnostic(self.end_transaction(pager, false, false));
+                let _ = self.end_transaction(pager, false, false);
             }
             PagerState::Reader => {}
             PagerState::Error
@@ -746,16 +746,15 @@ impl PagerAccessOps for JournalOps {
                 let saved = pager.error.take();
                 let lock = pager.lock.replace(LockLevel::Exclusive);
                 pager.state = PagerState::Open;
-                diagnostic(self.playback(pager, true));
+                let _ = self.playback(pager, true);
                 pager.error = saved;
                 pager.lock = lock;
             }
             PagerState::Error => {}
             _ => {
                 begin_benign_malloc();
-                let result = pager.rollback(self);
+                let _ = pager.rollback(self);
                 end_benign_malloc();
-                diagnostic(result);
             }
         }
         self.unlock(pager);
@@ -888,18 +887,16 @@ impl Pager for JournalPager {
                 };
             let width = pager.page_size.get() as usize;
             let mode = policy.wal_mode(&mut pager.scratch[..width], || Ok(()));
-            let result = wal.close(interrupt, checkpoint_sync_flags(pager.wal_sync_flags), mode);
-            if !matches!(&result, Err(error) if error.code == ResultCode::BUSY) {
-                diagnostic(result);
-            }
+            let _ = wal.close(interrupt, checkpoint_sync_flags(pager.wal_sync_flags), mode);
         }
         pager.reset_cache_and_pins();
         if pager.memory {
             self.journal.unlock(pager);
         } else {
             if pager.journal.is_some() {
+                // Leave a hot journal on sync failure for the next opener to recover.
                 let sync = sync_hot_journal(pager);
-                diagnostic(pager.pager_error(sync));
+                let _ = pager.pager_error(sync);
             }
             self.journal.unlock_and_rollback(pager);
         }

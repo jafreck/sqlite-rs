@@ -54,6 +54,7 @@ impl ResultCode {
     pub const ERROR_MISSING_COLLSEQ: Self = Self(257);
     pub const ERROR_RETRY: Self = Self(513);
     pub const CONSTRAINT_TRIGGER: Self = Self(1811);
+    pub const CONSTRAINT_PINNED: Self = Self(2835);
     pub const IOERR_NOMEM: Self = Self(3082);
 
     pub const fn primary(self) -> Self {
