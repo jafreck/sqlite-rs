@@ -3722,7 +3722,8 @@ mod tests {
     use super::*;
     use crate::os::{
         os_access, os_delete, os_dl_close, os_dl_error, os_dl_open, os_dl_sym, os_get_last_error,
-        os_open, os_open_malloc, vfs_register, vfs_unregister, OsFile,
+        os_open, os_open_malloc, os_open_with_pager_names, vfs_register, vfs_unregister, OsFile,
+        PagerFileKind, PagerOpenNames,
     };
     use crate::os_common::FaultState;
     use part_01::{IOCAP_POWERSAFE_OVERWRITE, NULL_IO, POWERSAFE_OVERWRITE, TEMP_FILENAME};
@@ -3767,6 +3768,107 @@ mod tests {
         FileName {
             path: path.as_os_str().as_bytes().into(),
             parameters: Vec::new(),
+        }
+    }
+
+    struct PagerNameVfs<'a> {
+        unix: &'a UnixVfs,
+        names: &'a [FileName; 3],
+    }
+
+    impl Vfs for PagerNameVfs<'_> {
+        fn name(&self) -> &[u8] {
+            b"pager-name-vfs"
+        }
+
+        fn max_pathname(&self) -> usize {
+            self.unix.max_pathname()
+        }
+
+        fn open(
+            &self,
+            _path: Option<&FileName>,
+            _flags: OpenFlags,
+        ) -> DbResult<(Box<dyn VfsFile>, OpenFlags)> {
+            panic!("pager open bypassed the filename-set hook");
+        }
+
+        fn open_with_pager_names(
+            &self,
+            names: PagerOpenNames<'_>,
+            flags: OpenFlags,
+        ) -> DbResult<(Box<dyn VfsFile>, OpenFlags)> {
+            let [database, journal, wal] = self.names;
+            assert_eq!(names.database.path, database.path);
+            assert_eq!(names.journal.path, journal.path);
+            assert_eq!(names.wal.path, wal.path);
+            assert_eq!(names.uri_parameters(), database.parameters.as_slice());
+            assert!(matches!(
+                (names.kind, flags.file_type()),
+                (PagerFileKind::Database, OpenFlags::MAIN_DB)
+                    | (PagerFileKind::Journal, OpenFlags::MAIN_JOURNAL)
+                    | (PagerFileKind::Wal, OpenFlags::WAL)
+            ));
+            self.unix.open(Some(names.active_name()), flags)
+        }
+
+        fn access(&self, path: &Path, mode: Access) -> DbResult<bool> {
+            self.unix.access(path, mode)
+        }
+
+        fn full_pathname(&self, path: &Path, capacity: usize) -> DbResult<FullPath> {
+            self.unix.full_pathname(path, capacity)
+        }
+
+        fn randomness(&self, output: &mut [u8]) -> DbResult<usize> {
+            self.unix.randomness(output)
+        }
+
+        fn sleep(&self, duration: Duration) -> Duration {
+            self.unix.sleep(duration)
+        }
+
+        fn current_time(&self) -> DbResult<f64> {
+            self.unix.current_time()
+        }
+    }
+
+    #[test]
+    fn pager_opens_pass_all_names_to_adapters_and_the_active_name_to_legacy_vfses() {
+        let dir = Scratch::new();
+        let mut names = [("db", b'd'), ("db-log", b'j'), ("db-ahead", b'w')].map(|(name, byte)| {
+            let path = dir.0.join(name);
+            fs::write(&path, [byte]).unwrap();
+            filename(&path)
+        });
+        names[0].parameters = vec![(b"key"[..].into(), b"\xff"[..].into())];
+        let [database, journal, wal] = &names;
+        let unix = UnixVfs::new(b"unix-none", LockingStyle::None);
+        let adapter = PagerNameVfs {
+            unix: &unix,
+            names: &names,
+        };
+        for vfs in [&unix as &dyn Vfs, &adapter] {
+            for (kind, file_type, byte) in [
+                (PagerFileKind::Database, OpenFlags::MAIN_DB, b'd'),
+                (PagerFileKind::Journal, OpenFlags::MAIN_JOURNAL, b'j'),
+                (PagerFileKind::Wal, OpenFlags::WAL, b'w'),
+            ] {
+                let names = PagerOpenNames {
+                    kind,
+                    database,
+                    journal,
+                    wal,
+                };
+                let flags = OpenFlags::READ_ONLY | OpenFlags::URI | file_type;
+                let (mut file, actual) =
+                    os_open_with_pager_names(vfs, names, flags | OpenFlags::from_bits(0x0001_0000))
+                        .unwrap();
+                let mut data = [0];
+                file.read(0, &mut data).unwrap();
+                assert_eq!(data, [byte]);
+                assert_eq!(actual, flags);
+            }
         }
     }
 

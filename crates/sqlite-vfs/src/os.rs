@@ -9,7 +9,7 @@ use core::global::SQLITE3_CONFIG;
 pub use core::global::{PENDING_BYTE, RESERVED_BYTE, SHARED_FIRST, SHARED_SIZE, WAL_LOCK_COUNT};
 use core::malloc::sqlite3_malloc;
 use core::random::EntropySource;
-use core::sqliteint::{DbError, DbResult, FileName, ResultCode};
+use core::sqliteint::{DbError, DbResult, FileName, ResultCode, UriParameter};
 use core::vdbemem::real_to_i64;
 use std::any::Any;
 use std::path::{Path, PathBuf};
@@ -311,6 +311,37 @@ pub trait ExtensionLibrary: Send {
     fn close(self: Box<Self>);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagerFileKind {
+    Database,
+    Journal,
+    Wal,
+}
+
+/// The exact names owned by a pager for a named database and its companions.
+#[derive(Clone, Copy, Debug)]
+pub struct PagerOpenNames<'a> {
+    pub kind: PagerFileKind,
+    pub database: &'a FileName,
+    pub journal: &'a FileName,
+    pub wal: &'a FileName,
+}
+
+impl<'a> PagerOpenNames<'a> {
+    pub fn active_name(&self) -> &'a FileName {
+        match self.kind {
+            PagerFileKind::Database => self.database,
+            PagerFileKind::Journal => self.journal,
+            PagerFileKind::Wal => self.wal,
+        }
+    }
+
+    /// The database URI parameters apply regardless of the active file kind.
+    pub fn uri_parameters(&self) -> &'a [UriParameter] {
+        &self.database.parameters
+    }
+}
+
 pub trait Vfs: Send + Sync {
     fn name(&self) -> &[u8];
     fn max_pathname(&self) -> usize;
@@ -324,6 +355,16 @@ pub trait Vfs: Send + Sync {
     fn randomness(&self, output: &mut [u8]) -> DbResult<usize>;
     fn sleep(&self, duration: Duration) -> Duration;
     fn current_time(&self) -> DbResult<f64>;
+
+    /// Open with access to all pager filenames. The default forwards the
+    /// original active name to `open`; `flags` describes that active file.
+    fn open_with_pager_names(
+        &self,
+        names: PagerOpenNames<'_>,
+        flags: OpenFlags,
+    ) -> DbResult<(Box<dyn VfsFile>, OpenFlags)> {
+        self.open(Some(names.active_name()), flags)
+    }
 
     fn delete(&self, _path: &Path, _sync_directory: bool) -> DbResult<()> {
         Ok(())
@@ -528,15 +569,35 @@ pub fn os_open(
     name: Option<&FileName>,
     flags: OpenFlags,
 ) -> DbResult<(OsFile, OpenFlags)> {
+    os_open_inner(vfs, name.is_some(), flags, |flags| vfs.open(name, flags))
+}
+
+/// Open a pager file without discarding its related paths or URI parameters.
+pub fn os_open_with_pager_names(
+    vfs: &dyn Vfs,
+    names: PagerOpenNames<'_>,
+    flags: OpenFlags,
+) -> DbResult<(OsFile, OpenFlags)> {
+    os_open_inner(vfs, true, flags, |flags| {
+        vfs.open_with_pager_names(names, flags)
+    })
+}
+
+fn os_open_inner(
+    vfs: &dyn Vfs,
+    named: bool,
+    flags: OpenFlags,
+    open: impl FnOnce(OpenFlags) -> DbResult<(Box<dyn VfsFile>, OpenFlags)>,
+) -> DbResult<(OsFile, OpenFlags)> {
     malloc_test(vfs)?;
     let flags = OpenFlags::from_bits(flags.bits() & 0x0108_7f7f);
-    if name.is_none() && !flags.contains(OpenFlags::EXCLUSIVE) {
+    if !named && !flags.contains(OpenFlags::EXCLUSIVE) {
         return Err(DbError::new(
             ResultCode::MISUSE,
             "unnamed files must be opened exclusively",
         ));
     }
-    let (file, actual) = vfs.open(name, flags)?;
+    let (file, actual) = open(flags)?;
     Ok((
         OsFile {
             file: Some(file),
