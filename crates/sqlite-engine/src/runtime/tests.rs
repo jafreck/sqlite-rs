@@ -159,6 +159,84 @@ fn table_valued_pragma_scan_runs_pragma_authorization() {
 }
 
 #[test]
+fn function_list_reads_the_live_builtin_and_application_registries() {
+    use crate::main::part_01::{sqlite3_create_function, FunctionCallbacks};
+
+    let mut db = memory();
+    for (name, arity) in [
+        (b"external".as_slice(), 0),
+        (b"other_external", 0),
+        (b"external", 2),
+    ] {
+        assert_eq!(
+            sqlite3_create_function(
+                &mut db.db,
+                name,
+                arity,
+                Encoding::Utf8 as u32,
+                FunctionCallbacks::Scalar(Arc::new(|_, _| {
+                    panic!("function discovery must not invoke SQL functions");
+                })),
+            ),
+            ResultCode::OK
+        );
+    }
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"SELECT name, builtin, type, narg FROM pragma_function_list \
+               WHERE name IN ('upper', 'external', 'other_external')"),
+        Some(&mut |_, _, row| {
+            rows.push(
+                row.unwrap()
+                    .iter()
+                    .map(|value| value.clone().unwrap())
+                    .collect::<Vec<_>>(),
+            );
+            false
+        }),
+    )
+    .unwrap();
+    let expected = [
+        [b"upper".as_slice(), b"1", b"s", b"1"],
+        [b"other_external", b"0", b"s", b"0"],
+        [b"external", b"0", b"s", b"2"],
+        [b"external", b"0", b"s", b"0"],
+    ];
+    assert_eq!(rows, expected);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn synchronous_pragma_updates_each_live_database_independently() {
+    let mut db = memory();
+    db.exec(
+        Some(b"ATTACH ':memory:' AS aux; PRAGMA main.synchronous=OFF; \
+               PRAGMA aux.synchronous=EXTRA; PRAGMA temp.synchronous=FULL; BEGIN;"),
+        None,
+    )
+    .unwrap();
+    let error = db
+        .exec(Some(b"PRAGMA main.synchronous=FULL"), None)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        DbError::new(ResultCode::ERROR, "Safety level may not be changed inside a transaction"),
+    );
+
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"ROLLBACK; PRAGMA main.synchronous; PRAGMA aux.synchronous; PRAGMA temp.synchronous;"),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"0", b"3", b"0"]);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
 fn rename_column_validates_ctes_discarded_by_empty_in_in_a_stored_index() {
     let mut db = memory();
     db.exec(

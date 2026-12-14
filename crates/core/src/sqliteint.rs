@@ -1533,6 +1533,10 @@ impl FuncDefHash {
             .iter()
             .filter(move |definition| definition.name.eq_ignore_ascii_case(name))
     }
+
+    pub fn definitions(&self) -> impl Iterator<Item = &FuncDef> {
+        self.buckets.iter().flatten()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1561,11 +1565,21 @@ pub enum FunctionEncoding {
 pub struct FunctionRegistry {
     // Lookups scan in reverse so newly appended overloads are tried first.
     definitions: Vec<FuncDef>,
+    names: Hash<usize>,
 }
 
 impl FunctionRegistry {
     pub fn application_functions(&self) -> impl Iterator<Item = &FuncDef> {
         self.definitions.iter().filter(|def| def.is_callable())
+    }
+
+    pub fn functions_in_hash_order(&self) -> impl Iterator<Item = &FuncDef> {
+        self.names.iter().flat_map(|name| {
+            self.definitions
+                .iter()
+                .rev()
+                .filter(move |def| def.name.as_ref() == name.key.as_ref())
+        })
     }
 
     /// Identify an exact registry entry. Replacing or disabling an overload
@@ -1619,10 +1633,21 @@ impl FunctionRegistry {
             Some(name) => name,
             None => Self::fold_name(name)?,
         };
+        self.push_definition(FuncDef::disabled(name, arity, encoding))
+    }
+
+    fn push_definition(&mut self, definition: FuncDef) -> DbResult<&mut FuncDef> {
         self.definitions.try_reserve(1)?;
         let index = self.definitions.len();
-        self.definitions
-            .push(FuncDef::disabled(name, arity, encoding));
+        if self.names.find(&definition.name).is_none() {
+            let mut name = Vec::new();
+            name.try_reserve_exact(definition.name.len())?;
+            name.extend_from_slice(&definition.name);
+            self.names
+                .insert(name.into_boxed_slice(), Some(index))
+                .map_err(|(error, _)| error)?;
+        }
+        self.definitions.push(definition);
         Ok(&mut self.definitions[index])
     }
 
@@ -1633,10 +1658,9 @@ impl FunctionRegistry {
     }
 
     fn canonical_name(&self, name: &[u8]) -> Option<Arc<[u8]>> {
-        self.definitions
-            .iter()
-            .find(|entry| entry.name.eq_ignore_ascii_case(name))
-            .map(|entry| Arc::clone(&entry.name))
+        self.names
+            .find(name)
+            .map(|&index| Arc::clone(&self.definitions[index].name))
     }
 
     fn fold_name(name: &[u8]) -> DbResult<Arc<[u8]>> {
@@ -1794,8 +1818,7 @@ impl FunctionRegistry {
             }) {
                 *entry = new_def;
             } else {
-                self.definitions.try_reserve(1)?;
-                self.definitions.push(new_def);
+                self.push_definition(new_def)?;
             }
         }
         Ok(())

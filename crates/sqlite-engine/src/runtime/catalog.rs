@@ -1155,6 +1155,13 @@ impl CompileHost for ConnectionRuntime {
         Ok(())
     }
 
+    fn set_database_synchronous(&mut self, db: DbId, safety_level: u8) -> DbResult<()> {
+        let slot = self.db.databases.get_mut(db.index()).ok_or_else(stale)?;
+        slot.safety_level = safety_level;
+        slot.explicit_synchronous = true;
+        Ok(())
+    }
+
     fn set_pager_flags(&mut self, db: DbId, flags: u8) -> DbResult<()> {
         let admission = self.db.locks.admission_handle();
         let guard = admission.enter_all()?;
@@ -1164,6 +1171,19 @@ impl CompileHost for ConnectionRuntime {
     fn reset_deferred_foreign_key_counts(&mut self) -> DbResult<()> {
         self.db.deferred_constraints = 0;
         self.db.deferred_immediate_constraints = 0;
+        Ok(())
+    }
+
+    fn visit_pragma_functions(
+        &self,
+        visit: &mut dyn FnMut(&FuncDef, bool) -> DbResult<()>,
+    ) -> DbResult<()> {
+        for definition in crate::main::part_01::builtins().definitions() {
+            visit(definition, true)?;
+        }
+        for definition in self.db.functions.functions_in_hash_order() {
+            visit(definition, false)?;
+        }
         Ok(())
     }
 

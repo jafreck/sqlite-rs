@@ -2380,7 +2380,7 @@ fn registration_exit(db: &mut Connection, result: DbResult<()>) -> ResultCode {
     db.api_exit(code)
 }
 
-fn builtins() -> &'static FuncDefHash {
+pub(crate) fn builtins() -> &'static FuncDefHash {
     SQLITE3_BUILTIN_FUNCTIONS
         .get()
         .expect("SQLite function registry initialized")
