@@ -16,6 +16,56 @@ fn memory() -> ConnectionRuntime {
 }
 
 #[test]
+fn json_virtual_tables_filter_correlated_arguments_and_preserve_outer_rows() {
+    let mut db = memory();
+    db.exec(
+        Some(br#"CREATE TABLE documents(id, body);
+                 INSERT INTO documents VALUES (1, '{"items":[4,5]}'), (2, '{}');"#),
+        None,
+    )
+    .unwrap();
+    for (sql, expected) in [
+        (
+            b"SELECT group_concat(id || ':' || coalesce(j.value,'missing'), ',') FROM (\
+                SELECT d.id, e.value FROM documents AS d \
+                LEFT JOIN json_each(d.body, '$.items') AS e ON e.key > 0 \
+                ORDER BY d.id\
+              ) AS j".as_slice(),
+            b"1:5,2:missing".as_slice(),
+        ),
+        (
+            br#"SELECT group_concat(coalesce(lhs.value,'-') || ':' || coalesce(rhs.value,'-'), ',')
+                FROM json_each('["a","b",null]') AS lhs
+                RIGHT JOIN json_each('["a","c",null]') AS rhs ON lhs.value=rhs.value"#,
+            b"a:a,-:c,-:-",
+        ),
+        (
+            br#"SELECT (SELECT group_concat(fullkey, ',') FROM json_tree('{"a":[1]}'))
+                       || ':' || (SELECT typeof(value) FROM jsonb_each('[[1]]'))
+                       || ':' || (SELECT typeof(value) FROM jsonb_tree('[1]') WHERE parent IS NULL)"#,
+            b"$,$.a,$.a[0]:blob:blob",
+        ),
+    ] {
+        let mut rows = Vec::new();
+        db.exec(
+            Some(sql),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+        assert_eq!(rows, [expected]);
+    }
+
+    let error = db
+        .exec(Some(b"SELECT * FROM json_each('invalid')"), None)
+        .unwrap_err();
+    assert_eq!(error, DbError::new(ResultCode::ERROR, "malformed JSON"));
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
 fn table_valued_pragmas_run_against_the_live_schema() {
     let mut db = memory();
     db.exec(
@@ -534,6 +584,48 @@ fn numeric_affinity_through_nested_outer_join_views() {
 }
 
 #[test]
+fn ordered_union_flattening_resolves_collations_of_joined_cte_columns() {
+    let mut db = memory();
+    db.exec(
+        Some(b"CREATE TABLE a(id INTEGER PRIMARY KEY,x); INSERT INTO a VALUES(4,'bob');\
+              CREATE TABLE b(id INTEGER PRIMARY KEY,y); INSERT INTO b VALUES(3,'yellow'),(4,'green');\
+              CREATE TABLE c1(id INTEGER PRIMARY KEY,z); INSERT INTO c1 VALUES(4,444);\
+              CREATE TABLE c2(id INTEGER PRIMARY KEY,z); INSERT INTO c2 VALUES(3,333);\
+              CREATE VIEW c AS SELECT * FROM c1 UNION ALL SELECT * FROM c2;"),
+        None,
+    )
+    .unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"WITH ab(id,x,y) AS (SELECT * FROM a FULL JOIN b USING(id) LIMIT 50) \
+              SELECT id,x,y,z FROM ab JOIN c USING(id) ORDER BY 1;"),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap().to_vec());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            vec![
+                Some(b"3".to_vec()),
+                None,
+                Some(b"yellow".to_vec()),
+                Some(b"333".to_vec()),
+            ],
+            vec![
+                Some(b"4".to_vec()),
+                Some(b"bob".to_vec()),
+                Some(b"green".to_vec()),
+                Some(b"444".to_vec()),
+            ],
+        ]
+    );
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
 fn automatic_index_bloom_filter_distinguishes_builtin_and_replaced_binary() {
     let mut db = memory();
     db.exec(
@@ -778,6 +870,47 @@ fn set_not_null_reports_corrupt_truncated_schema() {
     assert_eq!(error.code, ResultCode::CORRUPT);
     assert_eq!(error.message_bytes(), b"database disk image is malformed");
     assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn drop_column_reports_corruption_when_stored_sql_is_not_a_table() {
+    for sql in [
+        b"CREATE INDEX wrong ON other(x)".as_slice(),
+        b"CREATE VIEW t(a,b) AS SELECT x,y FROM other",
+    ] {
+        let mut db = memory();
+        db.exec(
+            Some(b"CREATE TABLE t(a,b); CREATE TABLE other(x,y); PRAGMA writable_schema=ON;"),
+            None,
+        )
+        .unwrap();
+        let stmt = db
+            .prepare_v2(Some(b"UPDATE sqlite_schema SET sql=? WHERE name='t'"), -1)
+            .unwrap()
+            .statement
+            .unwrap();
+        SqlHost::bind(
+            &mut db,
+            stmt,
+            1,
+            &Value::Text {
+                bytes: sql.to_vec(),
+                encoding: Encoding::Utf8,
+            },
+        )
+        .unwrap();
+        assert_eq!(db.step(stmt).unwrap(), StepOutcome::Done);
+        db.finalize(stmt).unwrap();
+        db.exec(Some(b"PRAGMA writable_schema=OFF"), None).unwrap();
+        let error = db
+            .exec(Some(b"ALTER TABLE t DROP COLUMN b"), None)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            DbError::new(ResultCode::CORRUPT, "database disk image is malformed")
+        );
+        assert_eq!(db.close(), ResultCode::OK);
+    }
 }
 
 #[test]
@@ -1893,6 +2026,52 @@ fn legacy_fts_modules_read_index_statistics_and_tokenize_input() {
         assert_eq!(rows, expected);
     }
     assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
+fn virtual_table_update_uses_columns_declared_on_reconnect() {
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    struct TestFile(PathBuf);
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("engine-fts-update-{}.db", std::process::id()));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let file = TestFile(fs::canonicalize(path).unwrap());
+    let path = file.0.as_os_str().as_bytes();
+    let mut db = ConnectionRuntime::open(Some(path)).connection.unwrap();
+    db.exec(
+        Some(b"CREATE VIRTUAL TABLE docs USING fts3(body TEXT); INSERT INTO docs VALUES ('old');"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+
+    let mut db = ConnectionRuntime::open(Some(path)).connection.unwrap();
+    db.exec(Some(b"UPDATE docs SET body='new' WHERE rowid=1;"), None)
+        .unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"SELECT body FROM docs WHERE docs MATCH 'new' \
+              UNION ALL SELECT 'stale term' FROM docs WHERE docs MATCH 'old'"),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"new"]);
+    assert_eq!(db.close(), ResultCode::OK);
 }
 
 #[test]

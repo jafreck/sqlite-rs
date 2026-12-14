@@ -726,12 +726,26 @@ impl PagerAccess {
         }
     }
 
-    pub fn unref_page_one(&mut self, page: DbPage, ops: &mut impl PagerAccessOps) {
-        if let Ok(header) = page.try_header() {
-            assert_eq!(header.pgno, 1);
+    pub fn unref_page_one(
+        &mut self,
+        page: &mut Option<DbPage>,
+        ops: &mut impl PagerAccessOps,
+    ) -> DbResult<()> {
+        let pin = page
+            .as_ref()
+            .ok_or_else(|| DbError::new(ResultCode::MISUSE, "missing page-one pin"))?;
+        if !self.cache.is_pin_owner(pin) {
+            return Err(DbError::new(
+                ResultCode::MISUSE,
+                "page pin belongs to another pager",
+            ));
         }
-        drop(page);
+        if pin.try_header().is_ok_and(|header| header.pgno != 1) {
+            return Err(DbError::new(ResultCode::MISUSE, "expected a page-one pin"));
+        }
+        drop(page.take());
         self.unlock_if_unused(ops);
+        Ok(())
     }
 
     pub fn lookup(&self, pgno: Pgno) -> Option<DbPage> {
@@ -1236,11 +1250,20 @@ impl PagerAccess {
         }
     }
 
-    pub fn dont_write(&mut self, page: &DbPage) {
-        if !self.temporary && page.header().flags & PGHDR_DIRTY != 0 && self.savepoints.is_empty() {
-            page.update_flags(PGHDR_DONT_WRITE, PGHDR_WRITEABLE)
-                .expect("dirty page flag transition");
+    pub fn dont_write(&mut self, page: &DbPage) -> DbResult<()> {
+        if !self.cache.owns_snapshot(page) {
+            return Err(DbError::new(
+                ResultCode::MISUSE,
+                "page pin belongs to another pager",
+            ));
         }
+        if !self.temporary
+            && page.try_header()?.flags & PGHDR_DIRTY != 0
+            && self.savepoints.is_empty()
+        {
+            page.update_flags(PGHDR_DONT_WRITE, PGHDR_WRITEABLE)?;
+        }
+        Ok(())
     }
 
     pub fn incr_change_counter(&mut self, ops: &mut impl PagerAccessOps) -> DbResult<()> {
@@ -2526,7 +2549,7 @@ mod tests {
             ResultCode::FULL
         );
         assert!(pager.lookup(3).is_none());
-        pager.unref_page_one(one, &mut ops);
+        pager.unref_page_one(&mut Some(one), &mut ops).unwrap();
         ops.0.lock().unwrap().files.get_mut(DB).unwrap()[24] = 0x32;
         pager.shared_lock(&mut ops).unwrap();
         assert!(pager.lookup(2).is_none());
@@ -2542,7 +2565,43 @@ mod tests {
         assert!(pager.lookup(2).is_none());
         assert!(ops.0.lock().unwrap().events.is_empty());
         pager.unref_not_null(cached);
-        pager.unref_page_one(one, &mut ops);
+        pager.unref_page_one(&mut Some(one), &mut ops).unwrap();
+    }
+
+    #[test]
+    fn foreign_pager_cannot_release_page_one_or_suppress_dirty_writes() {
+        let (vfs, mut ops) = fixture(vec![0x31; PAGE * 2], 512);
+        let mut owner = disk(vfs);
+        let (other_vfs, mut other_ops) = fixture(vec![0x32; PAGE], 512);
+        let mut other = disk(other_vfs);
+
+        owner.shared_lock(&mut ops).unwrap();
+        let mut one = Some(owner.get(1, 0, &mut ops).unwrap());
+        assert_eq!(
+            other
+                .unref_page_one(&mut one, &mut other_ops)
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(owner.cache.reference_count(), 1);
+        assert_eq!(owner.lock, Some(LockLevel::Shared));
+        owner.unref_page_one(&mut one, &mut ops).unwrap();
+        assert!(one.is_none());
+        assert_eq!(owner.lock, Some(LockLevel::None));
+
+        owner.shared_lock(&mut ops).unwrap();
+        let _one = owner.get(1, 0, &mut ops).unwrap();
+        owner.begin(false, true).unwrap();
+        owner.open_savepoints(1).unwrap();
+        let two = owner.get(2, 0, &mut ops).unwrap();
+        owner.write(&two, &mut ops).unwrap();
+        assert_eq!(other.dont_write(&two).unwrap_err().code, ResultCode::MISUSE);
+        owner.dont_write(&two).unwrap();
+        assert_eq!(
+            two.header().flags & (PGHDR_DONT_WRITE | PGHDR_WRITEABLE),
+            PGHDR_WRITEABLE
+        );
     }
 
     #[test]
@@ -2897,7 +2956,7 @@ mod tests {
             );
         }
         drop(model);
-        pager.dont_write(&two);
+        pager.dont_write(&two).unwrap();
         assert_eq!(
             two.header().flags & (PGHDR_DONT_WRITE | PGHDR_WRITEABLE),
             PGHDR_DONT_WRITE
@@ -2945,7 +3004,7 @@ mod tests {
         assert_eq!(pager.journal_records, 1);
         assert_eq!(pager.subrecords, 1);
         assert!(pager.savepoints[0].in_savepoint.test(2));
-        pager.dont_write(&two);
+        pager.dont_write(&two).unwrap();
         assert_eq!(two.header().flags & PGHDR_DONT_WRITE, 0);
     }
 

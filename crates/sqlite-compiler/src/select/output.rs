@@ -31,7 +31,7 @@ use crate::auth::record_error;
 use crate::build::tables::affinity_type;
 use crate::expr::{
     analysis_subqueries::expr_is_integer,
-    ast_affinity::{check_function_arg_limit, key_collation, FUNCTION_ARG_LIMIT},
+    ast_affinity::{check_function_arg_limit, key_collation, with_expr_collation, FUNCTION_ARG_LIMIT},
     emit::{ExprEmitServices, ExprEmitter},
     matching_aggregates::{get_temp_range, get_temp_reg, release_temp_range, release_temp_reg},
 };
@@ -1073,10 +1073,8 @@ pub(crate) fn multi_select_coll_seq(
             continue;
         }
         if let Some(item) = select.result.0.get(column) {
-            let name = compile.with_collations(|parse, host| {
-                host.expr_coll_seq(parse, &item.expr)?
-                    .map(|seq| copy_bytes(seq.name))
-                    .transpose()
+            let name = with_expr_collation(compile, &item.expr, |seq| {
+                seq.map(|seq| copy_bytes(seq.name)).transpose()
             })?;
             if name.is_some() {
                 return Ok(name);

@@ -4,6 +4,7 @@ mod fts3;
 mod fts3_aux;
 mod fts3_tokenize;
 mod fts5;
+mod json;
 pub(super) mod pragma;
 mod rtree;
 pub(super) use rtree::NodeBlob;
@@ -260,7 +261,7 @@ impl ConnectionRuntime {
                 vtab::sqlite3_vtab_create_module(self, name, Some(rtree::registration(module)))?;
             }
         }
-        Ok(())
+        json::register(self)
     }
 
     pub(super) fn close_runtime_vtabs(&mut self) {

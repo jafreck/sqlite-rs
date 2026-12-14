@@ -584,8 +584,11 @@ pub(crate) fn sqlite3_update<S: DmlServices>(
     if context.catalog_table(target.db, target.id)?.is_view() {
         lowerer.0.copy_view(context, target.db, target.id)?;
     }
-    let table = context.catalog_table_owned(target.db, target.id)?;
+    let mut table = context.catalog_table_owned(target.db, target.id)?;
     let instance = is_read_only(context, target, &table, &triggers)?;
+    if instance.is_some() {
+        table = context.catalog_table_owned(target.db, target.id)?;
+    }
     let primary = primary_index(context, target, &table)?;
     let (base, cursors) = if let Some(upsert) = &upsert {
         (

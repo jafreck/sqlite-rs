@@ -1292,7 +1292,7 @@ fn page_from_pin(
 
 fn release_invalid_pin(shared: &mut BtSharedState, pin: DbPage, pgno: Pgno) {
     if pgno == 1 {
-        shared.pager.unref_page_one(pin);
+        release_page_one_pin(shared, pin);
     } else {
         shared.pager.unref_not_null(pin);
     }
@@ -1372,7 +1372,14 @@ pub fn release_page(shared: &mut BtSharedState, page: Option<MemPage>) {
 }
 
 pub fn release_page_one(shared: &mut BtSharedState, page: MemPage) {
-    shared.pager.unref_page_one(page.page);
+    release_page_one_pin(shared, page.page);
+}
+
+fn release_page_one_pin(shared: &mut BtSharedState, pin: DbPage) {
+    shared
+        .pager
+        .unref_page_one(&mut Some(pin))
+        .expect("B-tree must release its own page-one pin");
 }
 
 /// Invalidate retained layout snapshots when rollback replaces the cached image.

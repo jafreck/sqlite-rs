@@ -211,9 +211,10 @@ pub trait Pager: Send {
     fn reference(&mut self, page: &DbPage) -> DbPage;
     fn unref(&mut self, page: Option<DbPage>);
     fn unref_not_null(&mut self, page: DbPage);
-    fn unref_page_one(&mut self, page: DbPage);
+    /// Take the pin only after verifying that it belongs to this pager.
+    fn unref_page_one(&mut self, page: &mut Option<DbPage>) -> DbResult<()>;
     fn write(&mut self, page: &DbPage) -> DbResult<()>;
-    fn dont_write(&mut self, page: &DbPage);
+    fn dont_write(&mut self, page: &DbPage) -> DbResult<()>;
     fn move_page(&mut self, page: &DbPage, new_page: Pgno, is_commit: bool) -> DbResult<()>;
     fn page_refcount(&self, page: &DbPage) -> u64;
     /// Do not expose cached bytes if the pin or the pager snapshot is invalid.

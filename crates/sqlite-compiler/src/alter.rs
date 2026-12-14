@@ -3244,6 +3244,7 @@ impl AlterFunction {
                         drop_column_func(context, object, &sql, number(2)).map(sql_text)
                     })
                 })
+                .map_err(|error| DbError::new(error.code, canonical_error_message(error.code)))
             }
         }
     }

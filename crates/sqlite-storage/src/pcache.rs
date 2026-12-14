@@ -423,8 +423,12 @@ fn invalidated_pin() -> DbError {
 }
 
 impl PCache {
+    pub(crate) fn is_pin_owner(&self, pin: &PagePin) -> bool {
+        Arc::ptr_eq(&self.state, &pin.cache)
+    }
+
     pub(crate) fn owns_pin(&self, pin: &PagePin) -> bool {
-        Arc::ptr_eq(&self.state, &pin.cache) && pin.generation == lock(&self.state).generation
+        self.is_pin_owner(pin) && pin.generation == lock(&self.state).generation
     }
 
     pub(crate) fn owns_snapshot(&self, pin: &PagePin) -> bool {

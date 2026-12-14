@@ -1030,16 +1030,16 @@ impl Pager for JournalPager {
         self.access.unref_not_null(page);
     }
 
-    fn unref_page_one(&mut self, page: DbPage) {
-        self.access.unref_page_one(page, &mut self.journal);
+    fn unref_page_one(&mut self, page: &mut Option<DbPage>) -> DbResult<()> {
+        self.access.unref_page_one(page, &mut self.journal)
     }
 
     fn write(&mut self, page: &DbPage) -> DbResult<()> {
         self.access.write(page, &mut self.journal)
     }
 
-    fn dont_write(&mut self, page: &DbPage) {
-        self.access.dont_write(page);
+    fn dont_write(&mut self, page: &DbPage) -> DbResult<()> {
+        self.access.dont_write(page)
     }
 
     fn move_page(&mut self, page: &DbPage, new_page: Pgno, is_commit: bool) -> DbResult<()> {
@@ -1503,7 +1503,7 @@ mod tests {
         pager.rollback().unwrap();
         assert_eq!(dir.disk_byte(1), 0x11);
         assert!(!super_path.exists());
-        pager.unref_page_one(page);
+        pager.unref_page_one(&mut Some(page)).unwrap();
     }
 
     #[test]
@@ -1547,7 +1547,7 @@ mod tests {
         pager.rollback().unwrap();
         assert_eq!(dir.disk_byte(2), 0x22);
         assert_eq!(dir.disk_byte(3), 0x33);
-        pager.unref_page_one(root);
+        pager.unref_page_one(&mut Some(root)).unwrap();
     }
 
     #[test]
@@ -1658,7 +1658,7 @@ mod tests {
         );
         pager.unref_not_null(second);
         pager.unref_not_null(third);
-        pager.unref_page_one(root);
+        pager.unref_page_one(&mut Some(root)).unwrap();
         Box::new(pager)
             .close(ClosePolicy::NoCheckpoint, &InterruptFlag::default())
             .unwrap();
@@ -1721,7 +1721,7 @@ mod tests {
         assert_eq!(second.with_bytes(|bytes, _| bytes[0]), 0xb2);
         pager.unref_not_null(third);
         pager.unref_not_null(second);
-        pager.unref_page_one(root);
+        pager.unref_page_one(&mut Some(root)).unwrap();
         Box::new(pager)
             .close(ClosePolicy::NoCheckpoint, &InterruptFlag::default())
             .unwrap();
@@ -1793,13 +1793,13 @@ mod tests {
                 pager.rollback().unwrap();
             }
             pager.unref_not_null(second);
-            pager.unref_page_one(root);
+            pager.unref_page_one(&mut Some(root)).unwrap();
             pager.shared_lock().unwrap();
             let root = pager.get(1, 0).unwrap();
             let second = pager.get(2, 0).unwrap();
             assert_eq!(second.with_bytes(|bytes, _| bytes[0]), 0x22);
             pager.unref_not_null(second);
-            pager.unref_page_one(root);
+            pager.unref_page_one(&mut Some(root)).unwrap();
             Box::new(pager)
                 .close(ClosePolicy::NoCheckpoint, &InterruptFlag::default())
                 .unwrap();
@@ -1864,7 +1864,7 @@ mod tests {
         assert_eq!(pager.set_page_size(1024, Some(12)).unwrap(), PAGE as u32);
         assert_eq!(pager.reserved_bytes(), 12);
         assert_eq!(pager.temp_space().len(), PAGE);
-        pager.unref_page_one(page);
+        pager.unref_page_one(&mut Some(page)).unwrap();
         assert_eq!(pager.set_page_size(1024, None).unwrap(), 1024);
         assert_eq!(pager.reserved_bytes(), 12);
     }
@@ -1899,7 +1899,7 @@ mod tests {
         assert_eq!(pager.flush().unwrap_err().code, error);
         assert_eq!(pager.access.state, PagerState::Error);
         assert_eq!(dir.disk_byte(2), 0x22);
-        pager.unref_page_one(root);
+        pager.unref_page_one(&mut Some(root)).unwrap();
         assert_eq!(pager.access.state, PagerState::Open);
         assert!(pager.access.error.is_none());
     }
@@ -1932,7 +1932,7 @@ mod tests {
             pager.access.pager_error(failure).unwrap_err().code,
             IOERR_WRITE
         );
-        pager.unref_page_one(root);
+        pager.unref_page_one(&mut Some(root)).unwrap();
         assert_eq!(dir.disk_byte(2), 0x22);
         assert_eq!(pager.access.state, PagerState::Open);
         assert!(pager.access.journal.is_none());

@@ -403,7 +403,7 @@ fn free_pinned(
                 })?;
                 if !secure {
                     if let Some(page) = page.as_deref() {
-                        shared.pager.dont_write(&page.page);
+                        shared.pager.dont_write(&page.page)?;
                     }
                 }
                 btree_set_has_content(shared, number)?;

@@ -2948,7 +2948,7 @@ mod tests {
         with_tree(&tree, &guard, |shared| {
             shared.pager.shared_lock()?;
             let page_one = shared.pager.get(1, PAGER_GET_READONLY)?;
-            shared.pager.unref_page_one(page_one);
+            shared.pager.unref_page_one(&mut Some(page_one))?;
             Ok(())
         })
         .unwrap();

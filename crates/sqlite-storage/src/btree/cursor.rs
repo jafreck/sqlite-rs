@@ -126,7 +126,7 @@ pub fn close_cursor(tree: &Btree, guard: &BtreeGuard<'_>, cursor: BtCursor) -> D
     }
     if shared.transaction == TransactionState::None {
         if let Some(page) = shared.page_one.take() {
-            shared.pager.unref_page_one(page.page);
+            shared.pager.unref_page_one(&mut Some(page.page))?;
         }
     }
     Ok(shared.open_flags & BTREE_SINGLE != 0)
