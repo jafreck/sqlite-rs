@@ -120,6 +120,12 @@ impl MutexMethods {
 
 static METHODS: Mutex<Option<MutexMethods>> = Mutex::new(None);
 
+/// Return the installed methods, or `None` if no methods have been installed yet.
+/// This does not install default methods or initialize mutexes.
+pub fn configured_mutex_methods() -> Option<MutexMethods> {
+    METHODS.lock().expect("mutex method lock").clone()
+}
+
 /// Install methods before allocator or library initialization.
 /// Bootstrapping static mutexes alone does not prevent replacement.
 pub fn configure_mutex_methods(methods: MutexMethods) -> DbResult<()> {
@@ -159,8 +165,7 @@ pub fn mutex_init() -> DbResult<()> {
 }
 
 pub fn mutex_end() -> DbResult<()> {
-    let methods = METHODS.lock().expect("mutex method lock").clone();
-    let result = methods.map_or(Ok(()), |methods| methods.end());
+    let result = configured_mutex_methods().map_or(Ok(()), |methods| methods.end());
     SQLITE3_CONFIG
         .write()
         .expect("SQLite configuration lock")
@@ -274,5 +279,22 @@ impl MutexOperations for MutexSystem {
     }
     fn malloc_mutex(&self) -> &Self::Mutex {
         &self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::malloc::GLOBAL_HEAP_TEST;
+
+    #[test]
+    fn reading_unconfigured_mutex_methods_does_not_install_defaults() {
+        let _test = GLOBAL_HEAP_TEST.lock().unwrap();
+        let previous = METHODS.lock().unwrap().take();
+        let configured = configured_mutex_methods();
+        let installed = std::mem::replace(&mut *METHODS.lock().unwrap(), previous);
+
+        assert!(configured.is_none());
+        assert!(installed.is_none());
     }
 }

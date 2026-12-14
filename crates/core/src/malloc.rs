@@ -646,6 +646,16 @@ pub fn global_heap() -> &'static Heap {
     &HEAP
 }
 
+/// Return the configured allocator or the native default without initializing it.
+pub fn configured_heap_backend() -> Arc<dyn HeapBackend> {
+    static NATIVE: LazyLock<Arc<dyn HeapBackend>> = LazyLock::new(|| Arc::new(NativeHeap));
+
+    match global_heap().methods() {
+        HeapMethods::Native => Arc::clone(&NATIVE),
+        HeapMethods::Custom(backend) => backend,
+    }
+}
+
 pub fn configure_heap_backend(backend: Option<Arc<dyn HeapBackend>>) -> DbResult<()> {
     let _init = INIT.lock().expect("allocator initialization lock");
     let config = SQLITE3_CONFIG.read().expect("SQLite configuration lock");
@@ -1777,19 +1787,26 @@ mod tests {
         let memory = sqlite3_default_mutex()
             .alloc(mutex::SQLITE_MUTEX_STATIC_LRU)
             .unwrap();
-        let lock_methods = |inits| {
-            MutexMethods::Custom(Arc::new(LockMethods {
+        let lock_backend = |inits| -> Arc<dyn MutexBackend> {
+            Arc::new(LockMethods {
                 main: main.clone(),
                 memory: memory.clone(),
                 inits,
-            }))
+            })
         };
         let static_inits = Arc::new(AtomicUsize::new(0));
-        mutex::configure_mutex_methods(lock_methods(static_inits.clone())).unwrap();
+        mutex::configure_mutex_methods(MutexMethods::Custom(lock_backend(static_inits.clone())))
+            .unwrap();
         let static_lock = mutex::sqlite3_mutex_alloc(mutex::SQLITE_MUTEX_STATIC_APP1).unwrap();
         assert_eq!(static_inits.load(Ordering::Relaxed), 1);
         let mutex_inits = Arc::new(AtomicUsize::new(0));
-        mutex::configure_mutex_methods(lock_methods(mutex_inits.clone())).unwrap();
+        let mutex_backend = lock_backend(mutex_inits.clone());
+        mutex::configure_mutex_methods(MutexMethods::Custom(mutex_backend.clone())).unwrap();
+        let Some(MutexMethods::Custom(configured)) = mutex::configured_mutex_methods() else {
+            panic!("expected the configured custom mutex methods");
+        };
+        assert!(Arc::ptr_eq(&configured, &mutex_backend));
+        assert_eq!(mutex_inits.load(Ordering::Relaxed), 0);
         drop(static_lock);
         let backend = Arc::new(CheckingHeap {
             main: main.clone(),
@@ -1797,7 +1814,10 @@ mod tests {
             inits: AtomicUsize::new(0),
             ends: AtomicUsize::new(0),
         });
-        configure_heap_backend(Some(backend.clone())).unwrap();
+        let heap_backend: Arc<dyn HeapBackend> = backend.clone();
+        configure_heap_backend(Some(heap_backend.clone())).unwrap();
+        assert!(Arc::ptr_eq(&configured_heap_backend(), &heap_backend));
+        assert_eq!(backend.inits.load(Ordering::Relaxed), 0);
         let log_calls = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&log_calls);
         let old_log = SQLITE3_CONFIG
@@ -1810,9 +1830,11 @@ mod tests {
 
         drop(mutex::sqlite3_mutex_alloc(mutex::SQLITE_MUTEX_FAST).unwrap());
         assert_eq!(
-            mutex::configure_mutex_methods(lock_methods(Arc::new(AtomicUsize::new(0))))
-                .unwrap_err()
-                .code,
+            mutex::configure_mutex_methods(MutexMethods::Custom(lock_backend(Arc::new(
+                AtomicUsize::new(0),
+            ))))
+            .unwrap_err()
+            .code,
             ResultCode::MISUSE,
         );
         drop(mutex::sqlite3_mutex_alloc(mutex::SQLITE_MUTEX_FAST).unwrap());
@@ -1897,6 +1919,7 @@ mod tests {
         assert_eq!(backend.ends.load(Ordering::Relaxed), 2);
         mutex::mutex_end().unwrap();
         configure_heap_backend(None).unwrap();
+        assert_eq!(configured_heap_backend().roundup(9), 16);
         mutex::configure_mutex_methods(sqlite3_default_mutex().clone()).unwrap();
         SQLITE3_CONFIG.write().unwrap().log = old_log;
     }
