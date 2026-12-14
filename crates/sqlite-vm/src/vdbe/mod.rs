@@ -25,6 +25,7 @@ use core::sqliteint::{
     ArgumentAuxDataStore, ConflictAction, DbError, DbId, DbResult, ResultCode,
     StatementAuxDataStore, SubProgramId,
 };
+use storage::btree::BtCursor;
 
 use crate::exec::exit::{abort_execution, AbortEffects, AbortError, Progress};
 use crate::exec::helpers::FrameOverflowCaches;
@@ -122,6 +123,7 @@ enum Status {
     Yielded {
         range: Range<usize>,
         column_oom: bool,
+        blob: Option<BlobRow>,
     },
     Suspended(Suspension),
     CleaningUp {
@@ -135,6 +137,16 @@ struct Suspension {
     error: DbError,
     action: ConflictAction,
     resume: Pc,
+}
+
+struct BlobRow {
+    seek_pc: Pc,
+    cursor: CursorId,
+    io_error: Option<DbError>,
+}
+
+fn blob_misuse(message: &'static str) -> DbError {
+    DbError::new(ResultCode::MISUSE, message)
 }
 
 struct ParentFrame {
@@ -566,6 +578,89 @@ impl VmState {
         Ok(())
     }
 
+    pub(crate) fn validate_blob_seek(&self, seek_pc: Pc) -> DbResult<CursorId> {
+        if !matches!(self.status, Status::Ready)
+            && !matches!(&self.status, Status::Yielded { blob: Some(blob), .. }
+                if blob.seek_pc == seek_pc)
+        {
+            return Err(blob_misuse("statement is not ready for this BLOB seek"));
+        }
+        let instruction = self
+            .frame
+            .opcode_at(seek_pc)
+            .filter(|op| op.opcode == Opcode::NotExists && op.p3.as_register() == Ok(Register(1)))
+            .ok_or_else(|| blob_misuse("BLOB seek must target NotExists on register 1"))?;
+        instruction.p1.as_cursor()
+    }
+
+    pub(crate) fn seek_blob_row(
+        &mut self,
+        host: &mut dyn VmHost,
+        seek_pc: Pc,
+        cursor: CursorId,
+        rowid: i64,
+    ) -> DbResult<Step<'_>> {
+        self.step_inner(host, Some((seek_pc, cursor, rowid)))
+            .map_err(|error| error.detail)
+    }
+
+    pub(crate) fn with_blob_cursor<T>(
+        &mut self,
+        column: u32,
+        run: impl FnOnce(BtreeSource, &mut BtCursor, u32, u32) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let Status::Yielded {
+            blob: Some(blob), ..
+        } = &self.status
+        else {
+            return Err(blob_misuse("statement has no current BLOB row"));
+        };
+        let slot = cursor_slot(&mut self.frame.cursors, blob.cursor)?
+            .as_mut()
+            .ok_or_else(|| blob_misuse("BLOB row has no open cursor"))?;
+        let VmCursor::Btree {
+            source: source @ BtreeSource::Database(_),
+            cursor,
+        } = &mut slot.cursor
+        else {
+            return Err(blob_misuse("BLOB row requires a database table cursor"));
+        };
+        // ResultRow advances the generation; use the cache from just before the yield.
+        if slot.null_row
+            || slot.execution.key.is_some()
+            || slot.execution.deferred.is_some()
+            || slot.execution.cache_generation != Some(self.cache_generation.wrapping_sub(2))
+        {
+            return Err(blob_misuse("BLOB row has no cached table record"));
+        }
+        let cache = &slot.execution.column_cache;
+        let (serial_type, offset) = match cache.columns.get(column as usize) {
+            Some(entry) => (entry.serial_type, entry.offset),
+            None if cache.header_offset == cache.header_size => (0, 0),
+            None => return Err(blob_misuse("BLOB column was not parsed")),
+        };
+        run(*source, cursor, serial_type, offset)
+    }
+
+    pub(crate) fn set_blob_io_error(&mut self, error: Option<DbError>) -> DbResult<()> {
+        let Status::Yielded {
+            blob: Some(blob), ..
+        } = &mut self.status
+        else {
+            return Err(blob_misuse("statement has no current BLOB row"));
+        };
+        if error.as_ref().is_some_and(|error| {
+            matches!(
+                error.code.primary(),
+                ResultCode::OK | ResultCode::ROW | ResultCode::DONE
+            )
+        }) {
+            return Err(blob_misuse("BLOB I/O status must be an error"));
+        }
+        blob.io_error = error;
+        Ok(())
+    }
+
     /// SQLite parameter indexes are one-based. Binding requires a ready VM.
     pub fn bind(&mut self, index: u32, mut value: Mem<'static>) -> DbResult<()> {
         if !self.is_ready() {
@@ -609,6 +704,12 @@ impl VmState {
                     Status::Yielded {
                         column_oom: true, ..
                     } => (Some(column_oom_error().into()), ConflictAction::Abort),
+                    Status::Yielded {
+                        blob: Some(blob), ..
+                    } => match &blob.io_error {
+                        Some(error) => (Some(error.clone().into()), ConflictAction::Abort),
+                        None => (None, ConflictAction::None),
+                    },
                     _ => (None, ConflictAction::None),
                 };
                 vm.halt(host, site, error, action)
@@ -684,13 +785,43 @@ impl VmState {
         &mut self,
         host: &mut dyn VmHost,
     ) -> Result<Step<'_>, ExecutionError> {
+        self.step_inner(host, None)
+    }
+
+    fn step_inner(
+        &mut self,
+        host: &mut dyn VmHost,
+        seek: Option<(Pc, CursorId, i64)>,
+    ) -> Result<Step<'_>, ExecutionError> {
         let result = match &self.status {
             Status::Halted(error) => Ok(error.clone().map_or(Exit::Done, Self::halt_failure)),
             Status::CleaningUp { error, action } => {
                 let (error, action, site) = (error.clone(), *action, self.site());
                 self.with_locks(host, |vm, host| vm.halt(host, site, Some(error), action))
             }
-            _ => self.with_locks(host, Self::execute),
+            Status::Yielded {
+                column_oom: false,
+                blob:
+                    Some(BlobRow {
+                        io_error: Some(error),
+                        ..
+                    }),
+                ..
+            } if seek.is_none() => {
+                let (error, site) = (error.clone(), self.site());
+                self.with_locks(host, |vm, host| {
+                    vm.halt(host, site, Some(error.into()), ConflictAction::Abort)
+                })
+            }
+            _ => self.with_locks(host, |vm, host| {
+                if let Some((seek_pc, _, rowid)) = seek {
+                    vm.frame.registers[0].set_int64(rowid);
+                    if matches!(vm.status, Status::Yielded { .. }) {
+                        vm.frame.pc = seek_pc;
+                    }
+                }
+                vm.execute(host)
+            }),
         }
         .map_err(|detail| ExecutionError {
             code: detail.code,
@@ -698,9 +829,17 @@ impl VmState {
         })?;
         match result {
             Exit::Row(range) => {
+                let blob = seek
+                    .filter(|(pc, _, _)| self.parents.is_empty() && pc.0 < self.frame.pc.0)
+                    .map(|(seek_pc, cursor, _)| BlobRow {
+                        seek_pc,
+                        cursor,
+                        io_error: None,
+                    });
                 self.status = Status::Yielded {
                     range,
                     column_oom: false,
+                    blob,
                 };
                 self.current_row_mut()
                     .map(Step::Row)

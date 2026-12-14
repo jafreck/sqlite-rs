@@ -2487,6 +2487,169 @@ mod tests {
     }
 
     #[test]
+    fn incremental_blob_reseeks_with_live_cursor_and_finalizes_with_io_status() {
+        use Opcode::*;
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(
+            &mut locks,
+            Arc::new(UnixVfs::default()),
+            None,
+            BTREE_MEMORY,
+            OpenFlags::READ_WRITE | OpenFlags::CREATE,
+        )
+        .unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        begin_transaction(
+            &mut tree,
+            &guard,
+            TransactionRequest::Write,
+            None,
+            BeginOptions::default(),
+        )
+        .unwrap();
+        let root = mutation::create_table(&tree, &guard, BTREE_INTKEY).unwrap();
+        let mut writer = open_cursor_locked(&tree, &guard, root, BTREE_WRCSR, None).unwrap();
+        for (rowid, data) in [
+            (-7, b"\x03\x01\x12\x09abc".as_slice()),
+            (i64::MAX, b"\x03\x15\x11prefok"),
+            (8, b"\x02\x01\x09"),
+        ] {
+            mutation::insert(
+                &mut tree,
+                &guard,
+                &mut writer,
+                &BtreePayload::Table {
+                    rowid,
+                    data,
+                    zero_tail: 0,
+                },
+                InsertHint {
+                    flags: 0,
+                    seek: Ordering::Equal,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        close_cursor(&tree, &guard, writer).unwrap();
+        let mut host = Host {
+            tree: Some((&mut tree, &guard)),
+            ..Default::default()
+        };
+
+        let mut program = ProgramBuilder::new(ProgramLayout {
+            registers: 1,
+            cursors: 1,
+            ..Default::default()
+        });
+        let miss = program.new_label().unwrap();
+        let entry = program.emit_op2(Transaction, 0, 1).unwrap();
+        let mut open = Instruction::new(OpenWrite, 0, i32::try_from(root).unwrap(), 0);
+        open.p4 = P4::Int32(3);
+        program.emit(open).unwrap();
+        let mut seek = Instruction::new(NotExists, 0, 0, 1);
+        seek.p2 = Operand::Label(miss);
+        let seek_pc = program.emit(seek).unwrap();
+        program.emit_op3(Column, 0, 2, 1).unwrap();
+        program.emit_op2(ResultRow, 1, 0).unwrap();
+        program.resolve_label(miss).unwrap();
+        program.emit(Instruction::new(Halt, 0, 0, 0)).unwrap();
+        let program = Arc::new(program.finish().unwrap());
+        let statement = |host: &Host<'_>| {
+            let code = PreparedCode {
+                program: Arc::clone(&program),
+                columns: Default::default(),
+                variable_names: Default::default(),
+                metadata: StatementMetadata::new(PrepareFlags(0)),
+                reprepare_on_bind: Default::default(),
+                uses_statement_journal: false,
+                max_arguments: 0,
+                explain: None,
+            };
+            Statement::new(
+                StatementId(1),
+                ConnectionId(1),
+                code.into_ready(host).unwrap(),
+            )
+        };
+        let mut stmt = statement(&host);
+        assert!(matches!(stmt.seek_blob_row(&mut host, entry, -7),
+            Err(error) if error.code == ResultCode::MISUSE));
+        assert!(host.begins.is_empty());
+        assert!(matches!(
+            stmt.seek_blob_row(&mut host, seek_pc, -7),
+            Ok(Step::Row(row)) if row.is_empty()
+        ));
+        stmt.with_blob_cursor(1, |source, cursor, serial, offset| {
+            assert_eq!((serial, offset), (18, 4));
+            let (tree, guard) = host.btree(source)?;
+            mutation::mark_incremental_blob(tree, guard, cursor)?;
+            mutation::write_payload(tree, guard, cursor, offset, b"A")?;
+            let mut actual = [0; 3];
+            cursor.read_payload(tree, guard, offset, &mut actual)?;
+            assert_eq!(&actual, b"Abc");
+            Ok(())
+        })
+        .unwrap();
+        let io_error = DbError::new(
+            ResultCode(ResultCode::IOERR.0 | (3 << 8)),
+            "blob write failed",
+        );
+        stmt.set_blob_io_error(Some(io_error.clone())).unwrap();
+        assert!(matches!(
+            stmt.seek_blob_row(&mut host, seek_pc, i64::MAX),
+            Ok(Step::Row(_))
+        ));
+        stmt.with_blob_cursor(1, |source, cursor, serial, offset| {
+            assert_eq!((serial, offset), (17, 7));
+            let (tree, guard) = host.btree(source)?;
+            mutation::write_payload(tree, guard, cursor, offset, b"O")?;
+            let mut actual = [0; 2];
+            cursor.read_payload(tree, guard, offset, &mut actual)?;
+            assert_eq!(&actual, b"Ok");
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            stmt.seek_blob_row(&mut host, seek_pc, 8),
+            Ok(Step::Row(_))
+        ));
+        assert_eq!(
+            stmt.with_blob_cursor(1, |_, _, serial, offset| Ok((serial, offset))),
+            Ok((0, 0))
+        );
+        assert_eq!(host.begins, [(DbId::MAIN, TransactionRequest::Write)]);
+        assert!(host.halted_with.is_empty());
+
+        assert!(matches!(
+            stmt.seek_blob_row(&mut host, seek_pc, 100),
+            Ok(Step::Done)
+        ));
+        assert!(matches!(
+            stmt.with_blob_cursor(1, |_, _, _, _| unreachable!()),
+            Err::<(), _>(error) if error.code == ResultCode::MISUSE
+        ));
+        stmt.finalize(&mut host).unwrap();
+
+        for clear_error in [true, false] {
+            let mut stmt = statement(&host);
+            assert!(matches!(
+                stmt.seek_blob_row(&mut host, seek_pc, -7),
+                Ok(Step::Row(_))
+            ));
+            stmt.set_blob_io_error(Some(io_error.clone())).unwrap();
+            if clear_error {
+                stmt.set_blob_io_error(None).unwrap();
+                stmt.finalize(&mut host).unwrap();
+            } else {
+                assert_eq!(stmt.finalize(&mut host), Err(io_error.clone()));
+                assert_eq!(host.api_code, Some(io_error.code));
+            }
+        }
+        assert_eq!(host.halted_with, [None, None, Some(io_error.code)]);
+    }
+
+    #[test]
     fn physical_seek_preupdate_delete_and_preformatted_insert_share_real_cursor_state() {
         use Opcode::*;
         let mut locks = BtreeLocks::default();

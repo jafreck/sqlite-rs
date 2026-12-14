@@ -11,9 +11,10 @@ use core::sqliteint::{
 };
 use core::util::{strlen30, vlist_name_to_num, vlist_num_to_name};
 use core::vdbemem::{ByteLength, ByteSource, Mem, ValueRef};
+use storage::btree::BtCursor;
 
 use crate::program::P4;
-use crate::vdbe::{Step, VmCounter, VmFinalizationHost, VmHost, VmState};
+use crate::vdbe::{BtreeSource, Step, VmCounter, VmFinalizationHost, VmHost, VmState};
 use crate::vdbeaux::part_01::{PreparedCode, ReadyStatement};
 use crate::vdbeaux::part_02::{
     alloc_unpacked_record, record_unpack, BindReprepare, ReprepareInput, ReprepareOnBind,
@@ -23,6 +24,7 @@ use crate::vdbeint::{
     ColumnNameSlot, ExplainMode, ListingPosition, VirtualFilterArg, MAX_SCHEMA_RETRY,
 };
 use crate::vdbetrace::{expand_sql, TraceExpander};
+use crate::Pc;
 
 fn misuse(message: &'static str) -> DbError {
     DbError::new(ResultCode::MISUSE, message)
@@ -202,6 +204,58 @@ impl Statement {
 
     pub fn finalize(mut self, host: &mut dyn StatementHost) -> DbResult<()> {
         self.reset_or_finalize(host, true)
+    }
+
+    /// Seek an incremental BLOB program using register 1 as the rowid input.
+    /// A fresh statement runs from entry; after a row, the same `NotExists`
+    /// address resumes the VM without reopening the cursor or transaction.
+    /// A `Column` on a synthetic trailing field before `ResultRow` fills the
+    /// header cache without materializing the BLOB.
+    /// The BLOB caller owns schema retry, result reporting, and finalization.
+    pub fn seek_blob_row(
+        &mut self,
+        host: &mut dyn StatementHost,
+        seek_pc: Pc,
+        rowid: i64,
+    ) -> DbResult<Step<'_>> {
+        if self.code.explain.is_some() || self.listing.is_some() || self.api_error.is_some() {
+            return Err(misuse("statement cannot execute a BLOB seek"));
+        }
+        let cursor = self.code.vm.validate_blob_seek(seek_pc)?;
+        if self.code.vm.is_ready() {
+            if self.expired() {
+                let error = DbError::new(ResultCode::SCHEMA, "database schema has changed");
+                self.preexecution_error = Some(error.clone());
+                return Ok(Step::Reprepare(error));
+            }
+            self.preexecution_error = None;
+            if host.active_statement_count() == 0 {
+                host.interrupt_flag().store(false);
+            }
+        }
+        self.save_column_oom()?;
+        host.enter_execution();
+        let result = self.code.vm.seek_blob_row(host, seek_pc, cursor, rowid);
+        host.leave_execution();
+        result
+    }
+
+    /// Lend the yielded BLOB's table cursor and the column's cached serial type
+    /// and record-relative offset. An absent column in a fully parsed record
+    /// has serial type and offset zero. The caller owns B-tree admission and
+    /// must not reposition the cursor except through storage's BLOB operations.
+    pub fn with_blob_cursor<T>(
+        &mut self,
+        column: u32,
+        run: impl FnOnce(BtreeSource, &mut BtCursor, u32, u32) -> DbResult<T>,
+    ) -> DbResult<T> {
+        self.code.vm.with_blob_cursor(column, run)
+    }
+
+    /// Set a BLOB I/O failure for normal VM finalization, or clear it with
+    /// `None` after successful I/O. A new seek also clears the prior failure.
+    pub fn set_blob_io_error(&mut self, error: Option<DbError>) -> DbResult<()> {
+        self.code.vm.set_blob_io_error(error)
     }
 
     pub fn expired(&self) -> bool {
