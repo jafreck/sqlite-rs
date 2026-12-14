@@ -24,7 +24,7 @@ use crate::btreeint::{
     PTF_LEAFDATA,
 };
 use crate::pager::journal::JournalPager;
-use crate::pager::{ClosePolicy, DbPage, JournalMode, Pager, Pgno};
+use crate::pager::{ClosePolicy, DbPage, JournalMode, LockingMode, Pager, Pgno};
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
 use core::sqliteint::{
     BusyHandler, DbError, DbResult, FileName, InterruptFlag, ResultCode, SavepointOp, Schema,
@@ -542,6 +542,15 @@ pub fn set_pager_flags(tree: &Btree, guard: &BtreeGuard<'_>, flags: u8) -> DbRes
         shared.pager.set_flags(flags);
         Ok(())
     })
+}
+
+/// Return the effective pager locking mode, optionally requesting a new mode.
+pub fn locking_mode(
+    tree: &Btree,
+    guard: &BtreeGuard<'_>,
+    mode: Option<LockingMode>,
+) -> DbResult<LockingMode> {
+    with_shared(tree, guard, |shared| Ok(shared.pager.locking_mode(mode)))
 }
 
 pub fn journal_mode(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<JournalMode> {
@@ -1753,7 +1762,7 @@ mod tests {
     use crate::btree::{
         checkpoint_with_busy, cursor, mutation, page, BtreePayload, BTREE_INTKEY, BTREE_WRCSR,
     };
-    use crate::pager::{LockingMode, PAGER_CACHESPILL, PAGER_SYNCHRONOUS_NORMAL};
+    use crate::pager::{PAGER_CACHESPILL, PAGER_SYNCHRONOUS_NORMAL};
     use core::sqliteint::{CheckpointMode, CheckpointOutcome};
     use std::cmp::Ordering;
     use std::fs::{self, File};
@@ -2013,18 +2022,21 @@ mod tests {
 
         let mut tree = open(&mut locks, vfs, Some(&name), 0, WRITE_FLAGS).unwrap();
         let guard = tree.enter(&locks).unwrap();
-        with_shared(&tree, &guard, |shared| {
-            shared.pager.locking_mode(Some(LockingMode::Exclusive));
-            assert_eq!(shared.pager.journal_mode(), JournalMode::Delete);
-            Ok(())
-        })
-        .unwrap();
+        assert_eq!(
+            locking_mode(&tree, &guard, Some(LockingMode::Exclusive)).unwrap(),
+            LockingMode::Exclusive
+        );
+        assert_eq!(journal_mode(&tree, &guard).unwrap(), JournalMode::Delete);
         begin(&mut tree, &guard, TransactionRequest::Read);
         assert_eq!(
             mutation::pager_diagnostics(&tree, &guard)
                 .unwrap()
                 .journal_mode,
             JournalMode::Wal
+        );
+        assert_eq!(
+            locking_mode(&tree, &guard, Some(LockingMode::Normal)).unwrap(),
+            LockingMode::Exclusive
         );
         begin(&mut tree, &guard, TransactionRequest::Write);
         mutation::update_meta(&tree, &guard, SCHEMA_VERSION_SLOT, 24).unwrap();
@@ -2036,6 +2048,43 @@ mod tests {
         );
         let main = fs::read(Path::new(OsStr::from_bytes(&name.path))).unwrap();
         assert_eq!(get_4byte(&main[SCHEMA_COOKIE..]).unwrap(), 0);
+        drop(guard);
+        close_tree(&mut locks, tree);
+    }
+
+    #[test]
+    fn locking_mode_checks_admission_before_changing_the_pager() {
+        if !isolated("locking_mode_checks_admission_before_changing_the_pager") {
+            return;
+        }
+        let directory = TestDb::new();
+        let mut locks = BtreeLocks::default();
+        let tree = open(&mut locks, vfs(), Some(&directory.name()), 0, WRITE_FLAGS).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        let foreign = BtreeLocks::default();
+        let wrong_guard = foreign.enter_all();
+        assert_eq!(
+            locking_mode(&tree, &wrong_guard, Some(LockingMode::Exclusive))
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            locking_mode(&tree, &guard, None).unwrap(),
+            LockingMode::Normal
+        );
+        assert_eq!(
+            locking_mode(&tree, &guard, Some(LockingMode::Exclusive)).unwrap(),
+            LockingMode::Exclusive
+        );
+        assert_eq!(
+            locking_mode(&tree, &guard, None).unwrap(),
+            LockingMode::Exclusive
+        );
+        assert_eq!(
+            locking_mode(&tree, &guard, Some(LockingMode::Normal)).unwrap(),
+            LockingMode::Normal
+        );
         drop(guard);
         close_tree(&mut locks, tree);
     }
