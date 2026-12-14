@@ -24,7 +24,7 @@ const IOCAP_MEMDB: u32 = 0x0001 | 0x0200 | 0x0400 | 0x1000;
 const FCNTL_VFSNAME: i32 = 12;
 const FCNTL_SIZE_LIMIT: i32 = 36;
 // This typed command stays inside storage. It is not a public file-control opcode.
-const IMAGE_TRANSFER: i32 = i32::MIN;
+pub(crate) const IMAGE_TRANSFER: i32 = i32::MIN;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeserializeFlags(u32);
@@ -43,20 +43,27 @@ impl DeserializeFlags {
     }
 }
 
-/// An owned transfer. The vector length is the usable allocation (szBuf),
-/// not the logical file size. Foreign allocator ownership stays in the ABI layer.
+/// A backing buffer and its logical size, independent of the writable capacity.
 #[derive(Debug)]
 pub struct MemImage {
-    buffer: Vec<u8>,
+    buffer: Arc<dyn ImageBuffer>,
     size: usize,
     flags: DeserializeFlags,
 }
 
 impl MemImage {
     pub fn new(buffer: Vec<u8>, size: i64, flags: DeserializeFlags) -> DbResult<Self> {
+        Self::with_buffer(Arc::new(buffer), size, flags)
+    }
+
+    pub fn with_buffer(
+        buffer: Arc<dyn ImageBuffer>,
+        size: i64,
+        flags: DeserializeFlags,
+    ) -> DbResult<Self> {
         let size = usize::try_from(size)
             .ok()
-            .filter(|&size| size <= buffer.len())
+            .filter(|&size| size <= buffer.as_ref().as_ref().len())
             .ok_or_else(|| DbError::new(ResultCode::MISUSE, "invalid deserialized image size"))?;
         Ok(Self {
             buffer,
@@ -66,16 +73,40 @@ impl MemImage {
     }
 }
 
+/// Backing storage can provide a larger writable capacity than its initialized
+/// prefix. The ABI layer owns any foreign allocation and its release policy.
+pub trait ImageBuffer: AsRef<[u8]> + std::fmt::Debug + Send + Sync {
+    fn capacity(&self) -> usize;
+    fn grow(&mut self, size: usize) -> DbResult<()>;
+    fn writable_prefix(&mut self, len: usize) -> &mut [u8];
+}
+
+impl ImageBuffer for Vec<u8> {
+    fn capacity(&self) -> usize {
+        self.len()
+    }
+
+    fn grow(&mut self, size: usize) -> DbResult<()> {
+        self.try_reserve_exact(size - self.len())?;
+        self.resize(size, 0);
+        Ok(())
+    }
+
+    fn writable_prefix(&mut self, len: usize) -> &mut [u8] {
+        &mut self[..len]
+    }
+}
+
 /// A no-copy lease on the contiguous image. Later writes cannot mutate it.
 #[derive(Debug)]
 pub struct MemImageView {
-    buffer: Arc<Vec<u8>>,
+    buffer: Arc<dyn ImageBuffer>,
     size: usize,
 }
 
 impl AsRef<[u8]> for MemImageView {
     fn as_ref(&self) -> &[u8] {
-        &self.buffer[..self.size]
+        &self.buffer.as_ref().as_ref()[..self.size]
     }
 }
 
@@ -121,7 +152,7 @@ fn io_nomem(mut error: DbError) -> DbError {
 }
 
 struct MemStore {
-    buffer: Arc<Vec<u8>>,
+    buffer: Arc<dyn ImageBuffer>,
     size: usize,
     limit: i64,
     flags: DeserializeFlags,
@@ -131,17 +162,20 @@ struct MemStore {
 
 impl MemStore {
     fn new() -> Self {
-        Self::from_image(MemImage {
-            buffer: Vec::new(),
+        Self {
+            buffer: Arc::new(Vec::new()),
             size: 0,
+            limit: configured_limit(),
             flags: DeserializeFlags::from_bits(3),
-        })
+            readers: 0,
+            writer: false,
+        }
     }
 
     fn from_image(image: MemImage) -> Self {
         Self {
-            limit: configured_limit().max(image.buffer.len() as i64),
-            buffer: Arc::new(image.buffer),
+            limit: configured_limit().max(image.buffer.capacity() as i64),
+            buffer: image.buffer,
             size: image.size,
             flags: image.flags,
             readers: 0,
@@ -150,7 +184,7 @@ impl MemStore {
     }
 
     fn enlarge(&mut self, end: usize) -> DbResult<()> {
-        let allocated = self.buffer.len();
+        let allocated = self.buffer.capacity();
         let new_size = if end > allocated {
             let limit = usize::try_from(self.limit.max(0)).unwrap_or(usize::MAX);
             if !self.flags.contains(DeserializeFlags::RESIZABLE) || end > limit {
@@ -161,16 +195,15 @@ impl MemStore {
             allocated
         };
         if let Some(buffer) = Arc::get_mut(&mut self.buffer) {
-            buffer
-                .try_reserve_exact(new_size - allocated)
-                .map_err(|error| io_nomem(error.into()))?;
-            buffer.resize(new_size, 0);
+            if new_size != allocated {
+                buffer.grow(new_size).map_err(io_nomem)?;
+            }
         } else {
             let mut buffer = Vec::new();
             buffer
                 .try_reserve_exact(new_size)
                 .map_err(|error| io_nomem(error.into()))?;
-            buffer.extend_from_slice(&self.buffer);
+            buffer.extend_from_slice(&self.buffer.as_ref().as_ref()[..self.size]);
             buffer.resize(new_size, 0);
             self.buffer = Arc::new(buffer);
         }
@@ -277,7 +310,7 @@ impl VfsFile for MemFile {
             let count = if offset < store.size as u64 {
                 let offset = offset as usize;
                 let count = output.len().min(store.size - offset);
-                output[..count].copy_from_slice(&store.buffer[offset..offset + count]);
+                output[..count].copy_from_slice(&store.buffer.as_ref().as_ref()[offset..offset + count]);
                 count
             } else {
                 0
@@ -308,6 +341,7 @@ impl VfsFile for MemFile {
             }
             store.enlarge(end)?;
             let buffer = Arc::get_mut(&mut store.buffer).expect("unique memdb buffer");
+            let buffer = buffer.writable_prefix(end);
             if start > store.size {
                 buffer[store.size..start].fill(0);
             }
@@ -471,7 +505,7 @@ impl VfsFile for MemFile {
                     .downcast_mut::<Option<String>>()
                     .ok_or_else(not_found)?;
                 self.with_store(|store| {
-                    *name = Some(match store.buffer.first() {
+                    *name = Some(match store.buffer.as_ref().as_ref().first() {
                         Some(first) => {
                             let mut address = format!("{first:p}");
                             address.make_ascii_uppercase();
@@ -501,7 +535,7 @@ impl VfsFile for MemFile {
         Ok(usize::try_from(offset).ok().and_then(|start| {
             start
                 .checked_add(len)
-                .and_then(|end| store.buffer[..store.size].get(start..end))
+                .and_then(|end| store.buffer.as_ref().as_ref()[..store.size].get(start..end))
         }))
     }
 }
@@ -606,6 +640,9 @@ pub fn is_memdb(vfs: &Arc<dyn Vfs>) -> bool {
 }
 
 fn transfer(pager: &dyn Pager, image: &mut ImageTransfer) -> DbResult<()> {
+    if !BUILTIN.get().is_some_and(|(_, builtin)| std::ptr::addr_eq(builtin.as_ref(), pager.vfs())) {
+        return Err(not_found());
+    }
     let file = pager.file().ok_or_else(not_found)?;
     lock_database_file(file)?
         .file_control(FileControl::Custom {
@@ -704,9 +741,8 @@ pub fn serialize_with_connection<C>(
     match read(connection, size)? {
         SerializeAttempt::Image(bytes) => Ok(bytes),
         SerializeAttempt::EmptyNonPrivate => {
-            if let Err(error) = initialize(connection) {
-                log_error(&error);
-            }
+            // The SQL connection already owns any diagnostic for this attempt.
+            let _ = initialize(connection);
             let mut retried_size = *size;
             let result = read(connection, &mut retried_size);
             if retried_size >= 0 {
@@ -726,30 +762,9 @@ pub fn serialize_attempt(
 ) -> DbResult<SerializeAttempt> {
     *size = -1;
     let own_transaction = tree.read_view(guard)?.transaction == TransactionState::None;
-    let snapshot = {
-        let shared = tree.shared.state.lock()?;
-        let mut transfer_arg = ImageTransfer::Snapshot(None);
-        match transfer(shared.pager.as_ref(), &mut transfer_arg) {
-            Ok(()) => match transfer_arg {
-                ImageTransfer::Snapshot(view) => view,
-                ImageTransfer::Install(_) => unreachable!(),
-            },
-            Err(error) if error.code == ResultCode::NOTFOUND => None,
-            Err(error) => return Err(error),
-        }
-    };
-    if let Some(snapshot) = snapshot {
-        *size = snapshot.size as i64;
-        let bytes = match mode {
-            SerializeMode::NoCopy if !snapshot.buffer.is_empty() => {
-                Ok(Some(SerializedBytes::Borrowed(snapshot)))
-            }
-            SerializeMode::Copy if snapshot.size != 0 => copy_bytes(snapshot.as_ref())
-                .map(SerializedBytes::Owned)
-                .map(Some),
-            _ => Ok(None),
-        };
-        return bytes.map(SerializeAttempt::Image);
+    let (private, bytes) = serialize_private(tree, guard, mode, size)?;
+    if private {
+        return Ok(SerializeAttempt::Image(bytes));
     }
     if own_transaction {
         begin_transaction(
@@ -770,15 +785,7 @@ pub fn serialize_attempt(
         if count == 0 {
             return Ok(SerializeAttempt::EmptyNonPrivate);
         }
-        let bytes = if mode == SerializeMode::NoCopy {
-            None
-        } else {
-            let total = usize::try_from(*size)
-                .map_err(|_| DbError::new(ResultCode::NOMEM, "serialized image is too large"))?;
-            Some(SerializedBytes::Owned(read_pages(
-                tree, count, page_size, total,
-            )?))
-        };
+        let bytes = serialize_pages(tree, guard, count, page_size, mode)?;
         Ok(SerializeAttempt::Image(bytes))
     })();
     if own_transaction {
@@ -790,6 +797,53 @@ pub fn serialize_attempt(
         }
     }
     result
+}
+
+/// The boolean distinguishes a private memdb with no bytes from other VFS files.
+pub fn serialize_private(
+    tree: &Btree,
+    guard: &BtreeGuard<'_>,
+    mode: SerializeMode,
+    size: &mut i64,
+) -> DbResult<(bool, Option<SerializedBytes>)> {
+    tree.read_view(guard)?;
+    let shared = tree.shared.state.lock()?;
+    let mut transfer_arg = ImageTransfer::Snapshot(None);
+    match transfer(shared.pager.as_ref(), &mut transfer_arg) {
+        Err(error) if error.code == ResultCode::NOTFOUND => return Ok((false, None)),
+        result => result?,
+    }
+    let ImageTransfer::Snapshot(Some(snapshot)) = transfer_arg else {
+        return Err(DbError::new(ResultCode::INTERNAL, "memdb did not return an image"));
+    };
+    *size = snapshot.size as i64;
+    let bytes = match mode {
+        SerializeMode::NoCopy if snapshot.buffer.capacity() != 0 => {
+            Some(SerializedBytes::Borrowed(snapshot))
+        }
+        SerializeMode::Copy if snapshot.size != 0 => {
+            Some(SerializedBytes::Owned(copy_bytes(snapshot.as_ref())?))
+        }
+        _ => None,
+    };
+    Ok((true, bytes))
+}
+
+/// Read under the snapshot selected by the connection's page_count statement.
+pub fn serialize_pages(
+    tree: &Btree,
+    guard: &BtreeGuard<'_>,
+    count: Pgno,
+    page_size: usize,
+    mode: SerializeMode,
+) -> DbResult<Option<SerializedBytes>> {
+    tree.read_view(guard)?;
+    if mode == SerializeMode::NoCopy || count == 0 {
+        return Ok(None);
+    }
+    let total = (count as usize).checked_mul(page_size)
+        .ok_or_else(|| DbError::new(ResultCode::NOMEM, "serialized image is too large"))?;
+    Ok(Some(SerializedBytes::Owned(read_pages(tree, count, page_size, total)?)))
 }
 
 #[cfg(test)]
@@ -851,6 +905,22 @@ mod tests {
         .unwrap();
         assert_eq!(limit, 7);
         assert!(file.fetch(0, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn fresh_memdb_retains_negative_configured_size_limit() {
+        if !isolated("fresh_memdb_retains_negative_configured_size_limit") {
+            return;
+        }
+        SQLITE3_CONFIG.write().unwrap().memdb_max_size = -1;
+        let mut file = MemFile::open(b"").unwrap();
+        let mut limit = -1_i64;
+        file.file_control(FileControl::Custom {
+            opcode: FCNTL_SIZE_LIMIT,
+            argument: &mut limit,
+        }).unwrap();
+        assert_eq!(limit, -1);
+        assert_eq!(file.write(0, b"x").unwrap_err().code, ResultCode::FULL);
     }
 
     #[test]
@@ -1032,6 +1102,11 @@ mod tests {
             attempts: usize,
         }
 
+        let diagnostics = Arc::new(Mutex::new(Vec::new()));
+        let log = diagnostics.clone();
+        SQLITE3_CONFIG.write().unwrap().log = Some(Arc::new(move |code, _| {
+            log.lock().unwrap().push(code);
+        }));
         for (explicit_deferred, authorize_begin) in [(true, true), (false, false), (false, true)] {
             let mut locks = BtreeLocks::default();
             let tree = open(
@@ -1097,5 +1172,6 @@ mod tests {
                 assert_eq!(&bytes.as_ref()[..16], b"SQLite format 3\0");
             }
         }
+        assert!(diagnostics.lock().unwrap().is_empty());
     }
 }

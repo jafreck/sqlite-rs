@@ -27,13 +27,13 @@ use storage::btree::{
     BtCursor, Btree,
 };
 use vm::vdbe::BtreeSource;
-use vm::vdbeapi::{unpack_preupdate_record, Statement, StatementHost};
+use vm::vdbeapi::{unpack_preupdate_record, Statement};
 use vm::vdbeaux::part_01::PreparedCode;
 use vm::vdbeaux::part_02::{
     preupdate_hook, serial_type_len, PreUpdateChange, PreUpdateKey, StatementMetadata,
 };
 use vm::vdbeint::MAX_SCHEMA_RETRY;
-use vm::{Instruction, Opcode, Operand, Pc, ProgramBuilder, ProgramLayout, Step, P4};
+use vm::{Instruction, Opcode, Operand, Pc, ProgramBuilder, ProgramLayout, P4};
 
 use crate::legacy::{c_string, copy_bytes, join_sql, out_of_memory};
 use crate::main::{part_01::sqlite3_errstr, part_02::misuse_error};
@@ -43,8 +43,16 @@ const LIMIT_VDBE_OP: usize = 5;
 
 /// Connection effects for the internal BLOB statement. Registration pins the
 /// connection until retirement, including when close_v2 has made it a zombie.
-pub trait BlobHost: PrepareHost + StatementHost {
-    fn register_blob_statement(&mut self, code: PreparedCode) -> DbResult<Statement>;
+pub trait BlobHost: PrepareHost {
+    fn register_blob_statement(&mut self, code: PreparedCode) -> DbResult<StatementId>;
+    fn seek_blob_statement(&mut self, id: StatementId, pc: Pc, rowid: i64) -> DbResult<bool>;
+    fn with_blob_statement<T>(
+        &mut self,
+        id: StatementId,
+        run: impl FnOnce(&mut Self, &mut Statement) -> DbResult<T>,
+    ) -> DbResult<T>;
+    fn finalize_blob_statement(&mut self, id: StatementId) -> DbResult<()>;
+    fn set_blob_result(&mut self, code: ResultCode, cause: Option<&DbError>);
     /// Retire the statement after VM finalization, even when finalization fails.
     fn retire_blob_statement(&mut self, id: StatementId);
     /// Enter one tree under the existing connection admission. Only a write
@@ -79,7 +87,7 @@ pub struct Incrblob {
     length: i32,
     payload_offset: u32,
     seek_pc: Pc,
-    statement: Option<Statement>,
+    statement: Option<StatementId>,
     _allocation: Option<Allocation>,
 }
 
@@ -115,7 +123,7 @@ fn api_exit<T>(host: &mut impl BlobHost, result: DbResult<T>) -> DbResult<T> {
 
 fn publish(host: &mut impl BlobHost, cause: Option<&DbError>, message: bool) {
     let code = cause.map_or(ResultCode::OK, |error| error.code);
-    host.set_api_result(code, if message { cause } else { None });
+    host.set_blob_result(code, if message { cause } else { None });
 }
 
 enum FinalizeMode {
@@ -125,12 +133,11 @@ enum FinalizeMode {
 
 fn finalize(
     host: &mut impl BlobHost,
-    statement: Option<Statement>,
+    statement: Option<StatementId>,
     mode: FinalizeMode,
 ) -> DbResult<()> {
-    if let Some(statement) = statement {
-        let id = statement.id;
-        let result = statement.finalize(host);
+    if let Some(id) = statement {
+        let result = host.finalize_blob_statement(id);
         // Public finalization masks the return code, not the diagnostic, while
         // the statement still pins a potentially zombie connection.
         let result = match mode {
@@ -467,16 +474,12 @@ fn no_row(rowid: i64) -> DbError {
 }
 
 fn blob_seek_to_row(host: &mut impl BlobHost, blob: &mut Incrblob, rowid: i64) -> DbResult<()> {
-    let statement = blob
-        .statement
-        .as_mut()
-        .ok_or_else(|| error(ResultCode::ABORT))?;
-    let seek = statement.seek_blob_row(host, blob.seek_pc, rowid);
+    let id = blob.statement.ok_or_else(|| error(ResultCode::ABORT))?;
+    let seek = host.seek_blob_statement(id, blob.seek_pc, rowid);
     match seek {
-        Ok(Step::Row(_)) => {
-            let selected = statement.with_blob_cursor(
-                u32::from(blob.column),
-                |source, cursor, serial, offset| {
+        Ok(true) => {
+            let selected = host.with_blob_statement(id, |host, statement| {
+                statement.with_blob_cursor(u32::from(blob.column), |source, cursor, serial, offset| {
                     if serial < 12 {
                         return Err(DbError::new(
                             ResultCode::ERROR,
@@ -494,8 +497,8 @@ fn blob_seek_to_row(host: &mut impl BlobHost, blob: &mut Incrblob, rowid: i64) -
                         mark_incremental_blob(tree, guard, cursor)?;
                         Ok((serial_type_len(serial) as i32, offset))
                     })
-                },
-            );
+                })
+            });
             match selected {
                 Ok((length, payload_offset)) => {
                     blob.length = length;
@@ -509,9 +512,9 @@ fn blob_seek_to_row(host: &mut impl BlobHost, blob: &mut Incrblob, rowid: i64) -
                 }
             }
         }
-        Ok(Step::Done) => finalize(host, blob.statement.take(), FinalizeMode::Public)
+        Ok(false) => finalize(host, blob.statement.take(), FinalizeMode::Public)
             .and_then(|()| Err(no_row(rowid))),
-        Ok(Step::Busy(cause) | Step::Reprepare(cause)) | Err(cause) => {
+        Err(cause) => {
             finalize(host, blob.statement.take(), FinalizeMode::Public).and(Err(cause))
         }
     }
@@ -621,10 +624,10 @@ pub fn sqlite3_blob_reopen(
         if blob.connection != host.connection().id {
             return Err(misuse());
         }
-        let result = match blob.statement.as_mut() {
-            Some(statement) => {
-                let result = statement
-                    .set_blob_io_error(None)
+        let result = match blob.statement {
+            Some(id) => {
+                let result = host
+                    .with_blob_statement(id, |_, statement| statement.set_blob_io_error(None))
                     .and_then(|()| blob_seek_to_row(host, blob, rowid));
                 if let Err(cause) = &result {
                     discard_statement(host, blob);
@@ -727,7 +730,7 @@ fn blob_read_write(
             {
                 break (Err(error(ResultCode::ERROR)), false);
             }
-            let Some(statement) = &mut blob.statement else {
+            let Some(id) = blob.statement else {
                 break (Err(error(ResultCode::ABORT)), false);
             };
             if count as usize > io.len() {
@@ -737,7 +740,7 @@ fn blob_read_write(
                 .payload_offset
                 .checked_add(offset as u32)
                 .ok_or_else(|| error(ResultCode::CORRUPT));
-            let access = absolute_offset.and_then(|absolute_offset| {
+            let access = absolute_offset.and_then(|absolute_offset| host.with_blob_statement(id, |host, statement| {
                 statement.with_blob_cursor(u32::from(blob.column), |source, cursor, _, _| {
                     if source != BtreeSource::Database(blob.database) {
                         return Err(error(ResultCode::INTERNAL));
@@ -745,21 +748,16 @@ fn blob_read_write(
                     let write_table = matches!(io, BlobIo::Write(_)).then_some(blob.table);
                     host.with_blob_tree(blob.database, write_table, |tree, guard, preupdate| {
                         blob_payload(
-                            tree,
-                            guard,
-                            cursor,
-                            preupdate,
-                            blob.column,
-                            absolute_offset,
+                            tree, guard, cursor, preupdate, blob.column, absolute_offset,
                             io.prefix(count as usize),
                         )
                     })
                 })
-            });
+            }));
             match access {
-                Ok(PayloadResult::Done) => break (statement.set_blob_io_error(None), false),
+                Ok(PayloadResult::Done) => break (set_io_error(host, id, None), false),
                 Ok(PayloadResult::Moved(rowid)) => {
-                    if let Err(cause) = statement.set_blob_io_error(None) {
+                    if let Err(cause) = set_io_error(host, id, None) {
                         discard_statement(host, blob);
                         break (Err(cause), true);
                     }
@@ -777,7 +775,7 @@ fn blob_read_write(
                         discard_statement(host, blob);
                     } else {
                         if let Err(status_error) =
-                            statement.set_blob_io_error(Some(error(cause.code)))
+                            set_io_error(host, id, Some(error(cause.code)))
                         {
                             discard_statement(host, blob);
                             break (Err(status_error), true);
@@ -790,6 +788,14 @@ fn blob_read_write(
         publish(host, result.as_ref().err(), message);
         api_exit(host, result)
     })
+}
+
+fn set_io_error(
+    host: &mut impl BlobHost,
+    id: StatementId,
+    cause: Option<DbError>,
+) -> DbResult<()> {
+    host.with_blob_statement(id, |_, statement| statement.set_blob_io_error(cause))
 }
 
 pub fn sqlite3_blob_read(
@@ -1006,10 +1012,10 @@ mod tests {
         TransactionCursorServices, TransactionState, TriggerCounters, VirtualCursorId,
         VmFinalizationHost,
     };
-    use vm::vdbeapi::{preupdate_blobwrite, preupdate_old};
+    use vm::vdbeapi::{preupdate_blobwrite, preupdate_old, StatementHost};
     use vm::vdbeaux::part_02::ReprepareInput;
     use vm::vdbeint::ExplainMode;
-    use vm::{Mem, VmHost};
+    use vm::{Mem, Step, VmHost};
 
     const ID: TableId = TableId(8);
 
@@ -1025,6 +1031,7 @@ mod tests {
         interrupt: InterruptFlag,
         transaction: TransactionState,
         hook: Option<PreUpdateHook>,
+        blob: Option<Statement>,
         begins: usize,
         registered: u32,
         retired: u32,
@@ -1149,6 +1156,7 @@ mod tests {
             transaction: TransactionState::default(),
             hook: None,
             begins: 0,
+            blob: None,
             registered: 0,
             retired: 0,
             halts: Vec::new(),
@@ -1386,14 +1394,39 @@ mod tests {
     }
 
     impl BlobHost for Fixture<'_> {
-        fn register_blob_statement(&mut self, code: PreparedCode) -> DbResult<Statement> {
+        fn register_blob_statement(&mut self, code: PreparedCode) -> DbResult<StatementId> {
             let ready = code.into_ready(self)?;
+            assert!(self.blob.is_none());
             self.registered += 1;
-            Ok(Statement::new(
-                StatementId(self.registered),
-                self.connection().id,
-                ready,
-            ))
+            let id = StatementId(self.registered);
+            self.blob = Some(Statement::new(id, self.connection().id, ready));
+            Ok(id)
+        }
+        fn seek_blob_statement(&mut self, id: StatementId, pc: Pc, rowid: i64) -> DbResult<bool> {
+            self.with_blob_statement(id, |host, stmt| match stmt.seek_blob_row(host, pc, rowid)? {
+                Step::Row(_) => Ok(true),
+                Step::Done => Ok(false),
+                Step::Busy(error) | Step::Reprepare(error) => Err(error),
+            })
+        }
+        fn with_blob_statement<T>(
+            &mut self,
+            id: StatementId,
+            run: impl FnOnce(&mut Self, &mut Statement) -> DbResult<T>,
+        ) -> DbResult<T> {
+            let mut statement = self.blob.take().unwrap();
+            assert_eq!(id, statement.id);
+            let result = run(self, &mut statement);
+            self.blob = Some(statement);
+            result
+        }
+        fn finalize_blob_statement(&mut self, id: StatementId) -> DbResult<()> {
+            let statement = self.blob.take().unwrap();
+            assert_eq!(id, statement.id);
+            statement.finalize(self)
+        }
+        fn set_blob_result(&mut self, code: ResultCode, cause: Option<&DbError>) {
+            self.set_api_result(code, cause);
         }
         fn retire_blob_statement(&mut self, _: StatementId) {
             self.retired += 1;

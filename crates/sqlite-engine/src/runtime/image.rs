@@ -1,0 +1,182 @@
+use super::{ConnectionRuntime, ExecHost};
+use crate::attach::{open_private_memdb, AttachmentAction};
+use crate::callback::{close_btree_with_schema, sqlite3_schema_get};
+use crate::prepare::PrepareHost;
+use core::printf::{sqlite3_mprintf, PrintfArg, PrintfContext};
+use core::sqliteint::{
+    AuthorizerDecision, AuthorizerRequest, BtreeId, ConnectionFlags, DbError, DbId, DbResult,
+    ResultCode, SchemaId, StepOutcome,
+};
+use storage::btree::{mutation, transaction, TransactionState};
+use storage::memdb::{self, MemImage, SerializeMode, SerializedBytes};
+use storage::pager::ClosePolicy;
+use vm::vdbeaux::part_02::StatementExpiration;
+
+impl ConnectionRuntime {
+    pub fn serialize(
+        &mut self,
+        schema: Option<&[u8]>,
+        mode: SerializeMode,
+        size: &mut i64,
+    ) -> DbResult<Option<SerializedBytes>> {
+        *size = -1;
+        self.admit(|runtime| runtime.serialize_inner(schema, mode, size))
+    }
+
+    fn serialize_inner(
+        &mut self,
+        schema: Option<&[u8]>,
+        mode: SerializeMode,
+        size: &mut i64,
+    ) -> DbResult<Option<SerializedBytes>> {
+        self.check_exec_connection()?;
+        let schema = schema.unwrap_or(&self.db.databases[0].schema_name);
+        let Some(id) = self.db.find_db_name(schema) else {
+            return Ok(None);
+        };
+        let Some(tree) = self.db.trees[id.index()].as_ref() else {
+            return Ok(None);
+        };
+        let guard = tree.enter(&self.db.locks)?;
+        let (private, image) = memdb::serialize_private(tree, &guard, mode, size)?;
+        let page_size = transaction::page_size(tree) as usize;
+        drop(guard);
+        if private {
+            return Ok(image);
+        }
+
+        let sql = sqlite3_mprintf(
+            b"PRAGMA \"%w\".page_count",
+            &[PrintfArg::Text(Some(schema))],
+            &mut PrintfContext::default(),
+        )?;
+        let prepared = self
+            .prepare_v2(Some(&sql), -1)
+            .map_err(|error| error.error)?;
+        let Some(stmt) = prepared.statement else {
+            return Ok(None);
+        };
+        let result = (|| {
+            if self.step(stmt)? != StepOutcome::Row {
+                return Ok(None);
+            }
+            let mut count = self.with_statement(stmt, |stmt, host| stmt.column_int64(host, 0))?;
+            if count == 0 {
+                self.reset(stmt)?;
+                // This is an opportunistic attempt. Like SQLite, retry the
+                // page_count query even if the empty database cannot be initialized.
+                let _ = self.exec(Some(b"BEGIN IMMEDIATE; COMMIT;"), None);
+                if self.step(stmt)? == StepOutcome::Row {
+                    count = self.with_statement(stmt, |stmt, host| stmt.column_int64(host, 0))?;
+                }
+            }
+            *size = count
+                .checked_mul(page_size as i64)
+                .ok_or_else(|| DbError::new(ResultCode::TOOBIG, "serialized image is too large"))?;
+            let count = u32::try_from(count)
+                .map_err(|_| DbError::new(ResultCode::CORRUPT, "invalid serialized page count"))?;
+            let tree = self.tree(id)?;
+            let guard = tree.enter(&self.db.locks)?;
+            memdb::serialize_pages(tree, &guard, count, page_size, mode)
+        })();
+        let finalize = self.finalize(stmt);
+        result.and_then(|image| finalize.map(|()| image))
+    }
+
+    pub fn deserialize(&mut self, schema: Option<&[u8]>, image: MemImage) -> DbResult<()> {
+        self.admit(|runtime| {
+            let result = runtime.deserialize_inner(schema, image);
+            let rc = runtime.publish_result(result.as_ref().err(), None);
+            result.map_err(|mut error| {
+                error.code = rc;
+                error
+            })
+        })
+    }
+
+    fn deserialize_inner(&mut self, schema: Option<&[u8]>, image: MemImage) -> DbResult<()> {
+        self.check_exec_connection()?;
+        let id = self
+            .db
+            .find_db_name(schema.unwrap_or(&self.db.databases[0].schema_name))
+            .filter(|&id| id != DbId::TEMP)
+            .ok_or_else(|| DbError::new(ResultCode::ERROR, "invalid deserialize schema"))?;
+        if let Some(authorize) = self.db.hooks.authorizer.clone() {
+            let decision = authorize(AuthorizerRequest {
+                action: AttachmentAction::Attach as i32,
+                detail1: Some(b"x"),
+                detail2: None,
+                database: None,
+                context: None,
+            })?;
+            match decision {
+                AuthorizerDecision::Allow => {}
+                AuthorizerDecision::Deny => {
+                    return Err(DbError::new(ResultCode::AUTH, "not authorized"))
+                }
+                AuthorizerDecision::Ignore => {
+                    return Err(DbError::new(ResultCode::ERROR, "deserialize was ignored"))
+                }
+            }
+        }
+
+        let old = self.tree(id)?;
+        if mutation::transaction_state(Some(old)) != TransactionState::None
+            || mutation::is_in_backup(old)
+        {
+            return Err(DbError::new(ResultCode::BUSY, "database is locked"));
+        }
+        let schema = self.db.next_schema_id;
+        let next = schema
+            .checked_add(1)
+            .ok_or_else(|| DbError::new(ResultCode::FULL, "schema ID space exhausted"))?;
+        let replacement = open_private_memdb(&mut self.db.locks)?
+            .ok_or_else(|| DbError::new(ResultCode::ERROR, "memdb VFS is not available"))?;
+        let policy = if self
+            .db
+            .flags
+            .contains(ConnectionFlags::NO_CHECKPOINT_ON_CLOSE)
+        {
+            ClosePolicy::NoCheckpoint
+        } else {
+            ClosePolicy::Checkpoint
+        };
+        let prepare = (|| {
+            let guard = replacement.enter(&self.db.locks)?;
+            sqlite3_schema_get(&replacement, &guard, |_| ())?;
+            memdb::deserialize(&replacement, &guard, image)?;
+            drop(guard);
+            self.reset_schema(Some(id))
+        })();
+        if let Err(error) = prepare {
+            if let Err(close) = close_btree_with_schema(
+                &mut self.db.locks,
+                replacement,
+                policy,
+                &self.db.interrupt,
+                &mut self.catalog,
+            ) {
+                super::super::report(&close);
+            }
+            return Err(error);
+        }
+        self.db.next_schema_id = next;
+        let database = &mut self.db.databases[id.index()];
+        database.schema = SchemaId(schema);
+        database.btree = Some(BtreeId(schema));
+        let old = self.db.trees[id.index()]
+            .replace(replacement)
+            .expect("existing schema B-tree");
+        StatementExpiration::expire_all(&mut self.db.statements, true);
+        if let Err(error) = close_btree_with_schema(
+            &mut self.db.locks,
+            old,
+            policy,
+            &self.db.interrupt,
+            &mut self.catalog,
+        ) {
+            super::super::report(&error);
+        }
+        Ok(())
+    }
+}

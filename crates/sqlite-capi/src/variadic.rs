@@ -1,0 +1,401 @@
+//! C variadic entry points. The naked shims only build the platform va_list;
+//! argument dispatch and formatting use the normal Rust implementations.
+
+use crate::connection::Handle;
+use crate::library::{c_bytes, code, log, misuse, register_allocation, take_allocation};
+use crate::sqlite3::*;
+use core::malloc::{LookasideBacking, LookasideBuffer};
+use core::printf::{self, FormattedString, NativePrintfArguments};
+use core::sqliteint::{DbError, DbResult, ResultCode};
+use engine::main::{
+    part_01 as main,
+    part_02::{self, TestControl},
+};
+use std::arch::naked_asm;
+use std::ffi::{c_char, c_int, c_void};
+use std::{ptr, slice};
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+type RawVaList = SysvVaList;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+type RawVaList = VaList;
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+type RawVaList = c_char;
+
+struct Arguments {
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+    stack: *const u8,
+    #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
+    list: RawVaList,
+}
+
+impl Arguments {
+    unsafe fn new(list: *mut RawVaList) -> Self {
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+        {
+            Self { stack: list.cast() }
+        }
+        #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
+        {
+            Self {
+                list: unsafe { list.read() },
+            }
+        }
+    }
+
+    // All supported promoted scalar types fit in one 8-byte integer or
+    // stack slot. The vector register save area uses 16-byte slots.
+    unsafe fn next<T>(&mut self, real: bool) -> T {
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+        let slot = {
+            let _ = real;
+            let slot = self.stack;
+            self.stack = unsafe { slot.add(8) };
+            slot
+        };
+        #[cfg(all(unix, target_arch = "x86_64"))]
+        let slot = {
+            let (offset, end, stride) = if real {
+                (&mut self.list.fp_offset, 176, 16)
+            } else {
+                (&mut self.list.gp_offset, 48, 8)
+            };
+            if *offset < end {
+                let slot = unsafe { self.list.reg_save_area.cast::<u8>().add(*offset as usize) };
+                *offset += stride;
+                slot
+            } else {
+                let slot = self.list.overflow_arg_area.cast::<u8>();
+                self.list.overflow_arg_area = unsafe { slot.add(8) }.cast();
+                slot
+            }
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let slot = {
+            let (top, offset, stride) = if real {
+                (self.list.vr_top, &mut self.list.vr_offs, 16)
+            } else {
+                (self.list.gr_top, &mut self.list.gr_offs, 8)
+            };
+            if *offset < 0 {
+                let slot = unsafe { top.cast::<u8>().offset(*offset as isize) };
+                *offset += stride;
+                slot
+            } else {
+                let slot = self.list.stack.cast::<u8>();
+                self.list.stack = unsafe { slot.add(8) }.cast();
+                slot
+            }
+        };
+        unsafe { slot.cast::<T>().read() }
+    }
+}
+
+impl NativePrintfArguments for Arguments {
+    fn integer(&mut self, wide: bool) -> i64 {
+        unsafe {
+            if wide {
+                self.next(false)
+            } else {
+                i64::from(self.next::<c_int>(false))
+            }
+        }
+    }
+
+    fn pointer(&mut self) -> usize {
+        unsafe { self.next::<*const c_void>(false) }.addr()
+    }
+
+    fn real(&mut self) -> f64 {
+        unsafe { self.next(true) }
+    }
+
+    fn text(&mut self, precision: Option<usize>, chars: bool, json: bool) -> Option<&[u8]> {
+        let text = unsafe { self.next::<*const u8>(false) };
+        if text.is_null() {
+            return None;
+        }
+        let Some(mut remaining) = precision else {
+            return unsafe { c_bytes(text.cast()) };
+        };
+        // A precision-limited input need not contain a terminator.
+        let mut len = 0;
+        while remaining != 0 {
+            let byte = unsafe { text.add(len).read() };
+            if byte == 0 {
+                break;
+            }
+            len += 1;
+            if !chars || !json || byte & 0xc0 != 0x80 {
+                remaining -= 1;
+            }
+            if chars && (json && remaining == 0 || !json && byte >= 0xc0) {
+                while unsafe { text.add(len).read() } & 0xc0 == 0x80 {
+                    len += 1;
+                }
+            }
+        }
+        Some(unsafe { slice::from_raw_parts(text, len) })
+    }
+
+    fn owned_text(&mut self) -> DbResult<Option<FormattedString>> {
+        let text = unsafe { self.next::<*mut c_void>(false) };
+        if text.is_null() {
+            return Ok(None);
+        }
+        let allocation = take_allocation(text)
+            .ok_or_else(|| DbError::new(ResultCode::MISUSE, "%z requires a SQLite allocation"))?;
+        FormattedString::from_terminated_allocation(allocation).map(Some)
+    }
+
+    fn set_count(&mut self, count: i32) {
+        unsafe { self.next::<*mut c_int>(false).write(count) };
+    }
+}
+
+macro_rules! variadic {
+    ($name:ident ($($arg:ident: $ty:ty),+) -> $ret:ty, $target:ident, $fixed:literal, $reg:literal) => {
+        #[unsafe(naked)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
+            #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+            naked_asm!(concat!("mov ", $reg, ", sp"), "b {target}", target = sym $target);
+
+            #[cfg(all(unix, target_arch = "x86_64"))]
+            naked_asm!(
+                "sub rsp, 200",
+                "mov [rsp], rdi", "mov [rsp+8], rsi", "mov [rsp+16], rdx",
+                "mov [rsp+24], rcx", "mov [rsp+32], r8", "mov [rsp+40], r9",
+                "movaps [rsp+48], xmm0", "movaps [rsp+64], xmm1",
+                "movaps [rsp+80], xmm2", "movaps [rsp+96], xmm3",
+                "movaps [rsp+112], xmm4", "movaps [rsp+128], xmm5",
+                "movaps [rsp+144], xmm6", "movaps [rsp+160], xmm7",
+                "mov dword ptr [rsp+176], {gp}", "mov dword ptr [rsp+180], 48",
+                "lea rax, [rsp+208]", "mov [rsp+184], rax", "mov [rsp+192], rsp",
+                concat!("lea ", $reg, ", [rsp+176]"),
+                "call {target}", "add rsp, 200", "ret",
+                gp = const $fixed * 8, target = sym $target,
+            );
+
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            naked_asm!(
+                "sub sp, sp, #240", "str x30, [sp, #224]",
+                "stp q0, q1, [sp]", "stp q2, q3, [sp, #32]",
+                "stp q4, q5, [sp, #64]", "stp q6, q7, [sp, #96]",
+                "stp x0, x1, [sp, #128]", "stp x2, x3, [sp, #144]",
+                "stp x4, x5, [sp, #160]", "stp x6, x7, [sp, #176]",
+                "add x9, sp, #240", "add x10, sp, #192", "add x11, sp, #128",
+                "stp x9, x10, [sp, #192]", "str x11, [sp, #208]",
+                "mov w9, #{gp}", "mov w10, #-128", "stp w9, w10, [sp, #216]",
+                concat!("add ", $reg, ", sp, #192"),
+                "bl {target}", "ldr x30, [sp, #224]", "add sp, sp, #240", "ret",
+                gp = const ($fixed * 8 - 64i32), target = sym $target,
+            );
+        }
+    };
+}
+
+// Named C arguments here are all in general-purpose registers.
+macro_rules! export_variadic {
+    ($name:ident ($($arg:ident: $ty:ty),+) -> $ret:ty, $target:ident, $fixed:literal, $arm:literal, $x86:literal) => {
+        #[cfg(target_arch = "aarch64")]
+        variadic!($name($($arg: $ty),+) -> $ret, $target, $fixed, $arm);
+        #[cfg(target_arch = "x86_64")]
+        variadic!($name($($arg: $ty),+) -> $ret, $target, $fixed, $x86);
+    };
+}
+
+export_variadic!(
+    sqlite3_mprintf(format: *const c_char) -> *mut c_char,
+    mprintf,
+    1,
+    "x1",
+    "rsi"
+);
+export_variadic!(
+    sqlite3_snprintf(size: c_int, out: *mut c_char, format: *const c_char) -> *mut c_char,
+    snprintf,
+    3,
+    "x3",
+    "rcx"
+);
+export_variadic!(
+    sqlite3_db_config(db: *mut sqlite3, op: c_int) -> c_int,
+    db_config,
+    2,
+    "x2",
+    "rdx"
+);
+export_variadic!(
+    sqlite3_test_control(op: c_int) -> c_int,
+    test_control,
+    1,
+    "x1",
+    "rsi"
+);
+
+unsafe extern "C" fn mprintf(format: *const c_char, list: *mut RawVaList) -> *mut c_char {
+    let Some(format) = (unsafe { c_bytes(format) }) else {
+        return ptr::null_mut();
+    };
+    match printf::vmprintf_native(format, &mut unsafe { Arguments::new(list) }) {
+        Ok(text) => {
+            register_allocation(text.into_allocation().expect("mprintf heap result")).cast()
+        }
+        Err(error) => {
+            log(error.code, error.message_bytes());
+            ptr::null_mut()
+        }
+    }
+}
+
+unsafe extern "C" fn snprintf(
+    size: c_int,
+    out: *mut c_char,
+    format: *const c_char,
+    list: *mut RawVaList,
+) -> *mut c_char {
+    if size > 0 && !out.is_null() {
+        let buffer = unsafe { slice::from_raw_parts_mut(out.cast(), size as usize) };
+        let format = unsafe { c_bytes(format) }.unwrap_or_default();
+        if let Err(error) =
+            printf::vsnprintf_native(buffer, format, &mut unsafe { Arguments::new(list) })
+        {
+            log(error.code, error.message_bytes());
+        }
+    }
+    out
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_vmprintf(format: *const c_char, args: VaList) -> *mut c_char {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let args = &mut { args };
+    unsafe { mprintf(format, args) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_vsnprintf(
+    size: c_int,
+    out: *mut c_char,
+    format: *const c_char,
+    args: VaList,
+) -> *mut c_char {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let args = &mut { args };
+    unsafe { snprintf(size, out, format, args) }
+}
+
+struct Lookaside {
+    data: *mut u8,
+    remaining: usize,
+}
+
+// These ranges are disjoint exclusive leases; the C caller keeps the backing
+// memory valid until SQLite replaces the lookaside pool or closes the handle.
+unsafe impl Send for Lookaside {}
+unsafe impl Sync for Lookaside {}
+
+impl AsRef<[u8]> for Lookaside {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.data, self.remaining) }
+    }
+}
+
+impl AsMut<[u8]> for Lookaside {
+    fn as_mut(&mut self) -> &mut [u8] {
+        unsafe { slice::from_raw_parts_mut(self.data, self.remaining) }
+    }
+}
+
+impl LookasideBacking for Lookaside {
+    fn available(&self) -> usize {
+        self.remaining
+    }
+
+    fn take_slot(&mut self, size: usize) -> DbResult<Box<dyn LookasideBuffer>> {
+        if size > self.remaining {
+            return Err(DbError::new(ResultCode::MISUSE, "short lookaside buffer"));
+        }
+        let data = self.data;
+        self.data = unsafe { data.add(size) };
+        self.remaining -= size;
+        Ok(Box::new(Self {
+            data,
+            remaining: size,
+        }))
+    }
+}
+
+unsafe extern "C" fn db_config(db: *mut sqlite3, op: c_int, list: *mut RawVaList) -> c_int {
+    let Some(db) = (unsafe { Handle::get(db) }) else {
+        return misuse("db_config requires a connection");
+    };
+    let mut args = unsafe { Arguments::new(list) };
+    let mut state = db.lock();
+    let conn = state.runtime.connection_mut();
+    code(match op {
+        SQLITE_DBCONFIG_MAINDBNAME => {
+            let Some(name) = (unsafe { c_bytes(args.next(false)) }) else {
+                return misuse("db_config requires a main database name");
+            };
+            main::sqlite3_db_config(conn, main::DbConfig::MainDbName(name))
+        }
+        SQLITE_DBCONFIG_LOOKASIDE => {
+            let data = unsafe { args.next::<*mut u8>(false) };
+            let size: c_int = unsafe { args.next(false) };
+            let count: c_int = unsafe { args.next(false) };
+            let mut backing = Lookaside {
+                data,
+                remaining: size.max(0) as usize * count.max(0) as usize,
+            };
+            main::sqlite3_db_config(
+                conn,
+                main::DbConfig::Lookaside {
+                    backing: (!data.is_null()).then_some(&mut backing as &mut dyn LookasideBacking),
+                    size,
+                    count,
+                },
+            )
+        }
+        SQLITE_DBCONFIG_ENABLE_FKEY..=SQLITE_DBCONFIG_ENABLE_COMMENTS => {
+            let on = unsafe { args.next(false) };
+            let result = unsafe { args.next::<*mut c_int>(false).as_mut() };
+            main::sqlite3_db_config(conn, main::DbConfig::Flag { op, on, result })
+        }
+        SQLITE_DBCONFIG_FP_DIGITS => Ok(()), // Upstream deliberately ignores this option.
+        _ => Err(DbError::new(
+            ResultCode::ERROR,
+            "unsupported database configuration option",
+        )),
+    })
+}
+
+unsafe extern "C" fn test_control(op: c_int, list: *mut RawVaList) -> c_int {
+    let mut args = unsafe { Arguments::new(list) };
+    let control = match op {
+        SQLITE_TESTCTRL_PRNG_SAVE => TestControl::PrngSave,
+        SQLITE_TESTCTRL_PRNG_RESTORE => TestControl::PrngRestore,
+        SQLITE_TESTCTRL_PENDING_BYTE => TestControl::PendingByte(unsafe { args.next(false) }),
+        SQLITE_TESTCTRL_BYTEORDER => TestControl::ByteOrder,
+        SQLITE_TESTCTRL_ISINIT => TestControl::IsInitialized,
+        SQLITE_TESTCTRL_NEVER_CORRUPT => {
+            TestControl::NeverCorrupt(unsafe { args.next::<c_int>(false) } != 0)
+        }
+        SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS => {
+            TestControl::ExtraSchemaChecks(unsafe { args.next::<c_int>(false) } != 0)
+        }
+        SQLITE_TESTCTRL_ONCE_RESET_THRESHOLD => {
+            TestControl::OnceResetThreshold(unsafe { args.next(false) })
+        }
+        _ if (SQLITE_TESTCTRL_FIRST..=SQLITE_TESTCTRL_LAST).contains(&op) => {
+            log(
+                ResultCode::ERROR,
+                b"unsupported sqlite3_test_control option",
+            );
+            return SQLITE_ERROR;
+        }
+        _ => TestControl::Unknown,
+    };
+    part_02::sqlite3_test_control(control).unwrap_or_else(|error| error.code.0)
+}

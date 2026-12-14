@@ -39,6 +39,17 @@ pub trait SqlPrintfValues {
     fn text<'a>(&self, value: &'a Value) -> DbResult<Option<Cow<'a, [u8]>>>;
 }
 
+/// Pull promoted C arguments as the formatter consumes them. The ABI adapter
+/// owns the argument cursor and any foreign pointers; core never reads them.
+pub trait NativePrintfArguments {
+    fn integer(&mut self, wide: bool) -> i64;
+    fn pointer(&mut self) -> usize;
+    fn real(&mut self) -> f64;
+    fn text(&mut self, precision: Option<usize>, chars: bool, json: bool) -> Option<&[u8]>;
+    fn owned_text(&mut self) -> DbResult<Option<FormattedString>>;
+    fn set_count(&mut self, count: i32);
+}
+
 pub enum FormatArguments<'a, 'b> {
     Native(&'a [PrintfArg<'b>]),
     Sql(&'a mut PrintfArguments<'b>, &'a dyn SqlPrintfValues),
@@ -192,6 +203,25 @@ impl FormattedString {
 
     pub(crate) fn into_storage(self) -> StringStorage {
         self.storage
+    }
+
+    pub fn from_terminated_allocation(allocation: Allocation) -> DbResult<Self> {
+        let len = allocation
+            .as_ref()
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(bad_argument)?;
+        Ok(Self {
+            storage: StringStorage::Allocated(allocation),
+            len,
+        })
+    }
+
+    pub fn into_allocation(self) -> Option<Allocation> {
+        match self.storage {
+            StringStorage::Allocated(allocation) => Some(allocation),
+            StringStorage::Base(_) => None,
+        }
     }
 
     fn storage(&self) -> &[u8] {
@@ -647,6 +677,7 @@ fn text_prefix(bytes: &[u8], precision: Option<usize>, chars: bool) -> &[u8] {
 
 enum Arguments<'a, 'b> {
     Native(std::slice::Iter<'a, PrintfArg<'b>>),
+    Foreign(&'a mut dyn NativePrintfArguments),
     Sql(&'a mut PrintfArguments<'b>, &'a dyn SqlPrintfValues),
     Callback(std::slice::Iter<'a, FunctionValue<'b>>),
 }
@@ -675,11 +706,17 @@ impl<'a, 'b> Arguments<'a, 'b> {
     }
 
     fn is_sql(&self) -> bool {
-        !matches!(self, Self::Native(_))
+        matches!(self, Self::Sql(..) | Self::Callback(_))
     }
 
     fn integer(&mut self) -> DbResult<i64> {
+        self.integer_field(false, false)
+    }
+
+    fn integer_field(&mut self, wide: bool, pointer: bool) -> DbResult<i64> {
         match self {
+            Self::Foreign(args) if pointer => Ok(args.pointer() as i64),
+            Self::Foreign(args) => Ok(args.integer(wide)),
             Self::Sql(args, ops) => Self::sql_arg(args).map_or(Ok(0), |v| ops.integer(v)),
             Self::Callback(args) => Ok(args.next().map_or(0, |v| v.int_value())),
             Self::Native(_) => match self.native()? {
@@ -692,6 +729,7 @@ impl<'a, 'b> Arguments<'a, 'b> {
 
     fn real(&mut self) -> DbResult<f64> {
         match self {
+            Self::Foreign(args) => Ok(args.real()),
             Self::Sql(args, ops) => Self::sql_arg(args).map_or(Ok(0.0), |v| ops.real(v)),
             Self::Callback(args) => args.next().map_or(Ok(0.0), |v| v.copy_cell()?.real_value()),
             Self::Native(_) => match self.native()? {
@@ -701,8 +739,11 @@ impl<'a, 'b> Arguments<'a, 'b> {
         }
     }
 
-    fn text(&mut self) -> DbResult<Option<Cow<'b, [u8]>>> {
+    fn text(&mut self, field: &Field) -> DbResult<Option<Cow<'_, [u8]>>> {
         match self {
+            Self::Foreign(args) => Ok(args
+                .text(field.precision, field.chars, matches!(field.code, b'j' | b'J'))
+                .map(Cow::Borrowed)),
             Self::Sql(args, ops) => Self::sql_arg(args).map_or(Ok(None), |v| ops.text(v)),
             Self::Callback(args) => args.next().map_or(Ok(None), |v| v.printf_text()),
             Self::Native(_) => match self.native()? {
@@ -920,7 +961,7 @@ fn character(
 ) -> DbResult<()> {
     let mut buf = [0; 4];
     let len = if args.is_sql() {
-        match args.text()? {
+        match args.text(&field)? {
             Some(s) if !s.is_empty() => {
                 let mut len = 1;
                 if s[0] >= 0xc0 {
@@ -1393,10 +1434,13 @@ fn owned_text(
     field: &Field,
     args: &mut Arguments<'_, '_>,
 ) -> DbResult<()> {
-    let bytes = match args.native()? {
-        PrintfArg::OwnedText(text) => text.take(),
-        PrintfArg::Text(None) => None,
-        _ => return Err(bad_argument()),
+    let bytes = match args {
+        Arguments::Foreign(args) => args.owned_text()?,
+        _ => match args.native()? {
+            PrintfArg::OwnedText(text) => text.take(),
+            PrintfArg::Text(None) => None,
+            _ => return Err(bad_argument()),
+        },
     };
     if let Some(mut bytes) = bytes {
         if out.len() == 0
@@ -1455,13 +1499,16 @@ fn render(
         let field = parse_field(format, &mut at, &mut args)?;
         match field.code {
             b'd' | b'i' | b'u' | b'x' | b'X' | b'p' | b'o' | b'r' => {
-                integer(out, field, args.integer()?, args.is_sql())?;
+                let value = args.integer_field(field.long, field.code == b'p')?;
+                integer(out, field, value, args.is_sql())?;
             }
             b'f' | b'e' | b'E' | b'g' | b'G' => floating(out, &field, args.real()?, context)?,
             b'c' => character(out, field, &mut args)?,
             b'%' => padded(out, &field, b"%", false),
             b'n' => {
-                if !args.is_sql() {
+                if let Arguments::Foreign(args) = &mut args {
+                    args.set_count(out.len() as i32);
+                } else if !args.is_sql() {
                     let PrintfArg::Count(count) = args.native()? else {
                         return Err(bad_argument());
                     };
@@ -1471,7 +1518,7 @@ fn render(
             }
             b'z' if !args.is_sql() => owned_text(out, &field, &mut args)?,
             b's' | b'z' => {
-                let text = args.text()?;
+                let text = args.text(&field)?;
                 let text = text_prefix(
                     text.as_deref().unwrap_or_default(),
                     field.precision,
@@ -1479,8 +1526,8 @@ fn render(
                 );
                 padded(out, &field, text, field.chars);
             }
-            b'q' | b'Q' | b'w' => sql_quote(out, &field, args.text()?.as_deref())?,
-            b'j' | b'J' => json_quote(out, &field, args.text()?.as_deref()),
+            b'q' | b'Q' | b'w' => sql_quote(out, &field, args.text(&field)?.as_deref())?,
+            b'j' | b'J' => json_quote(out, &field, args.text(&field)?.as_deref()),
             b'T' | b'S' if out.acc.printf_flags() & SQLITE_PRINTF_INTERNAL == 0 => break,
             b'T' if field.alternate => {
                 let PrintfArg::Expr(expr) = args.native()? else {
@@ -1609,7 +1656,7 @@ fn mprintf(
     mut acc: StrAccum<impl AccumulatorAllocator>,
     memory: Option<&ConnectionMemory>,
     format: &[u8],
-    args: &[PrintfArg<'_>],
+    args: Arguments<'_, '_>,
     context: &mut PrintfContext<'_>,
 ) -> DbResult<FormattedString> {
     let mut base = [0; SQLITE_PRINT_BUF_SIZE];
@@ -1617,7 +1664,7 @@ fn mprintf(
         memory,
         ..Output::with_base(&mut acc, &mut base)
     };
-    let result = render_checked(&mut out, format, Arguments::Native(args.iter()), context)
+    let result = render_checked(&mut out, format, args, context)
         .and_then(|()| {
             if out.base.is_some() {
                 out.materialize().inspect_err(|_| {
@@ -1650,7 +1697,7 @@ pub fn sqlite3_vmprintf(
         StrAccum::new(SQLITE_MAX_LENGTH as u32, 0),
         None,
         format,
-        args,
+        Arguments::Native(args.iter()),
         context,
     )
 }
@@ -1680,7 +1727,7 @@ pub fn sqlite3_vmprintf_internal(
         sqlite3_str_accum_init_with_allocator(None, maximum, SQLITE_PRINTF_INTERNAL, allocator),
         None,
         format,
-        args,
+        Arguments::Native(args.iter()),
         &mut diagnostics,
     )
 }
@@ -1698,7 +1745,7 @@ pub fn sqlite3_vmprintf_for_connection(
         StrAccum::new(maximum, SQLITE_PRINTF_INTERNAL),
         Some(memory),
         format,
-        args,
+        Arguments::Native(args.iter()),
         context,
     )
 }
@@ -1718,17 +1765,45 @@ pub fn sqlite3_vsnprintf(
     args: &[PrintfArg<'_>],
     context: &mut PrintfContext<'_>,
 ) -> DbResult<usize> {
+    snprintf(buffer, format, Arguments::Native(args.iter()), context)
+}
+
+fn snprintf(
+    buffer: &mut [u8],
+    format: &[u8],
+    args: Arguments<'_, '_>,
+    context: &mut PrintfContext<'_>,
+) -> DbResult<usize> {
     if buffer.is_empty() {
         return Ok(0);
     }
     let mut acc = StrAccum::new(0, 0);
     let mut out = Output::with_base(&mut acc, buffer);
-    let result = render_checked(&mut out, format, Arguments::Native(args.iter()), context);
+    let result = render_checked(&mut out, format, args, context);
     out.terminate();
     match result {
         Err(error) if error.code != ResultCode::TOOBIG => Err(error),
         _ => Ok(out.len()),
     }
+}
+
+pub fn vmprintf_native(format: &[u8], args: &mut dyn NativePrintfArguments) -> DbResult<FormattedString> {
+    malloc_init()?;
+    mprintf(
+        StrAccum::new(SQLITE_MAX_LENGTH as u32, 0),
+        None,
+        format,
+        Arguments::Foreign(args),
+        &mut PrintfContext::default(),
+    )
+}
+
+pub fn vsnprintf_native(
+    buffer: &mut [u8],
+    format: &[u8],
+    args: &mut dyn NativePrintfArguments,
+) -> DbResult<usize> {
+    snprintf(buffer, format, Arguments::Foreign(args), &mut PrintfContext::default())
 }
 
 pub fn sqlite3_snprintf(

@@ -1612,6 +1612,10 @@ mod tests {
                     opcode: TEST_FCNTL_CALLBACK,
                     argument,
                 } => argument.downcast_mut::<TestFileControl>().unwrap()(),
+                FileControl::Custom {
+                    opcode: crate::memdb::IMAGE_TRANSFER,
+                    ..
+                } => Err(DbError::new(ResultCode::IOERR, "unexpected private memdb file control")),
                 _ => Err(DbError::new(
                     ResultCode::NOTFOUND,
                     "test unhandled file control",
@@ -1724,6 +1728,27 @@ mod tests {
 
     fn disk(vfs: Arc<dyn Vfs>) -> PagerAccess {
         open(vfs, Some(&filename(DB)), 0, OpenFlags::READ_WRITE).unwrap()
+    }
+
+    #[test]
+    fn serialization_does_not_send_private_memdb_controls_to_application_vfs() {
+        if !isolated("serialization_does_not_send_private_memdb_controls_to_application_vfs") {
+            return;
+        }
+        use crate::btmutex::BtreeLocks;
+        use crate::btree::transaction;
+        use crate::memdb::{serialize, SerializeMode};
+
+        let (vfs, _) = fixture(Vec::new(), 512);
+        let mut locks = BtreeLocks::default();
+        let mut tree = transaction::open(
+            &mut locks, vfs, Some(&filename(DB)), 0,
+            OpenFlags::READ_WRITE | OpenFlags::MAIN_DB,
+        ).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        let mut size = -1;
+        assert!(serialize(&mut tree, &guard, SerializeMode::Copy, &mut size, None).unwrap().is_none());
+        assert_eq!(size, 0);
     }
 
     fn open_main_journal(pager: &mut PagerAccess) {

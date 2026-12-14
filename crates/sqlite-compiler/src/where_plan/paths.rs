@@ -16,6 +16,7 @@ use syntax::parse::{
 };
 
 use super::terms_stats::{est_log, where_find_term, where_scan_init};
+use crate::expr::ast_affinity::with_expr_collation_name;
 use crate::expr::matching_aggregates::{expr_compare_skip, ExprComparison};
 use crate::spine::CompileContext;
 use crate::wherecode::WhereCodeServices;
@@ -250,12 +251,7 @@ fn match_index_column(
         index.ok_or_else(|| internal("non-rowid sort key has no index"))?,
         position,
     )?;
-    context.with_collations(|parse, collations| {
-        Ok(collations
-            .expr_nn_coll_seq(parse, item)?
-            .name
-            .eq_ignore_ascii_case(collation))
-    })
+    with_expr_collation_name(context, item, |name| Ok(name.eq_ignore_ascii_case(collation)))
 }
 
 struct PathOrder<'a> {
@@ -318,11 +314,13 @@ impl PathOrder<'_> {
                 continue;
             }
             if column >= 0 && term.operator & (WO_EQ | WO_IS) != 0 {
-                if !context.with_collations(|parse, collations| {
-                    let name = collations.expr_nn_coll_seq(parse, &item.expr)?.name;
+                let order_name = with_expr_collation_name(context, &item.expr, |name| {
                     let mut order_name = Vec::new();
                     order_name.try_reserve_exact(name.len())?;
                     order_name.extend_from_slice(name);
+                    Ok(order_name)
+                })?;
+                if !context.with_collations(|parse, collations| {
                     Ok(collations
                         .expr_compare_coll_seq(parse, &term.expr)?
                         .name

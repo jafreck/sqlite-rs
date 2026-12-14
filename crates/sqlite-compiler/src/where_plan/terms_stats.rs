@@ -15,7 +15,7 @@ use core::util::{log_est, log_est_to_int};
 use syntax::parse::{TK_AGG_COLUMN, TK_COLUMN, TK_IN, TK_RAISE, TK_REGISTER, TK_SELECT, TK_VECTOR};
 use vm::{Instruction, Opcode, Operand, ProgramBuilder, P4};
 
-use crate::expr::ast_affinity::{compare_affinity, index_affinity_ok};
+use crate::expr::ast_affinity::{compare_affinity, index_affinity_ok, with_expr_collation_name};
 use crate::expr::emit::ExprEmitter;
 use crate::expr::matching_aggregates::{
     expr_compare_skip, get_temp_range, get_temp_reg, release_temp_range, release_temp_reg,
@@ -585,21 +585,20 @@ fn find_index_col(
             .get(slot)
             .ok_or_else(|| internal("missing DISTINCT index column"))?,
     )?;
-    context.with_collations(|parse, collations| {
-        for (i, item) in list.0.iter().enumerate() {
-            let expr = collations.expr_skip_collate_and_likely(&item.expr);
-            if matches!(opcode(expr), TK_COLUMN | TK_AGG_COLUMN)
-                && column(expr) == Some((cursor, key))
-                && collations
-                    .expr_nn_coll_seq(parse, &item.expr)?
-                    .name
-                    .eq_ignore_ascii_case(name)
-            {
-                return Ok(Some(i));
-            }
+    for (i, item) in list.0.iter().enumerate() {
+        let expr = context.with_collations(|_, collations| {
+            Ok(collations.expr_skip_collate_and_likely(&item.expr))
+        })?;
+        if matches!(opcode(expr), TK_COLUMN | TK_AGG_COLUMN)
+            && column(expr) == Some((cursor, key))
+            && with_expr_collation_name(context, &item.expr, |selected| {
+                Ok(selected.eq_ignore_ascii_case(name))
+            })?
+        {
+            return Ok(Some(i));
         }
-        Ok(None)
-    })
+    }
+    Ok(None)
 }
 
 fn index_column_not_null(table: &PlanningTable, column: IndexedColumn) -> DbResult<bool> {

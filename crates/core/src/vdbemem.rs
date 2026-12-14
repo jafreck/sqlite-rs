@@ -1043,6 +1043,7 @@ impl<'a> Mem<'a> {
         self.blob = false;
         self.zero_tail = None;
         self.subtype = None;
+        self.from_bind = false;
         if matches!(self.cell, Cell::Sql) && self.number.is_none() {
             self.cell = Cell::Null;
         }
@@ -1353,7 +1354,7 @@ impl<'a> Mem<'a> {
 
     pub fn change_encoding(&mut self, encoding: Encoding) -> DbResult<()> {
         if !self.text {
-            if self.encoding != encoding {
+            if self.terminated && self.encoding != encoding && !self.has_terminator(encoding) {
                 self.terminated = false;
             }
             self.encoding = encoding;
@@ -1899,15 +1900,17 @@ impl<'a> Mem<'a> {
             return Ok(None);
         }
         let end = self.len + terminator_len(encoding, self.len);
-        if !self
-            .data()
-            .get(self.len..end)
-            .is_some_and(|tail| tail.iter().all(|&b| b == 0))
-        {
+        if !self.has_terminator(encoding) {
             self.terminated = false;
             self.add_terminator()?;
         }
         Ok(Some(&self.data()[..end]))
+    }
+
+    fn has_terminator(&self, encoding: Encoding) -> bool {
+        self.data()
+            .get(self.len..self.len + terminator_len(encoding, self.len))
+            .is_some_and(|tail| tail.iter().all(|&b| b == 0))
     }
 
     pub fn value_bytes(&mut self, encoding: Encoding) -> DbResult<usize> {
@@ -4401,6 +4404,35 @@ mod tests {
         assert!(heap.status().value(SQLITE_STATUS_MEMORY_USED) >= 34);
         mem.release();
         assert_eq!(heap.status().value(SQLITE_STATUS_MEMORY_USED), 0);
+    }
+
+    #[test]
+    fn relabelled_blob_keeps_a_compatible_static_terminator_without_allocating() {
+        let heap = Heap::new(true);
+        let db = DbMemory::new(heap.clone(), Arc::default());
+        let mut mem = Mem::default().with_memory(db.memory());
+        mem.set_text(Some(ByteSource::Static(b"AB\0\0")), ByteLength::NulTerminated)
+            .unwrap();
+        mem.cast(Affinity::Blob, Encoding::Utf8).unwrap();
+        mem.change_encoding(Encoding::Utf16Le).unwrap();
+        heap.hard_heap_limit(1);
+        assert_eq!(mem.terminated_text(Encoding::Utf16Le).unwrap(), Some(b"AB\0\0".as_slice()));
+        assert!(!db.malloc_failed());
+    }
+
+    #[test]
+    fn numeric_stringification_only_clears_bind_origin_when_reusing_a_buffer() {
+        let bound = Mem::from_bound_value(Value::Integer(42), ValueSettings::default());
+        for reuse in [false, true] {
+            let mut cell = Mem::default();
+            if reuse {
+                cell.set_text(Some(ByteSource::Transient(b"buffer")), ByteLength::Exact(6)).unwrap();
+            }
+            cell.shallow_copy_from(&bound).unwrap();
+            assert!(cell.is_from_bind());
+            assert_eq!(cell.value_text(Encoding::Utf8).unwrap(), Some(b"42".as_slice()));
+            assert_eq!(cell.is_from_bind(), !reuse);
+        }
     }
 
     #[test]

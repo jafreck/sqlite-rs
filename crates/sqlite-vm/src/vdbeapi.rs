@@ -190,7 +190,7 @@ impl Statement {
         } else {
             result
         };
-        if !never_executed && (was_run || result.is_err()) {
+        if api_oom || (!never_executed && (was_run || result.is_err())) {
             if let Some(code) = wal_error
                 .filter(|code| !api_oom && result.as_ref().is_err_and(|error| error.code == *code))
             {
@@ -2111,6 +2111,7 @@ mod tests {
 
     struct TestHost {
         interrupt: InterruptFlag,
+        memory: Option<core::malloc::DbMemory>,
         depth: usize,
         clock: i64,
         events: Vec<&'static str>,
@@ -2133,6 +2134,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 interrupt: InterruptFlag::default(),
+                memory: None,
                 depth: 0,
                 clock: 10,
                 events: Vec::new(),
@@ -2156,6 +2158,9 @@ mod tests {
     impl VmHost for TestHost {
         fn interrupt_flag(&self) -> &InterruptFlag {
             &self.interrupt
+        }
+        fn connection_memory(&self) -> Option<core::malloc::ConnectionMemory> {
+            self.memory.as_ref().map(core::malloc::DbMemory::memory)
         }
         fn progress_hook(&mut self) -> Option<crate::vdbe::ProgressHook<'_>> {
             Some((std::num::NonZeroU32::MIN, self.progress.as_mut()?))
@@ -2222,7 +2227,7 @@ mod tests {
 
     impl StatementHost for TestHost {
         fn set_api_result(&mut self, code: ResultCode, error: Option<&DbError>) {
-            self.api_code = code;
+            self.api_code = self.memory.as_mut().map_or(code, |db| db.allocator().api_exit(code));
             self.api_message = error.map(|error| error.message_bytes().to_vec());
         }
         fn set_api_code(&mut self, code: ResultCode) {
@@ -2440,6 +2445,29 @@ mod tests {
         assert_eq!(error_code(stmt.step(&mut host)), ResultCode::ERROR);
         stmt.bind_int(&mut host, 1, 42).unwrap();
         assert_eq!(error_code(stmt.finalize(&mut host)), ResultCode::SCHEMA);
+    }
+
+    #[test]
+    fn legacy_preexecution_reset_and_finalize_publish_sticky_oom() {
+        for finalize in [false, true] {
+            let mut host = TestHost {
+                api_code: ResultCode::AUTH,
+                memory: Some(core::malloc::DbMemory::new(
+                    core::malloc::Heap::new(true),
+                    Arc::default(),
+                )),
+                ..Default::default()
+            };
+            let mut stmt = statement(&host, false);
+            stmt.expiration = StatementExpiration::BeforeRestart;
+            assert_eq!(error_code(stmt.step(&mut host)), ResultCode::ERROR);
+            assert_eq!(host.api_code, ResultCode::AUTH);
+            host.connection_memory().unwrap().oom_fault();
+            let result = if finalize { stmt.finalize(&mut host) } else { stmt.reset(&mut host) };
+            assert_eq!(error_code(result), ResultCode::NOMEM);
+            assert_eq!(host.api_code, ResultCode::NOMEM);
+            assert!(!host.connection_memory().unwrap().malloc_failed());
+        }
     }
 
     #[test]

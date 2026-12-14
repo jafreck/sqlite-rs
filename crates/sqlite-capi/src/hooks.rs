@@ -1,12 +1,24 @@
 use crate::connection::Handle;
 use crate::library::{c_bytes, code, misuse, terminated, CallbackArg};
-use crate::sqlite3::{sqlite3, DestructorCallback, SQLITE_DELETE, SQLITE_INSERT, SQLITE_UPDATE};
-use crate::sqlite3ext::{Authorizer, BusyHandler, Compare, Profile, Progress, Trace, UpdateHook};
-use core::sqliteint::{
-    AuthorizerDecision, AuthorizerRequest, ChangeOp, CollationComparator, ResultCode, UpdateEvent,
+use crate::sqlite3::{
+    sqlite3, DestructorCallback, SQLITE_DELETE, SQLITE_INSERT, SQLITE_TRACE_CLOSE,
+    SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW, SQLITE_TRACE_STMT, SQLITE_UPDATE,
 };
-use engine::main::part_01 as main;
-use std::ffi::{c_char, c_int, c_void};
+use crate::sqlite3ext::{
+    Authorizer, BusyHandler, CollationNeeded, Compare, Profile, Progress, Trace, TraceV2, UpdateHook,
+    WalHook,
+};
+use crate::statement::traced_statement;
+use core::sqliteint::{
+    AuthorizerDecision, AuthorizerRequest, ChangeOp, CollationComparator, DbError, Encoding,
+    ResultCode, TraceEvent, TraceHook, UpdateEvent,
+};
+use engine::main::{
+    part_01 as main,
+    part_02::{self, CollationFactory, CollationRegistration},
+};
+use std::cell::Cell;
+use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::ptr;
 use std::sync::Arc;
 
@@ -17,6 +29,7 @@ pub(super) struct HookArgs {
     update: Option<CallbackArg>,
     trace: Option<CallbackArg>,
     profile: Option<CallbackArg>,
+    wal: Option<CallbackArg>,
 }
 
 #[unsafe(no_mangle)]
@@ -177,6 +190,95 @@ pub unsafe extern "C" fn sqlite3_trace(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_trace_v2(
+    db: *mut sqlite3,
+    mask: c_uint,
+    callback: TraceV2,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        return misuse("trace_v2 requires a connection");
+    };
+    let db = CallbackArg(db.cast());
+    let arg = CallbackArg(arg);
+    let mut state = handle.lock();
+    main::sqlite3_trace_v2(
+        state.runtime.connection_mut(),
+        mask & (SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE | SQLITE_TRACE_ROW | SQLITE_TRACE_CLOSE)
+            as c_uint,
+        callback.map(|callback| {
+            Arc::new(move |event: TraceEvent<'_>| {
+                let db = db.get();
+                let call = |kind: c_int, subject: *mut c_void, data| {
+                    if !subject.is_null() {
+                        unsafe { callback(kind as c_uint, arg.get(), subject, data) };
+                    }
+                };
+                match event {
+                    TraceEvent::Statement { id, text } => {
+                        with_sql_string(text, |text| {
+                            call(
+                                SQLITE_TRACE_STMT,
+                                traced_statement(db.cast(), id),
+                                text.cast_mut().cast(),
+                            );
+                        });
+                    }
+                    TraceEvent::Profile { id, mut elapsed_ns } => call(
+                        SQLITE_TRACE_PROFILE,
+                        traced_statement(db.cast(), id),
+                        ptr::from_mut(&mut elapsed_ns).cast(),
+                    ),
+                    TraceEvent::Row(id) => call(
+                        SQLITE_TRACE_ROW,
+                        traced_statement(db.cast(), id),
+                        ptr::null_mut(),
+                    ),
+                    TraceEvent::Close(_) => call(SQLITE_TRACE_CLOSE, db, ptr::null_mut()),
+                }
+            }) as TraceHook
+        }),
+    );
+    state.hooks.trace = Some(arg);
+    ResultCode::OK.0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_wal_hook(
+    db: *mut sqlite3,
+    callback: WalHook,
+    arg: *mut c_void,
+) -> *mut c_void {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        misuse("wal_hook requires a connection");
+        return ptr::null_mut();
+    };
+    let db = CallbackArg(db.cast());
+    let arg = CallbackArg(arg);
+    let mut state = handle.lock();
+    let old = main::sqlite3_wal_hook(
+        state.runtime.connection_mut(),
+        callback.map(|callback| {
+            Arc::new(move |_, schema: &[u8], frames| {
+                let schema = terminated(schema)?;
+                let rc =
+                    unsafe { callback(arg.get(), db.get().cast(), schema.as_ptr().cast(), frames) };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(DbError::new(ResultCode(rc), main::sqlite3_errstr(ResultCode(rc))))
+                }
+            }) as core::sqliteint::WalHook
+        }),
+    );
+    let old_arg = replace_arg(&mut state.hooks.wal, arg);
+    match old {
+        Some(main::WalRegistration::Auto(frames)) => ptr::without_provenance_mut(frames as usize),
+        _ => old_arg,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_profile(
     db: *mut sqlite3,
     callback: Profile,
@@ -238,25 +340,73 @@ pub unsafe extern "C" fn sqlite3_create_collation(
     arg: *mut c_void,
     compare: Compare,
 ) -> c_int {
-    let (Some(db), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
+    let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
         return misuse("create_collation requires a connection and name");
     };
     let arg = CallbackArg(arg);
-    main::sqlite3_create_collation(
-        db.lock().runtime.connection_mut(),
-        name,
-        encoding,
-        compare.map(|compare| {
-            Box::new(move |a: &[u8], b: &[u8]| unsafe {
-                compare(
-                    arg.get(),
-                    a.len() as c_int,
-                    a.as_ptr().cast(),
-                    b.len() as c_int,
-                    b.as_ptr().cast(),
-                )
-                .cmp(&0)
-            }) as Box<CollationComparator>
+    let compare = compare.map(|compare| {
+        Box::new(move |a: &[u8], b: &[u8]| unsafe {
+            compare(
+                arg.get(),
+                a.len() as c_int,
+                a.as_ptr().cast(),
+                b.len() as c_int,
+                b.as_ptr().cast(),
+            )
+            .cmp(&0)
+        }) as Box<CollationComparator>
+    });
+    if let Some((_, port)) = COLLATION_SCOPE.get().filter(|(owner, _)| *owner == db) {
+        // The callback runs synchronously while the engine lends this port.
+        // No connection-state mutex may be reacquired through this path.
+        return code(
+            main::collation_sequence(name, encoding as u8, compare, None).and_then(|sequence| {
+                let _scope = CollationScope(COLLATION_SCOPE.replace(None));
+                let registration = unsafe { &mut *port.cast::<&mut dyn CollationRegistration>() };
+                registration.register(sequence)
+            }),
+        );
+    }
+    main::sqlite3_create_collation(handle.lock().runtime.connection_mut(), name, encoding, compare).0
+}
+
+type CollationScopeState = Option<(*mut sqlite3, *mut c_void)>;
+thread_local! {
+    static COLLATION_SCOPE: Cell<CollationScopeState> = const { Cell::new(None) };
+}
+
+struct CollationScope(CollationScopeState);
+impl Drop for CollationScope {
+    fn drop(&mut self) {
+        COLLATION_SCOPE.set(self.0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_collation_needed(
+    db: *mut sqlite3,
+    arg: *mut c_void,
+    callback: CollationNeeded,
+) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        return misuse("collation_needed requires a connection");
+    };
+    let db = CallbackArg(db.cast());
+    let arg = CallbackArg(arg);
+    let state = handle.lock();
+    part_02::sqlite3_collation_needed(
+        &state.runtime.connection().collations.needed,
+        callback.map(|callback| {
+            Arc::new(
+                move |mut port: &mut dyn CollationRegistration, encoding: Encoding, name: &[u8]| {
+                    let db = db.get().cast();
+                    let port = ptr::from_mut(&mut port).cast();
+                    let _scope = CollationScope(COLLATION_SCOPE.replace(Some((db, port))));
+                    with_sql_string(name, |name| unsafe {
+                        callback(arg.get(), db, encoding as c_int, name)
+                    });
+                },
+            ) as CollationFactory
         }),
     )
     .0

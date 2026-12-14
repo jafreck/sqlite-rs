@@ -240,9 +240,13 @@ pub extern "C" fn sqlite3_malloc64(size: u64) -> *mut c_void {
     if main::sqlite3_initialize().is_err() {
         return ptr::null_mut();
     }
-    let Ok(Some(mut allocation)) = malloc::sqlite3_malloc64(size) else {
+    let Ok(Some(allocation)) = malloc::sqlite3_malloc64(size) else {
         return ptr::null_mut();
     };
+    register_allocation(allocation)
+}
+
+pub(super) fn register_allocation(mut allocation: Allocation) -> *mut c_void {
     let data = allocation.as_mut().as_mut_ptr();
     // The Unix default allocator returns malloc-aligned memory. Do not
     // expose a buffer from a Rust allocator that does not meet the C ABI.
@@ -258,13 +262,17 @@ pub extern "C" fn sqlite3_malloc64(size: u64) -> *mut c_void {
     data.cast()
 }
 
+pub(super) fn take_allocation(data: *mut c_void) -> Option<Allocation> {
+    ALLOCATIONS
+        .lock()
+        .expect("C allocation registry")
+        .remove(&data.addr())
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_free(data: *mut c_void) {
     if !data.is_null() {
-        let allocation = ALLOCATIONS
-            .lock()
-            .expect("C allocation registry")
-            .remove(&data.addr());
+        let allocation = take_allocation(data);
         if allocation.is_none() {
             misuse("sqlite3_free requires a SQLite allocation");
         }

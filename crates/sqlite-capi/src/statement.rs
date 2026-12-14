@@ -1,16 +1,17 @@
 //! C statement handles retain their native connection through finalization.
 
 use super::connection::Handle;
-use super::library::{c_bytes, code, misuse, CallbackArg};
+use super::library::{c_bytes, code, misuse, terminated, CallbackArg};
 use super::sqlite3::{
     sqlite3, sqlite3_destructor_type, sqlite3_stmt, Destructor, SQLITE_DONE, SQLITE_NULL,
     SQLITE_OK, SQLITE_ROW, SQLITE_UTF16, SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_UTF8,
     SQLITE_UTF8_ZT,
 };
-use core::sqliteint::{DbError, Encoding, FuncDestructor, ResultCode, StatementId, StepOutcome};
+use core::sqliteint::{DbError, DbResult, Encoding, FuncDestructor, ResultCode, StatementId, StepOutcome};
 use core::vdbemem::{ByteLength, ByteSource};
 use engine::main::part_01::sqlite3_set_errmsg;
 use engine::ConnectionRuntime;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void, CStr};
 use std::ptr;
@@ -19,9 +20,10 @@ use std::sync::{Arc, Mutex};
 use vm::vdbeapi::{InputBytes, Statement, TextEncoding};
 use vm::vdbeint::ColumnNameSlot;
 
-struct HandleStmt {
+pub(super) struct HandleStmt {
     db: Arc<Handle>,
     id: StatementId,
+    sql: Option<Vec<u8>>,
     strings: Mutex<StatementStrings>,
 }
 
@@ -29,7 +31,18 @@ struct HandleStmt {
 enum StringKey {
     Column(c_int),
     Parameter(c_int),
-    Sql,
+}
+
+thread_local! {
+    static TRACED: Cell<*const HandleStmt> = const { Cell::new(ptr::null()) };
+}
+
+pub(super) fn traced_statement(db: *mut sqlite3, id: StatementId) -> *mut c_void {
+    let stmt = TRACED.get();
+    // The guard below keeps the pointer scoped to a live statement on this thread.
+    unsafe { stmt.as_ref() }
+        .filter(|stmt| stmt.id == id && Arc::as_ptr(&stmt.db).cast_mut().cast() == db)
+        .map_or(ptr::null_mut(), |stmt| ptr::from_ref(stmt).cast_mut().cast())
 }
 
 #[derive(Default)]
@@ -39,6 +52,22 @@ struct StatementStrings {
 }
 
 impl HandleStmt {
+    pub(super) fn new(db: Arc<Handle>, id: StatementId, runtime: &ConnectionRuntime) -> DbResult<Self> {
+        let sql = runtime.statement(id)?.sql().map(terminated).transpose()?;
+        Ok(Self { db, id, sql, strings: Mutex::default() })
+    }
+
+    pub(super) fn with_trace<T>(&self, run: impl FnOnce() -> T) -> T {
+        struct Restore(*const HandleStmt);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TRACED.set(self.0);
+            }
+        }
+        let _restore = Restore(TRACED.replace(self));
+        run()
+    }
+
     /// A non-null pointer must be a live C statement allocated by prepare.
     unsafe fn get<'a>(stmt: *mut sqlite3_stmt) -> Option<&'a Self> {
         unsafe { stmt.cast::<Self>().as_ref() }
@@ -63,7 +92,6 @@ impl HandleStmt {
         let data = match key {
             StringKey::Column(index) => statement.column_name(index, ColumnNameSlot::Name),
             StringKey::Parameter(index) => statement.parameter_name(index),
-            StringKey::Sql => statement.sql(),
         };
         let Some(data) = data else {
             return ptr::null();
@@ -123,11 +151,14 @@ unsafe fn prepare(
     match result {
         Ok(prepared) => {
             if let Some(id) = prepared.statement {
-                let handle = Box::new(HandleStmt {
-                    db: unsafe { Handle::retain(db) },
-                    id,
-                    strings: Mutex::default(),
-                });
+                let handle = match HandleStmt::new(unsafe { Handle::retain(db) }, id, &state.runtime) {
+                    Ok(handle) => Box::new(handle),
+                    Err(error) => {
+                        let _ = state.runtime.finalize(id);
+                        sqlite3_set_errmsg(state.runtime.connection_mut(), error.code, Some(error.message_bytes()));
+                        return error.code.0;
+                    }
+                };
                 unsafe { stmt.write(Box::into_raw(handle).cast()) };
             }
             SQLITE_OK
@@ -182,7 +213,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
     let Some(handle) = (unsafe { HandleStmt::get(stmt) }) else {
         return misuse("step requires a prepared statement");
     };
-    match handle.db.lock().runtime.step(handle.id) {
+    match handle.with_trace(|| handle.db.lock().runtime.step(handle.id)) {
         Ok(StepOutcome::Row) => SQLITE_ROW,
         Ok(StepOutcome::Done) => SQLITE_DONE,
         Err(error) => error.code.0,
@@ -192,7 +223,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     unsafe { HandleStmt::get(stmt) }.map_or(SQLITE_OK, |stmt| {
-        code(stmt.db.lock().runtime.reset(stmt.id))
+        code(stmt.with_trace(|| stmt.db.lock().runtime.reset(stmt.id)))
     })
 }
 
@@ -203,7 +234,7 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
     }
     // Finalization consumes this C handle, regardless of the statement result.
     let stmt = unsafe { Box::from_raw(stmt.cast::<HandleStmt>()) };
-    let result = stmt.db.lock().runtime.finalize(stmt.id);
+    let result = stmt.with_trace(|| stmt.db.lock().runtime.finalize(stmt.id));
     code(result)
 }
 
@@ -412,7 +443,9 @@ pub unsafe extern "C" fn sqlite3_bind_parameter_name(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_sql(stmt: *mut sqlite3_stmt) -> *const c_char {
-    unsafe { HandleStmt::get(stmt) }.map_or(ptr::null(), |stmt| stmt.string(StringKey::Sql))
+    unsafe { HandleStmt::get(stmt) }
+        .and_then(|stmt| stmt.sql.as_ref())
+        .map_or(ptr::null(), |sql| sql.as_ptr().cast())
 }
 
 #[unsafe(no_mangle)]

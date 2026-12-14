@@ -363,10 +363,17 @@ pub(crate) fn key_collation(
     ctx: &mut CompileContext<'_, '_, '_>,
     expr: &Expr,
 ) -> DbResult<KeyCollation> {
+    with_expr_collation_name(ctx, expr, |name| Ok(KeyCollation::Named(copy_bytes(name)?)))
+}
+
+pub(crate) fn with_expr_collation_name<T>(
+    ctx: &mut CompileContext<'_, '_, '_>,
+    expr: &Expr,
+    inspect: impl FnOnce(&[u8]) -> DbResult<T>,
+) -> DbResult<T> {
+    // The default slot still names BINARY when its comparator is unregistered.
     with_expr_collation(ctx, expr, |seq| {
-        // The default slot still names BINARY when its comparator is unregistered.
-        let name = seq.map_or(SQLITE3_STR_BINARY.as_slice(), |seq| seq.name);
-        Ok(KeyCollation::Named(copy_bytes(name)?))
+        inspect(seq.map_or(SQLITE3_STR_BINARY.as_slice(), |seq| seq.name))
     })
 }
 
@@ -479,19 +486,20 @@ pub fn expr_coll_seq_match<'a>(
 ) -> DbResult<bool> {
     let mut missing = None;
     let lhs = continue_on_missing(
-        expr_nn_coll_seq(parse, host, encoding, Some(left), &table)
-            .and_then(|seq| copy_bytes(seq.name).map(Some)),
+        expr_coll_seq(parse, host, encoding, Some(left), &table)
+            .and_then(|seq| copy_bytes(seq.map_or(SQLITE3_STR_BINARY.as_slice(), |seq| seq.name)).map(Some)),
         &mut missing,
     )?;
     let rhs = continue_on_missing(
-        expr_nn_coll_seq(parse, host, encoding, Some(right), table).map(Some),
+        expr_coll_seq(parse, host, encoding, Some(right), table)
+            .map(|seq| Some(seq.map_or(SQLITE3_STR_BINARY.as_slice(), |seq| seq.name))),
         &mut missing,
     )?;
     match missing {
         Some(error) => Err(error),
         None => Ok(lhs
             .zip(rhs)
-            .is_some_and(|(lhs, rhs)| lhs.eq_ignore_ascii_case(rhs.name))),
+            .is_some_and(|(lhs, rhs)| lhs.eq_ignore_ascii_case(rhs))),
     }
 }
 

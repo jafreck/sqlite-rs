@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -285,6 +286,154 @@ static void check_backup_api(void) {
     assert(sqlite3_close(destination) == SQLITE_OK);
 }
 
+static char *format_from_va_list(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    char *result = sqlite3_vmprintf(format, args);
+    va_end(args);
+    return result;
+}
+
+static void check_variadic_api(void) {
+    char buffer[10];
+    char unterminated[] = {'a', '\''};
+    int count = -1;
+    assert(sqlite3_snprintf(sizeof(buffer), buffer, "%.*q/%lld%n", 2, unterminated, 4294967296LL, &count)
+           == buffer);
+    assert(strcmp(buffer, "a''/42949") == 0 && count == 9);
+    char *part = sqlite3_mprintf("%Q", "test's");
+    assert(part != NULL);
+    char *text = format_from_va_list("%z: %.1f %d %d %d %d %d %d", part, 1.5, 1, 2, 3, 4, 5, 6);
+    assert(text != NULL && strcmp(text, "'test''s': 1.5 1 2 3 4 5 6") == 0);
+    sqlite3_free(text);
+    assert(sqlite3_test_control(SQLITE_TESTCTRL_PENDING_BYTE, 0u) == 0x40000000);
+
+    sqlite3 *db = NULL;
+    int enabled = -1;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, 1, &enabled) == SQLITE_OK);
+    assert(enabled == 1);
+    assert(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, 0, NULL) == SQLITE_OK);
+    assert(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, -1, &enabled) == SQLITE_OK);
+    assert(enabled == 0);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
+static int equal_collation(void *arg, int na, const void *a, int nb, const void *b) {
+    (void)arg;
+    assert(na == 1 && nb == 1 && memcmp(a, b, 1) != 0);
+    return 0;
+}
+
+static void supply_collation(void *arg, sqlite3 *db, int encoding, const char *name) {
+    ++*(int *)arg;
+    assert(encoding == SQLITE_UTF8 && strcmp(name, "equal_text") == 0);
+    assert(sqlite3_create_collation(db, name, encoding, NULL, equal_collation) == SQLITE_OK);
+}
+
+struct TraceCheck {
+    sqlite3 *db;
+    sqlite3_stmt *stmt;
+    unsigned seen;
+};
+
+static int trace_callback(unsigned type, void *arg, void *subject, void *detail) {
+    struct TraceCheck *trace = arg;
+    if (type == SQLITE_TRACE_CLOSE) {
+        assert(subject == trace->db && detail == NULL);
+    } else {
+        sqlite3_stmt *stmt = subject;
+        assert(stmt != NULL && sqlite3_db_handle(stmt) == trace->db);
+        assert(strncmp(sqlite3_sql(stmt), "SELECT ", 7) == 0);
+        if (type == SQLITE_TRACE_STMT) {
+            assert(strncmp((const char *)detail, "SELECT ", 7) == 0);
+            trace->stmt = stmt;
+        } else {
+            assert(stmt == trace->stmt);
+            assert((detail == NULL) == (type == SQLITE_TRACE_ROW));
+        }
+    }
+    trace->seen |= type;
+    return 0;
+}
+
+static int wal_callback(void *arg, sqlite3 *db, const char *schema, int frames) {
+    assert(arg == db && strcmp(schema, "main") == 0 && frames > 0);
+    return SQLITE_OK;
+}
+
+static void check_connection_hooks(void) {
+    struct TraceCheck trace = {0};
+    int collation_calls = 0;
+    assert(sqlite3_open(":memory:", &trace.db) == SQLITE_OK);
+    assert(sqlite3_collation_needed(trace.db, &collation_calls, supply_collation) == SQLITE_OK);
+    sqlite3_wal_hook(trace.db, wal_callback, trace.db);
+    assert(sqlite3_wal_hook(trace.db, NULL, NULL) == trace.db);
+    unsigned mask = SQLITE_TRACE_STMT | SQLITE_TRACE_ROW | SQLITE_TRACE_PROFILE | SQLITE_TRACE_CLOSE;
+    assert(sqlite3_trace_v2(trace.db, mask, trace_callback, &trace) == SQLITE_OK);
+    sqlite3_stmt *stmt = NULL;
+    assert(sqlite3_prepare_v2(trace.db, "SELECT 'a' COLLATE equal_text = 'b';", -1, &stmt, NULL) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 1);
+    assert(trace.stmt == stmt);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    assert(sqlite3_exec(trace.db, "SELECT 2;", NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_close(trace.db) == SQLITE_OK);
+    assert(trace.seen == mask && collation_calls == 1);
+}
+
+static int deny_page_count(void *arg, int action, const char *name, const char *value,
+                           const char *schema, const char *context) {
+    (void)value;
+    (void)context;
+    if (action == SQLITE_PRAGMA && strcmp(name, "page_count") == 0) {
+        assert(strcmp(schema, "main") == 0);
+        ++*(int *)arg;
+        return SQLITE_DENY;
+    }
+    return SQLITE_OK;
+}
+
+static void check_blob_and_image(void) {
+    sqlite3 *db = NULL, *clone = NULL;
+    sqlite3_blob *blob = NULL;
+    char bytes[4] = {0};
+    sqlite3_int64 size;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(sqlite3_exec(db, "CREATE TABLE t(b); INSERT INTO t VALUES(x'616263'), (x'646566');",
+                       NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_blob_open(db, "main", "t", "b", 1, 1, &blob) == SQLITE_OK);
+    assert(sqlite3_blob_bytes(blob) == 3 && sqlite3_close(db) == SQLITE_BUSY);
+    assert(sqlite3_blob_read(blob, bytes, 3, 0) == SQLITE_OK && strcmp(bytes, "abc") == 0);
+    assert(sqlite3_blob_reopen(blob, 2) == SQLITE_OK);
+    assert(sqlite3_blob_write(blob, "X", 1, 1) == SQLITE_OK);
+    assert(sqlite3_blob_read(blob, bytes, 3, 1) == SQLITE_ERROR);
+    assert(sqlite3_blob_read(blob, bytes, 3, 0) == SQLITE_OK && strcmp(bytes, "dXf") == 0);
+    assert(sqlite3_blob_close(blob) == SQLITE_OK);
+
+    int denied = 0;
+    assert(sqlite3_set_authorizer(db, deny_page_count, &denied) == SQLITE_OK);
+    assert(sqlite3_serialize(db, "main", &size, 0) == NULL && size == -1 && denied == 1);
+    assert(sqlite3_set_authorizer(db, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_serialize(db, NULL, &size, SQLITE_SERIALIZE_NOCOPY) == NULL && size > 0);
+    unsigned char *data = sqlite3_serialize(db, NULL, &size, 0);
+    assert(data != NULL && size > 0 && memcmp(data, "SQLite format 3", 15) == 0);
+    assert(sqlite3_open(":memory:", &clone) == SQLITE_OK);
+    assert(sqlite3_deserialize(clone, NULL, data, size, size, 0) == SQLITE_OK);
+    assert(sqlite3_serialize(clone, "main", NULL, SQLITE_SERIALIZE_NOCOPY) == data);
+    assert(sqlite3_close(db) == SQLITE_OK);
+
+    assert(sqlite3_blob_open(clone, NULL, "t", "b", 2, 1, &blob) == SQLITE_OK);
+    assert(sqlite3_blob_read(blob, bytes, 3, 0) == SQLITE_OK && strcmp(bytes, "dXf") == 0);
+    assert(sqlite3_blob_write(blob, "Y", 1, 1) == SQLITE_OK);
+    assert(sqlite3_blob_close(blob) == SQLITE_OK);
+    assert(sqlite3_serialize(clone, NULL, NULL, SQLITE_SERIALIZE_NOCOPY) == data);
+    assert(sqlite3_blob_open(clone, NULL, "t", "b", 2, 0, &blob) == SQLITE_OK);
+    assert(sqlite3_close_v2(clone) == SQLITE_OK);
+    assert(sqlite3_blob_read(blob, bytes, 3, 0) == SQLITE_OK && strcmp(bytes, "dYf") == 0);
+    assert(sqlite3_blob_close(blob) == SQLITE_OK);
+    sqlite3_free(data);
+}
+
 int main(void) {
     const char *version = sqlite3_libversion();
     if (version != sqlite3_version) {
@@ -311,6 +460,9 @@ int main(void) {
     check_byte_bindings();
     check_exec_and_callbacks();
     check_backup_api();
+    check_variadic_api();
+    check_connection_hooks();
+    check_blob_and_image();
     assert(sqlite3_shutdown() == SQLITE_OK);
     return 0;
 }

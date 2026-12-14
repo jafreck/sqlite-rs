@@ -354,6 +354,17 @@ fn tree_is_busy(tree: &Btree) -> bool {
         || mutation::is_in_backup(tree)
 }
 
+pub(crate) fn open_private_memdb(locks: &mut BtreeLocks) -> DbResult<Option<Btree>> {
+    let Some(vfs) = vfs_find(Some(b"memdb"))? else {
+        return Ok(None);
+    };
+    let name = FileName {
+        path: copy_bytes(b"x")?.into_boxed_slice(),
+        parameters: Vec::new(),
+    };
+    transaction::open(locks, vfs, Some(&name), 0, OpenFlags::MAIN_DB).map(Some)
+}
+
 fn reopen_as_memdb(host: &mut impl AttachmentHost, db: DbId) -> DbResult<()> {
     let schema = {
         let slots = host.attachment_slots();
@@ -367,21 +378,10 @@ fn reopen_as_memdb(host: &mut impl AttachmentHost, db: DbId) -> DbResult<()> {
         }
         slots.databases[db.index()].schema
     };
-    let Some(vfs) = vfs_find(Some(b"memdb"))? else {
+    let Some(replacement) = open_private_memdb(host.attachment_slots().locks)? else {
         // Upstream leaves the existing slot alone if the memdb VFS is absent.
         return Ok(());
     };
-    let name = FileName {
-        path: copy_bytes(b"x")?.into_boxed_slice(),
-        parameters: Vec::new(),
-    };
-    let replacement = transaction::open(
-        host.attachment_slots().locks,
-        vfs,
-        Some(&name),
-        0,
-        OpenFlags::MAIN_DB,
-    )?;
     let prepare = (|| {
         let new_schema = {
             let mut slots = host.attachment_slots();

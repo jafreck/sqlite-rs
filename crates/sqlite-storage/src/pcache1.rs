@@ -388,7 +388,7 @@ impl CacheBackendFactory for BuiltinFactory {
             .get_mut()
             .expect("page cache buffer setup lock");
         let mut config = SQLITE3_CONFIG.write().expect("SQLite configuration lock");
-        if let Some(bytes) = &config.page_buffer {
+        if let Some(bytes) = config.page_buffer.as_ref().filter(|_| config.page_count > 0) {
             let (size, free) = PCacheGlobal::prepare_buffer(
                 bytes.len(),
                 config.page_size as usize,
@@ -403,7 +403,7 @@ impl CacheBackendFactory for BuiltinFactory {
             buffer.pool = Some(Arc::new(pool));
             buffer.from_core = true;
             buffer.bulk_pages = 0;
-        } else {
+        } else if config.page_buffer.is_none() {
             buffer.bulk_pages = config.page_count;
         }
         *memory = Some(Arc::new(cache));
@@ -1091,6 +1091,32 @@ mod tests {
         assert!(matches!(scratch.storage, BufferStorage::Heap { .. }));
         drop(scratch);
         assert_eq!(shutdown_with_buffer().unwrap(), Some(vec![12; 512]));
+    }
+
+    #[test]
+    fn core_configured_buffer_with_zero_slots_is_disabled_at_startup() {
+        let _serialized = LIFECYCLE_TEST.lock().unwrap();
+        set_default().unwrap();
+        for size in [0, 512] {
+            let prior = {
+                let mut config = SQLITE3_CONFIG.write().unwrap();
+                (
+                    config.page_buffer.replace(vec![12; 512].into_boxed_slice()),
+                    std::mem::replace(&mut config.page_size, size),
+                    std::mem::replace(&mut config.page_count, 0),
+                )
+            };
+            let cache = initialize().unwrap();
+            assert!(!cache.builtin_memory.as_ref().unwrap().under_pressure(512));
+            let scratch = page_malloc(512).unwrap().unwrap();
+            assert!(matches!(scratch.storage, BufferStorage::Heap { .. }));
+            drop(scratch);
+            drop(cache);
+            shutdown().unwrap();
+            let mut config = SQLITE3_CONFIG.write().unwrap();
+            assert_eq!(config.page_buffer.take().as_deref(), Some([12; 512].as_slice()));
+            (config.page_buffer, config.page_size, config.page_count) = prior;
+        }
     }
 
     #[derive(Debug, PartialEq, Eq)]

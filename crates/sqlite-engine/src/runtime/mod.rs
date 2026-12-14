@@ -1,8 +1,10 @@
 //! Owned native connection and statement admission for API adapters.
 
 mod catalog;
+mod blob;
 mod execution;
 mod extensions;
+mod image;
 mod session;
 pub mod virtual_tables;
 #[cfg(test)]
@@ -463,7 +465,7 @@ impl ConnectionRuntime {
         id: StatementId,
         run: impl FnOnce(&mut Statement, &mut dyn vm::vdbeapi::StatementHost) -> DbResult<T>,
     ) -> DbResult<T> {
-        self.operate(id, |mut statement, host| {
+        self.operate(id, true, |mut statement, host| {
             let result = run(&mut statement, host);
             (Some(statement), result)
         })
@@ -478,6 +480,7 @@ impl ConnectionRuntime {
     fn operate<T>(
         &mut self,
         id: StatementId,
+        retire_on_finalize: bool,
         run: impl FnOnce(Statement, &mut NativeVm<'_, '_>) -> (Option<Statement>, DbResult<T>),
     ) -> DbResult<T> {
         self.admit(|host| {
@@ -517,10 +520,8 @@ impl ConnectionRuntime {
             if let Some(mut statement) = restored {
                 merge_expiration(&mut statement.expiration, host.db.statements[i]);
                 host.statements[i].statement = Some(statement);
-            } else {
-                host.statements.remove(i);
-                host.db.statements.remove(i);
-                host.close_zombie();
+            } else if retire_on_finalize {
+                host.retire_statement(i);
             }
             result
         })
@@ -548,8 +549,14 @@ impl ConnectionRuntime {
     }
 
     pub fn finalize(&mut self, id: StatementId) -> DbResult<()> {
-        let result = self.operate(id, |statement, host| (None, statement.finalize(host)));
+        let result = self.operate(id, true, |statement, host| (None, statement.finalize(host)));
         self.mask_result(result)
+    }
+
+    fn retire_statement(&mut self, slot: usize) {
+        self.statements.remove(slot);
+        self.db.statements.remove(slot);
+        self.close_zombie();
     }
 
     fn clear_sql_row(&mut self, id: StatementId) {
@@ -809,7 +816,7 @@ impl SqlHost for ConnectionRuntime {
     }
 
     fn finalize(&mut self, id: StatementId) -> DbResult<()> {
-        self.operate(id, |statement, host| (None, statement.finalize(host)))
+        self.operate(id, true, |statement, host| (None, statement.finalize(host)))
     }
 
     fn changes(&self) -> i64 {

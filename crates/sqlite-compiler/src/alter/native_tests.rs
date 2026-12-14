@@ -225,37 +225,49 @@ fn native_rename_update_rewrites_the_stored_dependent_view() {
 #[test]
 fn native_alter_validates_ctes_in_a_discarded_window_offset_of_a_stored_view() {
     let ddl = b"CREATE TABLE p(a)";
-    let view = b"CREATE VIEW v AS SELECT sum(1) OVER \
-        (ROWS (WITH c AS (SELECT * FROM absent) SELECT 1) PRECEDING) FROM p";
-    let mut host = catalog(ddl);
-    assert!(matches!(
-        prepare_first(view, &mut host, CompileOptions::default())
-            .result
-            .unwrap(),
-        CompileStatement::Program(_)
-    ));
-    let program = alter_program(&mut host, b"ALTER TABLE p RENAME COLUMN a TO renamed");
-    let schemas = [
-        packed_schema(b"table", b"p", 2, ddl),
-        packed_schema(b"view", b"v", 0, view),
-    ];
-    let data = [vec![2, 1, 42]];
-    with_alter_records(
-        &host,
-        program,
-        None,
-        &schemas,
-        &data,
-        &mut Runtime(catalog(ddl)),
-        |result, schema_after, rows| {
-            assert_eq!(
-                result.unwrap_err(),
-                DbError::new(ResultCode::ERROR, "error in view v: no such table: absent"),
-            );
-            assert_eq!(schema_after, schemas);
-            assert_eq!(rows, data);
-        },
-    );
+    for (view, diagnostic) in [
+        (
+            b"CREATE VIEW v AS SELECT sum(1) OVER \
+                (ROWS (WITH c AS (SELECT * FROM absent) SELECT 1) PRECEDING) FROM p".as_slice(),
+            "error in view v: no such table: absent",
+        ),
+        (
+            b"CREATE VIEW v AS SELECT sum(1) OVER (ROWS \
+                (WITH a AS (SELECT 1 FROM missing_one), b AS (SELECT 1 FROM missing_two) SELECT 1) \
+                PRECEDING) FROM p".as_slice(),
+            "error in view v: no such table: missing_two",
+        ),
+    ] {
+        let mut host = catalog(ddl);
+        assert!(matches!(
+            prepare_first(view, &mut host, CompileOptions::default())
+                .result
+                .unwrap(),
+            CompileStatement::Program(_)
+        ));
+        let program = alter_program(&mut host, b"ALTER TABLE p RENAME COLUMN a TO renamed");
+        let schemas = [
+            packed_schema(b"table", b"p", 2, ddl),
+            packed_schema(b"view", b"v", 0, view),
+        ];
+        let data = [vec![2, 1, 42]];
+        with_alter_records(
+            &host,
+            program,
+            None,
+            &schemas,
+            &data,
+            &mut Runtime(catalog(ddl)),
+            |result, schema_after, rows| {
+                assert_eq!(
+                    result.unwrap_err(),
+                    DbError::new(ResultCode::ERROR, diagnostic),
+                );
+                assert_eq!(schema_after, schemas);
+                assert_eq!(rows, data);
+            },
+        );
+    }
 }
 
 #[test]

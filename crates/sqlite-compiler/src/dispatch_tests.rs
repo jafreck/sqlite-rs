@@ -1895,6 +1895,59 @@ fn uncollated_distinct_prepares_when_the_default_comparator_is_unregistered() {
     }));
 }
 
+#[test]
+fn order_by_expression_index_checks_default_collation_name_without_recovery() {
+    let mut host = insert_check_host(b"CREATE TABLE t(x);");
+    host.init = SchemaInitInfo {
+        db: Some(DbId::MAIN),
+        new_root_page: 3,
+        busy: SchemaLoadState::Loading,
+        ..SchemaInitInfo::default()
+    };
+    host.schema_row = Some(SchemaLoadRow {
+        object_type: Some(b"index"),
+        name: Some(b"ix"),
+        table_name: Some(b"t"),
+    });
+    replay_schema(b"CREATE INDEX ix ON t((x+1) COLLATE NOCASE);", &mut host);
+    host.init = SchemaInitInfo::default();
+    let mut collations = crate::expr::ast_affinity::tests::Host::default();
+    let needed = collations.needed.clone();
+    collations
+        .registry
+        .register(CollSeq {
+            name: b"BINARY".as_slice().into(),
+            encoding: Encoding::Utf8,
+            compare: None,
+            aligned: false,
+            destructor: None,
+        })
+        .unwrap();
+    for registry in [&mut collations.registry, &mut host.collation_registry] {
+        registry
+            .register(CollSeq {
+                name: b"NOCASE".as_slice().into(),
+                encoding: Encoding::Utf8,
+                compare: Some(Box::new(|a, b| {
+                    a.iter()
+                        .map(u8::to_ascii_lowercase)
+                        .cmp(b.iter().map(u8::to_ascii_lowercase))
+                })),
+                aligned: false,
+                destructor: None,
+            })
+            .unwrap();
+    }
+    host.ddl_collations = Some(Box::new(collations));
+    let code = program(prepare_first(
+        b"SELECT x+1 FROM t INDEXED BY ix ORDER BY x+1;",
+        &mut host,
+        options(),
+    ));
+    assert!(code.program.instructions().iter().any(|op| op.opcode == Opcode::SorterOpen));
+    assert!(needed.borrow().is_empty());
+}
+
 fn add_check_index(
     host: &mut Host,
     table: TableId,
@@ -3118,6 +3171,35 @@ fn delete_view_continues_after_sql_denial_but_not_after_an_authorizer_host_error
         let output = prepare_first(b"DELETE FROM v WHERE abs(1);", &mut host, options());
         assert_eq!(output.result.err().unwrap().error, expected);
         assert_eq!(host.authorizer_actions.as_deref(), Some(actions));
+    }
+}
+
+#[test]
+fn delete_view_resolves_original_predicate_after_materialization_column_mismatch() {
+    for deny_abs in [false, true] {
+        let mut host = schema_replay_host(b"view", b"v", 0);
+        replay_schema(b"CREATE VIEW v(a,b) AS SELECT 1;", &mut host);
+        host.flags.insert(ConnectionFlags::ENABLE_VIEW);
+        replay_trigger(
+            &mut host,
+            b"v",
+            b"CREATE TRIGGER tr INSTEAD OF DELETE ON v BEGIN SELECT 1; END;",
+        );
+        host.ddl_collations = Some(Box::new(crate::delete::tests::Host::new()));
+        host.function = Some(abs_function());
+        host.authorizer_actions = Some(Vec::new());
+        host.deny_function = deny_abs.then_some(b"abs");
+        host.allow_function_calls = 1;
+        host.expected_auth_context = Some(b"v");
+        let output = prepare_first(b"DELETE FROM v WHERE abs(1);", &mut host, options());
+        let message = if deny_abs {
+            "not authorized to use function: abs"
+        } else {
+            "expected 2 columns for 'v' but got 1"
+        };
+        assert_eq!(output.result.err().unwrap().error, DbError::new(ResultCode::ERROR, message));
+        let calls = host.authorizer_actions.unwrap();
+        assert_eq!(calls.iter().filter(|&&action| action == crate::auth::SQLITE_FUNCTION).count(), 2);
     }
 }
 

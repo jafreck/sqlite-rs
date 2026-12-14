@@ -1,15 +1,18 @@
 use crate::connection::Handle;
 use crate::library::{alloc_string, c_bytes, misuse, terminated};
 use crate::sqlite3::{sqlite3, sqlite3_callback};
+use crate::statement::HandleStmt;
 use core::sqliteint::{DbError, DbResult, ResultCode, StatementId, StepOutcome};
 use engine::legacy::{sqlite3_exec_fallible, ExecHost, ExecValues};
 use engine::main::part_01::sqlite3_set_errmsg;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
+use std::sync::Arc;
 
 struct Exec<'a> {
-    db: &'a Handle,
+    db: &'a Arc<Handle>,
     column: Vec<u8>,
+    statement: Option<Box<HandleStmt>>,
 }
 
 impl Exec<'_> {
@@ -46,15 +49,28 @@ impl ExecHost for Exec<'_> {
     }
 
     fn prepare_exec(&mut self, sql: &[u8]) -> DbResult<(Option<StatementId>, usize)> {
-        self.db.lock().runtime.prepare_exec(sql)
+        let mut state = self.db.lock();
+        let (id, tail) = state.runtime.prepare_exec(sql)?;
+        if let Some(id) = id {
+            match HandleStmt::new(Arc::clone(self.db), id, &state.runtime) {
+                Ok(handle) => self.statement = Some(Box::new(handle)),
+                Err(error) => {
+                    let _ = state.runtime.finish_exec(id);
+                    return Err(error);
+                }
+            }
+        }
+        Ok((id, tail))
     }
 
     fn step_exec(&mut self, statement: StatementId) -> DbResult<StepOutcome> {
-        self.db.lock().runtime.step_exec(statement)
+        self.statement.as_ref().expect("prepared exec handle")
+            .with_trace(|| self.db.lock().runtime.step_exec(statement))
     }
 
     fn finish_exec(&mut self, statement: StatementId) -> DbResult<()> {
-        self.db.lock().runtime.finish_exec(statement)
+        self.statement.take().expect("prepared exec handle")
+            .with_trace(|| self.db.lock().runtime.finish_exec(statement))
     }
 
     fn exec_column_count(&self, statement: StatementId) -> usize {
@@ -122,6 +138,7 @@ pub unsafe extern "C" fn sqlite3_exec(
     let mut exec = Exec {
         db: &db,
         column: Vec::new(),
+        statement: None,
     };
     let sql = unsafe { c_bytes(sql) };
     let result = if let Some(callback) = callback {

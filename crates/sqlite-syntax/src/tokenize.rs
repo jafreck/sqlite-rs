@@ -553,6 +553,7 @@ pub fn sqlite3_run_parser<'sql>(
                     if !started_with_oom && error.code != ResultCode::NOMEM {
                         // A newly latched OOM replaces the diagnostic without allocating text.
                         *error = DbError::new(ResultCode::NOMEM, "out of memory");
+                        failure.error.span = None;
                         failure.has_diagnostic = false;
                     } else {
                         error.code = ResultCode::NOMEM;
@@ -1159,6 +1160,7 @@ mod tests {
         assert!(oom_db.malloc_failed());
         assert_eq!(error.error.code, ResultCode::NOMEM);
         assert_eq!(error.error.message_bytes(), b"out of memory");
+        assert_eq!(error.span, None);
         assert_eq!(superseded.first_error_span, Some(7..9));
         assert_eq!(superseded.consumed, 0..10);
         assert_eq!(superseded.tail, b" tail");

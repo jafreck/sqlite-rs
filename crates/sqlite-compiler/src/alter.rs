@@ -1801,16 +1801,29 @@ impl<'sql, S: RenameServices> ScopedUnmap<'_, '_, 'sql, '_, S> {
     }
 
     fn unmap_ctes(&mut self, with: &mut With, prepare: bool) -> DbResult<()> {
+        let mut diagnostic = None;
         for cte in &mut with.ctes {
             if prepare {
-                self.actions.prepare_rename_select(self.context, &mut cte.query)?;
+                if let Err(error) = self.actions.prepare_rename_select(self.context, &mut cte.query) {
+                    if !self.context.is_latched_sql_error(&error) {
+                        return Err(error);
+                    }
+                    // A later expansion can replace a SELECT diagnostic even
+                    // though the walker no longer descends into its expressions.
+                    diagnostic = Some(error);
+                }
             }
-            walk_rename(self, |walker| {
+            if let Err(error) = walk_rename(self, |walker| {
                 walk_select(walker, Some(&mut cte.query));
-            })?;
+            }) {
+                if !self.context.is_latched_sql_error(&error) {
+                    return Err(error);
+                }
+                diagnostic = Some(error);
+            }
             self.tokens().elist(&cte.columns);
         }
-        Ok(())
+        diagnostic.map_or(Ok(()), Err)
     }
 }
 

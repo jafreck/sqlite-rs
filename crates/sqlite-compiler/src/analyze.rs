@@ -276,7 +276,7 @@ fn compile_stat_sql(
         Ok(()) => Ok(true),
         Err(error)
             if error.error.code != ResultCode::NOMEM
-                && context.with_parse(|parse| Ok(parse.error.as_ref() == Some(&error.error)))? =>
+                && context.is_recorded_parse_error(&error.error) =>
         {
             Ok(false)
         }
@@ -1509,6 +1509,7 @@ mod tests {
             authorized: Vec<Vec<u8>>,
             stat1: Option<Table>,
             stat_sql_denial: Option<i32>,
+            stat_sql_error: Option<DbError>,
             collations: CollationRegistry,
         }
 
@@ -1556,6 +1557,7 @@ mod tests {
                     authorized: Vec::new(),
                     stat1: None,
                     stat_sql_denial: None,
+                    stat_sql_error: None,
                     collations: CollationRegistry::default(),
                 }
             }
@@ -1655,10 +1657,16 @@ mod tests {
                 if let Some(action) = self.stat_sql_denial {
                     if request.action == action && request.detail1 == Some(STAT1) {
                         self.authorized.push(STAT1.to_vec());
+                        if let Some(error) = &self.stat_sql_error {
+                            return Err(error.clone());
+                        }
                         return Ok(AuthorizerDecision::Deny);
                     }
                     if request.action == SQLITE_ANALYZE {
                         self.authorized.push(request.detail1.unwrap().into());
+                        if self.stat_sql_error.is_some() {
+                            return Ok(AuthorizerDecision::Deny);
+                        }
                         return Err(DbError::new(ResultCode::ERROR, "authorizer malfunction"));
                     }
                     return Ok(AuthorizerDecision::Allow);
@@ -1824,6 +1832,22 @@ mod tests {
                 host.catalog.collation_requests.iter().map(AsRef::as_ref).collect::<Vec<&[u8]>>(),
                 [b"gone".as_slice(), b"gone"],
             );
+        }
+
+        #[test]
+        fn stat_sql_authorizer_host_error_stops_analysis() {
+            let mut host = PrepareHost::new();
+            host.install_stat1();
+            host.stat_sql_denial = Some(9); // SQLITE_DELETE
+            let failure = DbError::new(ResultCode::ERROR, "authorizer unavailable");
+            host.stat_sql_error = Some(failure.clone());
+            let error = crate::prepare_first(b"ANALYZE main.p", &mut host, CompileOptions::default())
+                .result
+                .err()
+                .unwrap()
+                .error;
+            assert_eq!(error, failure);
+            assert_eq!(host.authorized, [STAT1.to_vec()]);
         }
 
         #[test]

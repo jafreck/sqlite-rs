@@ -16,7 +16,7 @@ use syntax::parse::{TK_AGG_COLUMN, TK_AND, TK_COLLATE, TK_IF_NULL_ROW, TK_NULL, 
 use vm::{Instruction, Label, Opcode, Operand, P4};
 use Operand::{Address, Cursor, Int, Register as Reg};
 
-use crate::auth::{auth_check, auth_context_pop, auth_context_push, SQLITE_READ};
+use crate::auth::{auth_check, auth_context_pop, auth_context_push, record_error, SQLITE_READ};
 use crate::expr::analysis_subqueries::{expr_is_constant_or_group_by, SubqueryServices};
 use crate::expr::ast_affinity::select_expr_height;
 use crate::expr::emit::{expr_to_register, ExprEmitServices, ExprEmitter};
@@ -418,7 +418,9 @@ fn rewrite_sources<S: SelectEmitServices>(
             message.extend_from_slice(prefix.as_bytes());
             message.extend_from_slice(&table.name);
             message.extend_from_slice(suffix.as_bytes());
-            return Err(DbError::from_bytes(ResultCode::ERROR, message));
+            let error = DbError::from_bytes(ResultCode::ERROR, message);
+            record_error(ctx, error.clone())?;
+            return Err(error);
         }
         let materialized = source
             .cte_use

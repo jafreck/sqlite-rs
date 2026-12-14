@@ -2277,13 +2277,12 @@ fn nocase_collating_func(a: &[u8], b: &[u8]) -> Ordering {
 
 type CollationDestructor = Box<dyn FnOnce() + Send + Sync>;
 
-fn register_collation(
-    db: &mut Connection,
+pub fn collation_sequence(
     name: &[u8],
     encoding: u8,
     compare: Option<Box<CollationComparator>>,
     destructor: Option<CollationDestructor>,
-) -> DbResult<()> {
+) -> DbResult<CollSeq> {
     let enc = match encoding {
         1 => Encoding::Utf8,
         2 => Encoding::Utf16Le,
@@ -2291,6 +2290,23 @@ fn register_collation(
         4 | 8 => SQLITE_UTF16NATIVE,
         _ => return Err(misuse("invalid collation encoding")),
     };
+    Ok(CollSeq {
+        name: copy_bytes(c_bytes(name))?.into_boxed_slice(),
+        encoding: enc,
+        aligned: encoding & 8 != 0,
+        compare,
+        destructor,
+    })
+}
+
+fn register_collation(
+    db: &mut Connection,
+    name: &[u8],
+    encoding: u8,
+    compare: Option<Box<CollationComparator>>,
+    destructor: Option<CollationDestructor>,
+) -> DbResult<()> {
+    let sequence = collation_sequence(name, encoding, compare, destructor)?;
     let mut context = CollationContext {
         memory: &db.memory,
         error: &mut db.error,
@@ -2299,16 +2315,7 @@ fn register_collation(
         active_statements: db.active_statements != 0,
         statements: &mut db.statements,
     };
-    db.collations.sqlite3_create_collation(
-        &mut context,
-        CollSeq {
-            name: copy_bytes(c_bytes(name))?.into_boxed_slice(),
-            encoding: enc,
-            aligned: encoding & 8 != 0,
-            compare,
-            destructor,
-        },
-    )
+    db.collations.sqlite3_create_collation(&mut context, sequence)
 }
 
 pub fn sqlite3_create_collation_v2(

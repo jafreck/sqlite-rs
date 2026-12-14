@@ -57,6 +57,10 @@ fn append<T>(entries: &mut Vec<Option<T>>, entry: T) -> DbResult<u32> {
 }
 
 impl Catalog {
+    pub(super) fn table(&self, id: TableId) -> DbResult<&Table> {
+        self.tables.get(id.0 as usize).and_then(Option::as_ref).ok_or_else(stale)
+    }
+
     pub(super) fn with_table_mut<T>(
         &mut self, table: TableId, run: impl FnOnce(&mut Table) -> DbResult<T>,
     ) -> DbResult<T> {
@@ -347,11 +351,7 @@ impl CompileHost for ConnectionRuntime {
     }
 
     fn table(&self, id: TableId) -> DbResult<&Table> {
-        self.catalog
-            .tables
-            .get(id.0 as usize)
-            .and_then(Option::as_ref)
-            .ok_or_else(stale)
+        self.catalog.table(id)
     }
 
     fn index(&self, id: IndexId) -> DbResult<&Index> {
