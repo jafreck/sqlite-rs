@@ -8,10 +8,10 @@ use crate::util::DecodedBlob;
 pub use crate::util::VList;
 use crate::vdbemem::{Mem, ValueSettings};
 use std::any::Any;
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::cmp::Ordering;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -2569,6 +2569,50 @@ pub enum ExprDetail {
         entry: Pc,
         ret: Register,
     },
+}
+
+/// An opaque, process-local key for one tracked expression occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExprOccurrenceId(u64);
+
+/// An owned or borrowed expression with an explicit occurrence identity.
+///
+/// Retain this handle when revisiting a node; a bare `Expr` does not store an ID.
+#[derive(Debug)]
+pub struct ExprOccurrence<E> {
+    expr: E,
+    id: ExprOccurrenceId,
+}
+
+impl<E: Borrow<Expr>> ExprOccurrence<E> {
+    /// Track a new occurrence. Use `as_borrowed` to reborrow an existing one.
+    pub fn new(expr: E) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
+                id.checked_add(1)
+            })
+            .expect("expression occurrence identity space exhausted");
+        Self {
+            expr,
+            id: ExprOccurrenceId(id),
+        }
+    }
+
+    pub const fn occurrence_id(&self) -> ExprOccurrenceId {
+        self.id
+    }
+
+    pub fn expr(&self) -> &Expr {
+        self.expr.borrow()
+    }
+
+    pub fn as_borrowed(&self) -> ExprOccurrence<&Expr> {
+        ExprOccurrence {
+            expr: self.expr(),
+            id: self.id,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -7473,6 +7517,31 @@ mod tests {
         rhs.set_in_rhs_materialization(CursorId(6), None).unwrap();
         assert_eq!(rhs.in_rhs_subroutine(), None);
         assert_eq!(rhs.table_or_register, 6);
+    }
+
+    #[test]
+    fn in_rhs_occurrence_key_survives_moves_and_borrowed_views() {
+        let rhs = ExprOccurrence::new(Expr::new(ExprOp::Token(1), ExprOrigin::Offset(12)));
+        let materialized = std::collections::HashMap::from([(rhs.occurrence_id(), CursorId(5))]);
+
+        let moved = Box::new(rhs);
+        let borrowed = moved.as_borrowed();
+        assert_eq!(
+            materialized.get(&borrowed.as_borrowed().occurrence_id()),
+            Some(&CursorId(5))
+        );
+    }
+
+    #[test]
+    fn in_rhs_occurrence_key_does_not_reuse_an_independent_copy() {
+        let node = Expr::new(ExprOp::Token(1), ExprOrigin::Offset(12));
+        let copy = Expr::new(node.op, node.origin);
+        let original = ExprOccurrence::new(&node);
+        let independent = ExprOccurrence::new(&copy);
+        let materialized =
+            std::collections::HashMap::from([(original.occurrence_id(), CursorId(5))]);
+
+        assert!(!materialized.contains_key(&independent.occurrence_id()));
     }
 
     #[test]
