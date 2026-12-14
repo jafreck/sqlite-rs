@@ -1750,7 +1750,8 @@ mod tests {
     use crate::pager::{PAGER_CACHESPILL, PAGER_SYNCHRONOUS_NORMAL};
     use core::sqliteint::{CheckpointMode, CheckpointOutcome};
     use std::cmp::Ordering;
-    use std::fs::{self, File};
+    use std::fs::{self, DirBuilder, File};
+    use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
@@ -1796,7 +1797,7 @@ mod tests {
                 std::process::id(),
                 NEXT.fetch_add(1, AtomicOrdering::Relaxed)
             ));
-            fs::create_dir(&path).unwrap();
+            DirBuilder::new().mode(0o700).create(&path).unwrap();
             Self(path)
         }
 
@@ -1811,14 +1812,8 @@ mod tests {
 
     impl Drop for TestDb {
         fn drop(&mut self) {
-            for name in ["test.db", "test.db-journal", "test.db-wal", "test.db-shm"] {
-                match fs::remove_file(self.0.join(name)) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => panic!("cannot remove test database file: {error}"),
-                }
-            }
-            fs::remove_dir(&self.0).unwrap();
+            // The VFS can leave persistent lock gates in the test directory.
+            fs::remove_dir_all(&self.0).unwrap();
         }
     }
 

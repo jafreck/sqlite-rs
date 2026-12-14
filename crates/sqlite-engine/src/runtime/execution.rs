@@ -171,6 +171,31 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
             > u32::from(self.reader && (self.was_active || self.entering))
     }
 
+    fn count_execution(&mut self, active: bool) {
+        let db = &mut self.runtime.db;
+        if active {
+            db.active_statements += 1;
+            db.read_statements += u32::from(self.reader);
+        } else {
+            db.active_statements -= 1;
+            db.read_statements -= u32::from(self.reader);
+        }
+    }
+
+    pub(super) fn account_continuation(&mut self, reader: Option<bool>) {
+        if reader == self.was_active.then_some(self.reader) {
+            return;
+        }
+        if self.was_active {
+            self.count_execution(false);
+        }
+        self.was_active = reader.is_some();
+        if let Some(reader) = reader {
+            self.reader = reader;
+            self.count_execution(true);
+        }
+    }
+
     fn admitted_tree(&self, source: BtreeSource) -> DbResult<AdmittedTree<'_>> {
         match source {
             BtreeSource::Database(db) => Ok((self.runtime.tree(db)?, self.scope.guard())),
@@ -780,8 +805,7 @@ impl StatementHost for NativeVm<'_, '_> {
         let db = &mut self.runtime.db;
         db.memory.set_vm_depth(self.runtime.execution_depth);
         if !self.was_active {
-            db.active_statements += 1;
-            db.read_statements += u32::from(self.reader);
+            self.count_execution(true);
         }
     }
     fn leave_execution(&mut self) {
@@ -791,8 +815,7 @@ impl StatementHost for NativeVm<'_, '_> {
         let db = &mut self.runtime.db;
         db.memory.set_vm_depth(self.runtime.execution_depth);
         if !self.was_active {
-            db.active_statements -= 1;
-            db.read_statements -= u32::from(self.reader);
+            self.count_execution(false);
         }
     }
     fn profile_enabled(&self) -> bool {
@@ -847,6 +870,10 @@ impl StatementHost for NativeVm<'_, '_> {
             self.runtime.db.statements[i] = StatementExpiration::Current;
             self.runtime.statements[i].databases = compiled.program.metadata().databases;
         }
+        // Retire the halted program's counts before using the replacement's flags.
+        self.account_continuation(None);
+        self.reader = compiled.program.is_reader();
+        self.writer = !compiled.program.read_only();
         self.metadata = compiled.metadata;
         self.journal = compiled.uses_statement_journal;
         Ok(compiled)

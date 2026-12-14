@@ -515,17 +515,12 @@ impl ConnectionRuntime {
             let mut context = NativeVm::new(host, scope, id, journal, reader, writer, metadata);
             context.was_active = was_active;
             let (restored, result) = run(statement, &mut context);
+            let active_reader = restored.as_ref().and_then(|statement| {
+                let vm = &statement.code.vm;
+                vm.is_active().then(|| vm.program().is_reader())
+            });
+            context.account_continuation(active_reader);
             drop(context);
-            let is_active = restored.as_ref().is_some_and(|s| s.code.vm.is_active());
-            if was_active != is_active {
-                if is_active {
-                    host.db.active_statements += 1;
-                    host.db.read_statements += u32::from(reader);
-                } else {
-                    host.db.active_statements -= 1;
-                    host.db.read_statements -= u32::from(reader);
-                }
-            }
             let i = host.slot(id).expect("active continuation retains its slot");
             if let Some(mut statement) = restored {
                 merge_expiration(&mut statement.expiration, host.db.statements[i]);

@@ -483,6 +483,37 @@ impl CompileHost for ConnectionRuntime {
         self.catalog.table(id)
     }
 
+    fn cache_view_columns(
+        &mut self,
+        db: DbId,
+        view: TableId,
+        columns: Vec<Column>,
+        propagated_flags: TableFlags,
+    ) -> DbResult<()> {
+        let schema = self.schema(db)?;
+        let table = self.catalog.table(view)?;
+        if table.schema != schema.id || schema.schema.tables.find(&table.name) != Some(&view) {
+            return Err(stale());
+        }
+        if !table.is_view() {
+            return Err(DbError::new(
+                ResultCode::INTERNAL,
+                "expected a catalog view",
+            ));
+        }
+        let count = u16::try_from(columns.len())
+            .map_err(|_| DbError::new(ResultCode::TOOBIG, "too many view columns"))?;
+        let table = self.catalog.table_mut(view)?;
+        table.columns = columns;
+        table.non_virtual_columns = count;
+        table.flags.insert(propagated_flags);
+        self.catalog
+            .schema_mut(db)?
+            .flags
+            .insert(SchemaFlags::UNRESET_VIEWS);
+        Ok(())
+    }
+
     fn mark_table_for_reanalysis(&mut self, table: TableId) -> DbResult<()> {
         self.catalog
             .table_mut(table)?
@@ -995,6 +1026,20 @@ impl CompileHost for ConnectionRuntime {
 
     fn database_page_size(&self, db: DbId) -> DbResult<u32> {
         self.tree(db).map(transaction::page_size)
+    }
+
+    fn set_database_cache_size(&mut self, db: DbId, pages_or_kib: i32) -> DbResult<()> {
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        transaction::set_cache_size(tree, &guard, pages_or_kib)?;
+        self.catalog.schema_mut(db)?.cache_size = pages_or_kib;
+        Ok(())
+    }
+
+    fn database_spill_size(&mut self, db: DbId, pages_or_kib: Option<i32>) -> DbResult<usize> {
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        transaction::set_spill_size(tree, &guard, pages_or_kib.unwrap_or(0))
     }
 
     fn database_auto_vacuum(&self, db: DbId) -> DbResult<u8> {

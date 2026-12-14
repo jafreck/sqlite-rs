@@ -1,6 +1,9 @@
 use super::*;
 use crate::main::part_01::{sqlite3_errcode, sqlite3_errmsg};
-use core::sqliteint::{ChangeOp, DbId, FunctionContext, FunctionValue, PreUpdate};
+use core::sqliteint::{
+    AuthorizerDecision, AuthorizerRequest, ChangeOp, DbId, FunctionContext, FunctionValue,
+    PreUpdate,
+};
 use fts3_fts4::fts3_tokenizer::TokenizerModuleRef;
 use fts5::types::{Fts5Context, Fts5Registration};
 use std::sync::Mutex;
@@ -10,6 +13,101 @@ fn memory() -> ConnectionRuntime {
     let result = ConnectionRuntime::open(Some(b":memory:"));
     assert_eq!(result.code, ResultCode::OK);
     result.connection.unwrap()
+}
+
+#[test]
+fn live_view_columns_are_derived_again_after_a_schema_change() {
+    let mut db = memory();
+    db.exec(
+        Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(41); CREATE VIEW v AS SELECT * FROM t;"),
+        None,
+    )
+    .unwrap();
+    let query = |db: &mut ConnectionRuntime| {
+        let mut rows = Vec::new();
+        db.exec(
+            Some(b"SELECT * FROM v"),
+            Some(&mut |_, names, row| {
+                rows.push((names[0].to_vec(), row.unwrap()[0].clone().unwrap()));
+                false
+            }),
+        )
+        .unwrap();
+        rows
+    };
+    assert_eq!(query(&mut db), [(b"x".to_vec(), b"41".to_vec())]);
+    db.exec(
+        Some(b"DROP TABLE t; CREATE TABLE t(y); INSERT INTO t VALUES(42);"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(query(&mut db), [(b"y".to_vec(), b"42".to_vec())]);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn authorizer_reprepare_counts_the_new_program_as_an_active_reader() {
+    const SQLITE_SELECT: i32 = 21;
+    let mut db = memory();
+    db.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(41);"), None)
+        .unwrap();
+    db.set_authorizer(Some(Arc::new(|request: AuthorizerRequest<'_>| {
+        Ok(if request.action == SQLITE_SELECT {
+            AuthorizerDecision::Ignore
+        } else {
+            AuthorizerDecision::Allow
+        })
+    })))
+    .unwrap();
+    let id = db
+        .prepare_v2(Some(b"SELECT x FROM t"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    assert!(!db.statement(id).unwrap().code.vm.program().is_reader());
+    db.set_authorizer(None).unwrap();
+    assert_eq!(db.step(id).unwrap(), StepOutcome::Row);
+    assert_eq!(
+        db.with_statement(id, |stmt, host| stmt.column_int64(host, 0))
+            .unwrap(),
+        41
+    );
+    let active_readers = db.db.read_statements;
+    db.finalize(id).unwrap();
+    assert_eq!(active_readers, 1);
+    assert_eq!(db.db.read_statements, 0);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn cache_spill_uses_each_pager_threshold_and_the_connection_toggle() {
+    let mut db = memory();
+    let spill_sizes = |db: &mut ConnectionRuntime| {
+        let mut rows = Vec::new();
+        db.exec(
+            Some(b"PRAGMA main.cache_spill; PRAGMA aux.cache_spill;"),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+        rows
+    };
+    db.exec(
+        Some(
+            b"ATTACH ':memory:' AS aux; PRAGMA main.cache_size=2048;\
+               PRAGMA aux.cache_size=256; PRAGMA aux.cache_spill=512;",
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(spill_sizes(&mut db), [b"2048".to_vec(), b"512".to_vec()]);
+    db.exec(Some(b"PRAGMA aux.cache_spill=OFF"), None).unwrap();
+    assert_eq!(spill_sizes(&mut db), [b"0".to_vec(), b"0".to_vec()]);
+    db.exec(Some(b"PRAGMA cache_spill=ON"), None).unwrap();
+    assert_eq!(spill_sizes(&mut db), [b"2048".to_vec(), b"512".to_vec()]);
+    assert_eq!(db.close(), ResultCode::OK);
 }
 
 #[test]
