@@ -1684,7 +1684,7 @@ pub(super) mod tests {
         unexpected_ref! { fn aggregate(AggInfoId) -> DbResult<&AggInfo>; }
         unexpected_mut! {
             fn code_subselect(&mut Context<'_, '_, '_>, &Expr) -> DbResult<Register>;
-            fn code_in(&mut Context<'_, '_, '_>, &Expr, Operand, Operand) -> DbResult<()>;
+            fn code_in(&mut Context<'_, '_, '_>, &Expr, Operand, Operand, &mut crate::expr::emit::ExprCodeState) -> DbResult<()>;
         }
     }
 

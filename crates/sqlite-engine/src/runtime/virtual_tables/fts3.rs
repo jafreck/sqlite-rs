@@ -222,7 +222,8 @@ impl RuntimeVtabTable for Table {
                 (FTS3_MODULE.update)(host, table, conflict, &values)
                     .map(|rowid| rowid.unwrap_or_else(|| SqlHost::last_insert_rowid(host)))
             })
-            .map_err(Into::into)
+            // FTS3 xUpdate returns a result code without setting zErrMsg.
+            .map_err(|error| AbortError::Code(error.code))
     }
 
     fn supports_rename(&self) -> bool {

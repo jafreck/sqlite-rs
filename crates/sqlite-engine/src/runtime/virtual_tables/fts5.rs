@@ -2,7 +2,7 @@ use super::{ConnectionRuntime, RuntimeVtabCursor, RuntimeVtabModule, RuntimeVtab
 use crate::vtab::{Constructor, VtabCall, VtabConfig, VtabMethods, VtabRegistration};
 use compiler::{VtabConstraintUse, VtabPlan, VtabPlanRequest};
 use core::sqliteint::*;
-use core::vdbemem::{Mem, ScalarInvocation};
+use core::vdbemem::Mem;
 use fts5::table::callbacks::{
     shadow_name, Fts5CallbackTable, Fts5RuntimeRegistry, FTS5_MODULE_VERSION,
 };
@@ -350,14 +350,7 @@ impl RuntimeVtabCursor for Cursor {
         output: &mut Mem<'static>,
     ) -> DbResult<()> {
         self.with(host, |cursor, table| {
-            output.call_scoped_callback(
-                |sql, _| cursor.column(table, sql, column, no_change),
-                &[],
-                None,
-                ScalarInvocation::default(),
-                None,
-                None,
-            )
+            output.call_virtual_column(|sql| cursor.column(table, sql, column, no_change))
         })
     }
 

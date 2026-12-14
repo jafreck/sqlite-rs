@@ -23,7 +23,7 @@ use vm::{Instruction, Label, Opcode, Operand, ProgramBuilder, SubroutineSignatur
 use Operand::{Address, Cursor, Int, Label as Jump, Register as Reg};
 
 use super::ast_affinity::{compare_affinity, vector_field_subexpr, with_binary_comparison_collation};
-use super::emit::{ExprEmitServices, ExprEmitter};
+use super::emit::{ExprCodeState, ExprEmitServices, ExprEmitter};
 use super::matching_aggregates::{
     clear_temp_reg_cache, expr_compare, get_temp_reg, release_temp_reg, ExprComparison,
 };
@@ -1408,12 +1408,12 @@ pub(crate) fn code_rhs_of_in(
     expr: &Expr,
     cursor: CursorId,
     bloom: InRhsBloom,
-    self_table: bool,
+    state: &mut ExprCodeState,
 ) -> DbResult<Option<Register>> {
     let n = expr_check_in(expr)?;
     let left = lhs(expr)?;
     let query = select(expr);
-    let reusable = !self_table
+    let reusable = !state.has_self_table()
         && !expr.flags.contains(ExprFlags::VAR_SELECT)
         && match query {
             Some(select) => !select.flags.contains(SelectFlags::CORRELATED),
@@ -1555,7 +1555,8 @@ pub(crate) fn code_rhs_of_in(
             Arc::clone(&affinity)
         };
         for item in &list.0 {
-            ExprEmitter::new(context, services).expr_code(Some(&item.expr), value)?;
+            ExprEmitter::new(context, services)
+                .with_code_state(state, |emitter| emitter.expr_code(Some(&item.expr), value))?;
             emit(
                 context,
                 Opcode::MakeRecord,
@@ -1825,7 +1826,7 @@ pub(crate) fn find_in_index(
     expr: &Expr,
     flags: InIndexFlags,
     need_null: bool,
-    self_table: bool,
+    state: &mut ExprCodeState,
 ) -> DbResult<InLookup> {
     let n = expr_check_in(expr)?;
     let looping = flags.contains(InIndexFlags::LOOP);
@@ -1879,7 +1880,7 @@ pub(crate) fn find_in_index(
             parse.query_loop_estimate
         })
     })?;
-    let materialized = code_rhs_of_in(context, services, expr, cursor, bloom, self_table);
+    let materialized = code_rhs_of_in(context, services, expr, cursor, bloom, state);
     context.with_parse(|parse| {
         parse.query_loop_estimate = saved;
         Ok(())
@@ -1906,6 +1907,7 @@ fn emit_lhs(
     services: &mut dyn SubqueryServices,
     left: &Expr,
     n: usize,
+    state: &mut ExprCodeState,
 ) -> DbResult<Register> {
     context.with_vdbe(|_| Ok(()))?;
     let dest = allocate(context, n)?;
@@ -1928,13 +1930,14 @@ fn emit_lhs(
                     [Reg(src), Reg(dest), Int(width(n - 1)?)],
                 )?;
             }
-            TK_VECTOR => {
+            TK_VECTOR => ExprEmitter::new(context, services).with_code_state(state, |emitter| {
                 for i in 0..n {
-                    ExprEmitter::new(context, services)
-                        .expr_code(Some(vector_field(left, i)?), at(dest, i)?)?;
+                    emitter.expr_code(Some(vector_field(left, i)?), at(dest, i)?)?;
                 }
-            }
-            _ => ExprEmitter::new(context, services).expr_code(Some(left), dest)?,
+                Ok(())
+            })?,
+            _ => ExprEmitter::new(context, services)
+                .with_code_state(state, |emitter| emitter.expr_code(Some(left), dest))?,
         }
         Ok(dest)
     })();
@@ -1963,8 +1966,8 @@ fn linear_in(
     expr: &Expr,
     left: Register,
     affinity: Affinity,
-    if_false: Operand,
-    if_null: Operand,
+    [if_false, if_null]: [Operand; 2],
+    state: &mut ExprCodeState,
 ) -> DbResult<()> {
     let Some(list) = list(expr).filter(|list| !list.0.is_empty()) else {
         return goto(context, if_false);
@@ -1979,7 +1982,8 @@ fn linear_in(
         None
     };
     for (i, item) in list.0.iter().enumerate() {
-        let (right, temp) = ExprEmitter::new(context, services).expr_code_temp(&item.expr)?;
+        let (right, temp) = ExprEmitter::new(context, services)
+            .with_code_state(state, |emitter| emitter.expr_code_temp(&item.expr))?;
         if let Some(null) = check_null {
             if expr_can_be_null(context, services, &item.expr)? {
                 op(context, Opcode::BitAnd, [Reg(null), Reg(right), Reg(null)])?;
@@ -2019,7 +2023,7 @@ pub(crate) fn expr_code_in(
     expr: &Expr,
     if_false: Operand,
     if_null: Operand,
-    self_table: bool,
+    state: &mut ExprCodeState,
 ) -> DbResult<()> {
     let n = expr_check_in(expr)?;
     let left = lhs(expr)?;
@@ -2031,9 +2035,9 @@ pub(crate) fn expr_code_in(
         expr,
         InIndexFlags::MEMBERSHIP.union(InIndexFlags::NOOP_OK),
         !pred_only,
-        self_table,
+        state,
     )?;
-    let base = emit_lhs(context, services, left, n)?;
+    let base = emit_lhs(context, services, left, n, state)?;
     if lookup.kind == InIndex::Noop {
         return linear_in(
             context,
@@ -2041,8 +2045,8 @@ pub(crate) fn expr_code_in(
             expr,
             base,
             affinity[0],
-            if_false,
-            if_null,
+            [if_false, if_null],
+            state,
         );
     }
     let cursor = Cursor(

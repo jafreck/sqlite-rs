@@ -2397,7 +2397,7 @@ pub(crate) mod tests {
             fn duplicate_expr(&mut self, _: &Expr) -> DbResult<Expr>;
             fn database_for_table(&self, _: &CompileContext<'_, '_, '_>, _: TableId) -> DbResult<DbId>;
             fn aggregate(&self, _: AggInfoId) -> DbResult<&AggInfo>;
-            fn code_in(&mut self, _: &mut CompileContext<'_, '_, '_>, _: &Expr, _: Operand, _: Operand) -> DbResult<()>;
+            fn code_in(&mut self, _: &mut CompileContext<'_, '_, '_>, _: &Expr, _: Operand, _: Operand, _: &mut crate::expr::emit::ExprCodeState) -> DbResult<()>;
         }
     }
 

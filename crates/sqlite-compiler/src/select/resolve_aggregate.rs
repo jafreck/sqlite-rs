@@ -28,7 +28,7 @@ use crate::{
     build::sources_txn::subquery_detach,
     expr::{
         ast_affinity::key_collation,
-        emit::{ExprEmitServices, ExprEmitter},
+        emit::{ExprCodeState, ExprEmitServices, ExprEmitter},
         matching_aggregates::{
             expr_analyze_agg_list, expr_analyze_aggregates, get_temp_range, get_temp_reg,
             release_temp_range, release_temp_reg, AggregateAst, AggregateScope,
@@ -2008,8 +2008,9 @@ impl ExprEmitServices for DirectAggregate<'_> {
         expr: &Expr,
         if_false: Operand,
         if_null: Operand,
+        state: &mut ExprCodeState,
     ) -> DbResult<()> {
-        self.services.code_in(compile, expr, if_false, if_null)
+        self.services.code_in(compile, expr, if_false, if_null, state)
     }
 }
 
@@ -3181,6 +3182,7 @@ pub(crate) mod tests {
             _: &Expr,
             _: Operand,
             _: Operand,
+            _: &mut ExprCodeState,
         ) -> DbResult<()> {
             panic!("unexpected IN expression")
         }

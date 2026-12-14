@@ -61,6 +61,7 @@ pub(crate) trait ExprEmitServices {
         expr: &Expr,
         if_false: Operand,
         if_null: Operand,
+        state: &mut ExprCodeState,
     ) -> DbResult<()>;
 }
 
@@ -70,14 +71,25 @@ pub(crate) enum SelfTable {
     Registers(Register),
 }
 
-/// Lowers expressions into one VDBE draft.
-pub(crate) struct ExprEmitter<'a, 'scope, 'sql, 'draft> {
-    context: &'a mut CompileContext<'scope, 'sql, 'draft>,
-    services: &'a mut dyn ExprEmitServices,
+#[derive(Default)]
+pub(crate) struct ExprCodeState {
     self_table: Option<SelfTable>,
     trigger: bool,
     computing_generated: Vec<(TableId, usize)>,
     available_generated: Vec<(TableId, usize)>,
+}
+
+impl ExprCodeState {
+    pub(crate) fn has_self_table(&self) -> bool {
+        self.self_table.is_some()
+    }
+}
+
+/// Lowers expressions into one VDBE draft.
+pub(crate) struct ExprEmitter<'a, 'scope, 'sql, 'draft> {
+    context: &'a mut CompileContext<'scope, 'sql, 'draft>,
+    services: &'a mut dyn ExprEmitServices,
+    state: ExprCodeState,
 }
 
 type Temp = (Register, Option<Register>);
@@ -309,11 +321,19 @@ impl<'a, 'scope, 'sql, 'draft> ExprEmitter<'a, 'scope, 'sql, 'draft> {
         Self {
             context,
             services,
-            self_table: None,
-            trigger: false,
-            computing_generated: Vec::new(),
-            available_generated: Vec::new(),
+            state: ExprCodeState::default(),
         }
+    }
+
+    pub(crate) fn with_code_state<T>(
+        &mut self,
+        state: &mut ExprCodeState,
+        emit: impl FnOnce(&mut Self) -> DbResult<T>,
+    ) -> DbResult<T> {
+        mem::swap(&mut self.state, state);
+        let result = emit(self);
+        mem::swap(&mut self.state, state);
+        result
     }
 
     pub(crate) fn with_self_table<T>(
@@ -321,16 +341,16 @@ impl<'a, 'scope, 'sql, 'draft> ExprEmitter<'a, 'scope, 'sql, 'draft> {
         source: SelfTable,
         emit: impl FnOnce(&mut Self) -> DbResult<T>,
     ) -> DbResult<T> {
-        let saved = self.self_table.replace(source);
-        let available = mem::take(&mut self.available_generated);
+        let saved = self.state.self_table.replace(source);
+        let available = mem::take(&mut self.state.available_generated);
         let result = emit(self);
-        self.available_generated = available;
-        self.self_table = saved;
+        self.state.available_generated = available;
+        self.state.self_table = saved;
         result
     }
 
     pub(crate) fn set_trigger_context(&mut self, in_trigger: bool) {
-        self.trigger = in_trigger;
+        self.state.trigger = in_trigger;
     }
 
     fn emit(&mut self, op: Opcode, p1: Operand, p2: Operand, p3: Operand) -> DbResult<Pc> {
@@ -628,14 +648,14 @@ impl<'a, 'scope, 'sql, 'draft> ExprEmitter<'a, 'scope, 'sql, 'draft> {
         let db = self.services.database_for_table(self.context, table)?;
         let def = self.context.catalog_table(db, table)?;
         let col = column(def, index)?;
-        if self.computing_generated.contains(&(table, index))
+        if self.state.computing_generated.contains(&(table, index))
             || col.flags.contains(ColumnFlags::BUSY)
         {
             let error = named_error(b"generated column loop on \"", &col.name, b"\"");
             self.clear_generated_error_offset()?;
             return Err(error);
         }
-        if i32::try_from(self.computing_generated.len()).unwrap_or(i32::MAX) >= limit {
+        if i32::try_from(self.state.computing_generated.len()).unwrap_or(i32::MAX) >= limit {
             self.clear_generated_error_offset()?;
             return Err(sql_error("generated columns nested too deep"));
         }
@@ -647,6 +667,7 @@ impl<'a, 'scope, 'sql, 'draft> ExprEmitter<'a, 'scope, 'sql, 'draft> {
                 .ok_or_else(|| internal("generated column has no generation expression"))?,
         )?;
         let bypass = match self
+            .state
             .self_table
             .ok_or_else(|| internal("missing generated-column row context"))?
         {
@@ -657,10 +678,10 @@ impl<'a, 'scope, 'sql, 'draft> ExprEmitter<'a, 'scope, 'sql, 'draft> {
             }
             SelfTable::Registers(_) => None,
         };
-        self.computing_generated.try_reserve(1)?;
-        self.computing_generated.push((table, index));
+        self.state.computing_generated.try_reserve(1)?;
+        self.state.computing_generated.push((table, index));
         let result = self.expr_code(Some(&expr), target);
-        self.computing_generated.pop();
+        self.state.computing_generated.pop();
         if result.is_err() {
             self.clear_generated_error_offset()?;
         }
@@ -715,6 +736,7 @@ impl<'a, 'scope, 'sql, 'draft> ExprEmitter<'a, 'scope, 'sql, 'draft> {
             return self.expr_code_get_column(table, index, CursorId(cursor), target, flags);
         }
         match self
+            .state
             .self_table
             .ok_or_else(|| internal("missing table-local expression context"))?
         {
@@ -739,18 +761,20 @@ impl<'a, 'scope, 'sql, 'draft> ExprEmitter<'a, 'scope, 'sql, 'draft> {
                 let reg = offset(first, storage_column(def, index)? as usize)?;
                 if bits.intersects(ColumnFlags::GENERATED) {
                     let key = (table, pos);
-                    if self.computing_generated.contains(&key) || bits.contains(ColumnFlags::BUSY) {
+                    if self.state.computing_generated.contains(&key)
+                        || bits.contains(ColumnFlags::BUSY)
+                    {
                         let col = column(self.table(table)?, pos)?;
                         let error = named_error(b"generated column loop on \"", &col.name, b"\"");
                         self.clear_generated_error_offset()?;
                         return Err(error);
                     }
                     if bits.contains(ColumnFlags::NOT_AVAILABLE)
-                        && !self.available_generated.contains(&key)
+                        && !self.state.available_generated.contains(&key)
                     {
                         self.expr_code_generated_column(table, pos, reg)?;
-                        self.available_generated.try_reserve(1)?;
-                        self.available_generated.push(key);
+                        self.state.available_generated.try_reserve(1)?;
+                        self.state.available_generated.push(key);
                     }
                     Ok(reg)
                 } else if real {
@@ -922,7 +946,7 @@ impl ExprEmitter<'_, '_, '_, '_> {
             .with_parse(|p| Ok(mem::take(&mut p.indexed_exprs)))?;
         let result = (|| {
             for item in &list {
-                let cursor = match self.self_table {
+                let cursor = match self.state.self_table {
                     None => Some(item.table_cursor),
                     Some(SelfTable::Cursor(cursor)) if item.table_cursor == cursor => None,
                     Some(_) => continue,
@@ -1555,7 +1579,7 @@ impl ExprEmitter<'_, '_, '_, '_> {
     }
 
     fn code_raise(&mut self, expr: &Expr) -> DbResult<()> {
-        if !self.trigger {
+        if !self.state.trigger {
             return Err(sql_error(
                 "RAISE() may only be used within a trigger-program",
             ));
@@ -1619,12 +1643,21 @@ impl ExprEmitter<'_, '_, '_, '_> {
         offset(reg, i)
     }
 
+    fn code_in(&mut self, expr: &Expr, if_false: Operand, if_null: Operand) -> DbResult<()> {
+        let available = self.state.available_generated.len();
+        let result = self
+            .services
+            .code_in(self.context, expr, if_false, if_null, &mut self.state);
+        // A short-circuiting RHS may not have computed every generated column.
+        self.state.available_generated.truncate(available);
+        result
+    }
+
     fn code_in_value(&mut self, expr: &Expr, target: Register) -> DbResult<()> {
         let if_false = self.label()?;
         let if_null = self.label()?;
         self.null(target)?;
-        self.services
-            .code_in(self.context, expr, Lab(if_false), Lab(if_null))?;
+        self.code_in(expr, Lab(if_false), Lab(if_null))?;
         self.integer(1, target)?;
         self.context.resolve_label(if_false)?;
         self.emit(Opcode::AddImm, Reg(target), Int(0), Int(0))?;
@@ -2274,19 +2307,14 @@ impl ExprEmitter<'_, '_, '_, '_> {
             )?,
             TK_IN if on_true => {
                 let end = self.label()?;
-                self.services.code_in(
-                    self.context,
-                    expr,
-                    Lab(end),
-                    if on_null { dest } else { Lab(end) },
-                )?;
+                self.code_in(expr, Lab(end), if on_null { dest } else { Lab(end) })?;
                 self.goto(dest)?;
                 self.context.resolve_label(end)?;
             }
-            TK_IN if on_null => self.services.code_in(self.context, expr, dest, dest)?,
+            TK_IN if on_null => self.code_in(expr, dest, dest)?,
             TK_IN => {
                 let end = self.label()?;
-                self.services.code_in(self.context, expr, dest, Lab(end))?;
+                self.code_in(expr, dest, Lab(end))?;
                 self.context.resolve_label(end)?;
             }
             _ if expr.always_true() || expr.always_false() => {
@@ -2948,6 +2976,7 @@ mod tests {
             _: &Expr,
             if_false: Operand,
             if_null: Operand,
+            _: &mut ExprCodeState,
         ) -> DbResult<()> {
             let dest = match self.in_outcome.expect("unexpected IN lowering") {
                 InOutcome::Match => return Ok(()),

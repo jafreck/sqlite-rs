@@ -2222,6 +2222,7 @@ mod tests {
             _: &Expr,
             _: Operand,
             _: Operand,
+            _: &mut crate::expr::emit::ExprCodeState,
         ) -> DbResult<()> {
             unreachable!()
         }

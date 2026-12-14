@@ -1172,6 +1172,35 @@ fn optimize_restores_the_connections_analysis_limit_after_nested_analysis() {
 }
 
 #[test]
+fn check_in_reads_the_current_row_on_both_sides() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE TABLE t(a CHECK (a IN (111,222,333)), b, c,
+                                 CHECK ((a IN (b,c)) = 1));
+                   INSERT INTO t VALUES (111,0,111), (222,222,0), (NULL,1,2);
+                   UPDATE t SET c = 222 WHERE a = 222;"),
+            None,
+        )
+        .unwrap();
+    for (sql, message) in [
+        (
+            b"INSERT INTO t VALUES (444,444,0)".as_slice(),
+            b"CHECK constraint failed: a IN (111,222,333)".as_slice(),
+        ),
+        (
+            b"UPDATE t SET b = 0, c = 0 WHERE a = 222".as_slice(),
+            b"CHECK constraint failed: (a IN (b,c)) = 1".as_slice(),
+        ),
+    ] {
+        let error = runtime.exec(Some(sql), None).unwrap_err();
+        assert_eq!(error.code.primary(), ResultCode::CONSTRAINT);
+        assert_eq!(error.message_bytes(), message);
+    }
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
 fn stored_generated_columns_survive_schema_loading_for_multi_row_insert() {
     let mut runtime = memory();
     runtime
@@ -1676,6 +1705,107 @@ fn fts3_and_fts4_run_match_across_savepoint_and_schema_reload() {
         assert_eq!(error.message_bytes(), b"no such table: docs_segdir");
         assert_eq!(runtime.close(), ResultCode::OK);
     }
+}
+
+#[test]
+fn fts4_shadow_errors_use_result_code_messages_but_match_errors_keep_detail() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE TABLE content(body);
+                   CREATE VIRTUAL TABLE external_docs USING fts4(body, content=content);
+                   CREATE VIRTUAL TABLE docs USING fts4(body);
+                   INSERT INTO docs VALUES ('hello');
+                   DROP TABLE content;"),
+            None,
+        )
+        .unwrap();
+    let missing = runtime
+        .exec(Some(b"SELECT * FROM external_docs"), None)
+        .unwrap_err();
+    assert_eq!(missing, DbError::new(ResultCode::ERROR, "SQL logic error"));
+    let malformed = runtime
+        .exec(Some(b"SELECT * FROM docs WHERE docs MATCH '\"unterminated'"), None)
+        .unwrap_err();
+    assert!(malformed.message_bytes().starts_with(b"malformed MATCH expression"));
+    runtime
+        .exec(Some(b"UPDATE docs_segdir SET root = x'000568656c6c6f7f'"), None)
+        .unwrap();
+    let corrupt = runtime
+        .exec(Some(b"SELECT * FROM docs WHERE docs MATCH 'hello'"), None)
+        .unwrap_err();
+    assert_eq!(corrupt.code.primary(), ResultCode::CORRUPT);
+    assert_eq!(corrupt.message_bytes(), b"database disk image is malformed");
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
+fn fts4_update_reports_a_code_only_error_for_unsafe_compression() {
+    use crate::main::part_01::{sqlite3_create_function, FunctionCallbacks};
+    use core::sqliteint::SQLITE_FUNC_DIRECT;
+
+    let mut runtime = memory();
+    assert_eq!(
+        sqlite3_create_function(
+            &mut runtime.db,
+            b"compress_value",
+            1,
+            Encoding::Utf8 as u32 | SQLITE_FUNC_DIRECT,
+            FunctionCallbacks::Scalar(Arc::new(|_, _| {
+                panic!("direct-only compression function was called from FTS4 DDL");
+            })),
+        ),
+        ResultCode::OK
+    );
+    runtime
+        .exec(
+            Some(b"CREATE VIRTUAL TABLE docs USING fts4(x, compress=compress_value, uncompress=compress_value)"),
+            None,
+        )
+        .unwrap();
+    let error = runtime
+        .exec(Some(b"INSERT INTO docs VALUES ('hello')"), None)
+        .unwrap_err();
+    assert_eq!(error, DbError::new(ResultCode::ERROR, "SQL logic error"));
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
+fn fts5_update_from_preserves_unassigned_columns_and_their_tokens() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE VIRTUAL TABLE docs USING fts5(title, summary, body);
+                   INSERT INTO docs VALUES ('first', NULL, 'apple'), ('second', 'apple', 'banana');
+                   UPDATE docs SET summary = src.body FROM docs AS src WHERE docs.rowid = src.rowid + 1;
+                   CREATE TABLE updates(id, body);
+                   INSERT INTO updates VALUES (1, 'apricot'), (2, 'blueberry');
+                   UPDATE docs SET body = updates.body FROM updates WHERE docs.rowid = updates.id;"),
+            None,
+        )
+        .unwrap();
+    let mut rows = Vec::new();
+    runtime
+        .exec(
+            Some(b"SELECT title, summary, body FROM docs WHERE docs MATCH 'first OR apple' ORDER BY rowid"),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap().to_vec());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            [Some(b"first".to_vec()), None, Some(b"apricot".to_vec())],
+            [
+                Some(b"second".to_vec()),
+                Some(b"apple".to_vec()),
+                Some(b"blueberry".to_vec())
+            ],
+        ]
+    );
+    assert_eq!(runtime.close(), ResultCode::OK);
 }
 
 #[test]

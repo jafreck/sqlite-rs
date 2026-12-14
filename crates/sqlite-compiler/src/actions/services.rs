@@ -10,7 +10,7 @@ use crate::alter::{RenameProvenance, RenameServices};
 use crate::build::{catalog, tables};
 use crate::expr::analysis_subqueries as subquery;
 use crate::expr::ast_affinity::{self as ast, AstCopy};
-use crate::expr::emit::ExprEmitServices;
+use crate::expr::emit::{ExprCodeState, ExprEmitServices};
 use crate::expr::matching_aggregates::{expr_compare, AggregateAst, ExprComparison};
 use crate::resolve::{self, Resolver, ResolverServices};
 use crate::select::{emit, output, resolve_aggregate, rewrite};
@@ -236,8 +236,9 @@ impl ExprEmitServices for CompilerActions {
         expr: &Expr,
         if_false: Operand,
         if_null: Operand,
+        state: &mut ExprCodeState,
     ) -> DbResult<()> {
-        subquery::expr_code_in(ctx, self, expr, if_false, if_null, false)
+        subquery::expr_code_in(ctx, self, expr, if_false, if_null, state)
     }
 }
 
@@ -626,7 +627,14 @@ impl WhereCodeServices for CompilerActions {
         ctx: &mut Context<'_, '_, '_>,
         expr: &Expr,
     ) -> DbResult<InLoopIndex> {
-        let index = subquery::find_in_index(ctx, self, expr, InIndexFlags::LOOP, false, false)?;
+        let index = subquery::find_in_index(
+            ctx,
+            self,
+            expr,
+            InIndexFlags::LOOP,
+            false,
+            &mut ExprCodeState::default(),
+        )?;
         Ok(InLoopIndex {
             kind: index.kind,
             cursor: index
@@ -642,7 +650,15 @@ impl WhereCodeServices for CompilerActions {
         expr: &Expr,
         cursor: CursorId,
     ) -> DbResult<()> {
-        subquery::code_rhs_of_in(ctx, self, expr, cursor, InRhsBloom::Disallow, false).map(|_| ())
+        subquery::code_rhs_of_in(
+            ctx,
+            self,
+            expr,
+            cursor,
+            InRhsBloom::Disallow,
+            &mut ExprCodeState::default(),
+        )
+        .map(|_| ())
     }
 
     fn expr_affinity(&mut self, ctx: &mut Context<'_, '_, '_>, expr: &Expr) -> DbResult<Affinity> {

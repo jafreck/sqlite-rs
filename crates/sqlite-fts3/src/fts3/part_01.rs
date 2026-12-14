@@ -2,7 +2,7 @@
 
 use crate::fts3_eval::{eval_start_with_term_reader, fts3_eval_next, new_reader};
 use crate::fts3_expr::fts3_expr_parse;
-use crate::fts3_snippet::set_result_error_code;
+use crate::fts3_snippet::{result_code_error, set_result_error_code};
 use crate::fts3_tokenizer::{
     c_string, copy_bytes, fts3_init_tokenizer, fts3_is_id_char, fts3_next_token, Fts3Registry,
 };
@@ -1677,7 +1677,7 @@ pub fn fts3_next_method(
     if cursor.search >= FTS3_FULLTEXT_SEARCH {
         let result = fts3_eval_next(host, table, cursor);
         write::fts3_segments_close(host, table);
-        return result;
+        return result.map_err(|error| result_code_error(error.code));
     }
     let stmt = cursor
         .statement
@@ -1694,6 +1694,7 @@ pub fn fts3_next_method(
             result.and(host.reset(stmt))
         }
     })
+    .map_err(|error| result_code_error(error.code))
 }
 
 fn docid_range(value: Option<FunctionValue<'_>>, default: i64) -> DbResult<i64> {
@@ -1782,23 +1783,28 @@ pub fn fts3_filter_method(
                     &[text(&table.read_expr_list), text(direction)],
                 )?
             };
-            cursor.statement = Some(with_content_lock(table, |table| {
-                write::fts3_prepare_stmt(
-                    host,
-                    table,
-                    &sql,
-                    PrepareLifetime::Persistent,
-                    PrepareVtabs::Allow,
-                )
-            })?);
+            cursor.statement = Some(
+                with_content_lock(table, |table| {
+                    write::fts3_prepare_stmt(
+                        host,
+                        table,
+                        &sql,
+                        PrepareLifetime::Persistent,
+                        PrepareVtabs::Allow,
+                    )
+                })
+                .map_err(|error| result_code_error(error.code))?,
+            );
         }
         FTS3_DOCID_SEARCH => {
             let value = primary
                 .ok_or_else(|| misuse("missing FTS3 rowid constraint"))?
                 .copy_cell()?
                 .into_value()?;
-            let stmt = cursor_seek_stmt(host, table, cursor)?;
-            host.bind(stmt, 1, value)?;
+            let stmt = cursor_seek_stmt(host, table, cursor)
+                .map_err(|error| result_code_error(error.code))?;
+            host.bind(stmt, 1, value)
+                .map_err(|error| result_code_error(error.code))?;
         }
         _ => {
             let column = i32::from(cursor.search - FTS3_FULLTEXT_SEARCH);
@@ -1821,7 +1827,8 @@ pub fn fts3_filter_method(
                 eval_start_with_term_reader(host, table, cursor, &mut fts3_term_seg_reader_cursor)
             });
             write::fts3_segments_close(host, table);
-            result?;
+            // Only parsing MATCH supplies a diagnostic to xFilter's caller.
+            result.map_err(|error| result_code_error(error.code))?;
         }
     }
     fts3_next_method(host, table, cursor)
@@ -1870,7 +1877,9 @@ pub fn fts3_column_method(
         }
         _ => {
             let column = if column == ncol + 2 { ncol } else { column };
-            if fts3_cursor_seek(host, table, cursor)? {
+            if fts3_cursor_seek(host, table, cursor)
+                .map_err(|error| result_code_error(error.code))?
+            {
                 let stmt = cursor
                     .statement
                     .ok_or_else(|| misuse("missing FTS3 content statement"))?;
@@ -3081,10 +3090,9 @@ mod tests {
                 &[],
             )
             .unwrap_err();
-            assert_eq!(
-                error,
-                DbError::new(ResultCode::ERROR, "unsafe use of virtual table \"source\"")
-            );
+            assert_eq!(error, DbError::new(ResultCode::ERROR, "SQL logic error"));
+            assert_eq!(host.plain_sql, [b"SELECT * FROM 'main'.'source'"]);
+            assert!(cursor.statement.is_none());
         }
     }
 

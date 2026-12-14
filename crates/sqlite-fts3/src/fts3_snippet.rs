@@ -124,6 +124,10 @@ fn reserve<T>(output: &mut Vec<T>, count: usize) -> DbResult<()> {
 }
 
 pub(crate) fn set_result_error_code(ctx: &mut dyn FunctionContext, code: ResultCode) {
+    ctx.set_error(result_code_error(code));
+}
+
+pub(crate) fn result_code_error(code: ResultCode) -> DbError {
     const ABORT_ROLLBACK: ResultCode = ResultCode(ResultCode::ABORT.0 | (2 << 8));
     let message = match code {
         ABORT_ROLLBACK => "abort due to ROLLBACK",
@@ -158,7 +162,7 @@ pub(crate) fn set_result_error_code(ctx: &mut dyn FunctionContext, code: ResultC
             _ => "unknown error",
         },
     };
-    ctx.set_error(DbError::new(code, message));
+    DbError::new(code, message)
 }
 
 fn fts3_expr_iterate2(

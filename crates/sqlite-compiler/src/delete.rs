@@ -1952,7 +1952,7 @@ pub(crate) mod tests {
         unused! {
             [&] fn aggregate(AggInfoId) -> DbResult<&AggInfo>;
             [&mut] fn code_subselect(&mut Context<'_, '_, '_>, &Expr) -> DbResult<Register>;
-            [&mut] fn code_in(&mut Context<'_, '_, '_>, &Expr, Operand, Operand) -> DbResult<()>;
+            [&mut] fn code_in(&mut Context<'_, '_, '_>, &Expr, Operand, Operand, &mut crate::expr::emit::ExprCodeState) -> DbResult<()>;
         }
     }
 

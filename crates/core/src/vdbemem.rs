@@ -2017,6 +2017,7 @@ struct ScopedCallbackOptions<'a> {
     host: Option<&'a mut dyn FunctionHost>,
     argument_aux_data: Option<&'a mut dyn ArgumentAuxData>,
     retain_result_payload: bool,
+    preserve_no_change: bool,
 }
 
 /// Observable outputs of one aggregate step, including when the callback fails.
@@ -2632,6 +2633,7 @@ impl Mem<'_> {
                 host,
                 argument_aux_data,
                 retain_result_payload: true,
+                preserve_no_change: false,
             },
         )
     }
@@ -2657,6 +2659,7 @@ impl Mem<'_> {
                 host,
                 argument_aux_data,
                 retain_result_payload: true,
+                preserve_no_change: false,
             },
         )
     }
@@ -2707,6 +2710,24 @@ impl Mem<'_> {
         )
     }
 
+    /// xColumn may leave the caller's no-change marker in place by not setting a result.
+    pub fn call_virtual_column(
+        &mut self,
+        callback: impl FnOnce(&mut dyn FunctionContext) -> DbResult<()>,
+    ) -> DbResult<()> {
+        self.call_scoped_callback_inner(
+            |mut ctx| {
+                let result = callback(&mut ctx);
+                ctx.finish().and(result)
+            },
+            None,
+            ScopedCallbackOptions {
+                preserve_no_change: true,
+                ..ScopedCallbackOptions::default()
+            },
+        )
+    }
+
     fn call_scoped_callback_inner(
         &mut self,
         callback: impl FnOnce(CallbackContext<'_, '_, '_>) -> DbResult<()>,
@@ -2717,7 +2738,7 @@ impl Mem<'_> {
         let mut state = None;
         if options.retain_result_payload {
             self.set_vdbe_result_null();
-        } else {
+        } else if !options.preserve_no_change || !self.is_no_change() {
             self.set_null();
         }
         let mut ctx = CallbackContext::new(self, &mut state, &connection);

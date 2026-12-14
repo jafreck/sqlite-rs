@@ -1961,7 +1961,7 @@ mod tests {
             fn database_for_table(&self, _: &Context<'_, '_, '_>, _: TableId) -> DbResult<DbId>;
             fn aggregate(&self, _: AggInfoId) -> DbResult<&AggInfo>;
             fn code_subselect(&mut self, _: &mut Context<'_, '_, '_>, _: &Expr) -> DbResult<Register>;
-            fn code_in(&mut self, _: &mut Context<'_, '_, '_>, _: &Expr, _: Operand, _: Operand) -> DbResult<()>;
+            fn code_in(&mut self, _: &mut Context<'_, '_, '_>, _: &Expr, _: Operand, _: Operand, _: &mut crate::expr::emit::ExprCodeState) -> DbResult<()>;
         }
     }
 
