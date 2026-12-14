@@ -4,7 +4,7 @@ use super::{
     checkpoint_sync_flags, wal_sync_flags, ExclusiveMode, Wal, WalCloseMode, WalFrame,
     WalSavepoint, WalUndoPage,
 };
-use crate::pager::Pgno;
+use crate::pager::{lock_database_file, Pgno};
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
 use core::random::sqlite3_randomness;
 use core::sqliteint::{
@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use vfs::os::{
     os_delete, os_open, FileControl, LockLevel, OpenFlags, OsFile, ShmLock, ShmMapping, SyncFlags,
-    Vfs, VfsEntropy, IOERR_SHMMAP, IOERR_SHORT_READ, WAL_LOCK_COUNT,
+    Vfs, VfsEntropy, IOERR_LOCK, IOERR_SHMMAP, IOERR_SHORT_READ, WAL_LOCK_COUNT,
 };
 use vfs::os_unix::part_02::READONLY_CANTINIT;
 
@@ -328,8 +328,13 @@ fn misuse(message: &'static str) -> DbError {
 }
 
 fn db_file(db: &Mutex<OsFile>) -> DbResult<MutexGuard<'_, OsFile>> {
-    db.lock()
-        .map_err(|_| DbError::new(ResultCode::IOERR, "WAL database file lock is poisoned"))
+    lock_database_file(db).map_err(|error| {
+        if error.code == IOERR_LOCK {
+            DbError::new(ResultCode::IOERR, "WAL database file lock is poisoned")
+        } else {
+            error
+        }
+    })
 }
 
 enum ReadAttempt {

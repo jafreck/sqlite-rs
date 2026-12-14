@@ -4,7 +4,7 @@
 
 use crate::bitvec::Bitvec;
 use crate::btmutex::{BtreeId, BtreeMutex, ConnectionId};
-use crate::pager::{super_journal_page, DbPage, Pager, Pgno};
+use crate::pager::{super_journal_page, DbPage, Pager, PagerFilenames, Pgno};
 use core::sqliteint::{DbError, DbResult, KeyInfo, ResultCode, Schema};
 use core::sqlitelimit::SQLITE_MAX_PAGE_SIZE;
 use std::num::NonZeroU32;
@@ -399,6 +399,7 @@ pub struct BtShared {
     pub(super) gate: Arc<BtreeMutex>,
     pub(super) state: BtreeData,
     pub(super) sharable: bool,
+    pub(super) filenames: Option<Arc<PagerFilenames>>,
 }
 
 pub(super) struct BtreeData {
@@ -505,6 +506,7 @@ impl BtShared {
     pub fn new(state: BtSharedState, sharable: bool) -> Self {
         Self {
             gate: Arc::new(BtreeMutex::default()),
+            filenames: state.pager.filename_handle(),
             state: BtreeData {
                 slot: Mutex::new(DataSlot {
                     state: Some(state),

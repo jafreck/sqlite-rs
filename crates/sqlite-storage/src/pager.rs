@@ -10,6 +10,7 @@ use core::sqliteint::{
 use core::status::PagerEvent;
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use vfs::os::{OpenFlags, OsFile, Vfs};
 
@@ -81,6 +82,74 @@ pub fn super_journal_page(page_size: NonZeroU32) -> Pgno {
 }
 
 pub type PageReinitializer = Box<dyn FnMut(&DbPage) + Send>;
+
+/// Immutable filename data allocated at pager open. Cloning the shared
+/// handle does not allocate or copy paths or URI parameters.
+#[derive(Debug)]
+pub struct PagerFilenames {
+    database: Option<FileName>,
+    journal: Option<FileName>,
+    wal: Option<FileName>,
+    hide_database: bool,
+}
+
+impl PagerFilenames {
+    /// `None` represents SQLite's empty public filename for memory and
+    /// unnamed temporary databases, not a missing B-tree.
+    pub fn database(&self) -> Option<&FileName> {
+        if self.hide_database {
+            None
+        } else {
+            self.database.as_ref()
+        }
+    }
+
+    pub fn journal(&self) -> Option<&FileName> {
+        self.journal.as_ref()
+    }
+
+    pub fn wal(&self) -> Option<&FileName> {
+        self.wal.as_ref()
+    }
+}
+
+/// Opaque identity of a pager file slot, not a file or permission to do I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PagerFileIdentity(u64);
+
+impl PagerFileIdentity {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut id = NEXT.load(Relaxed);
+        loop {
+            let next = id
+                .checked_add(1)
+                .expect("pager file identity space exhausted");
+            match NEXT.compare_exchange_weak(id, next, Relaxed, Relaxed) {
+                Ok(_) => return Self(id),
+                Err(current) => id = current,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalFileIdentity {
+    /// The rollback slot exists before the journal opens and keeps its ID
+    /// across openings, including transitions between memory and disk.
+    Rollback { id: PagerFileIdentity, open: bool },
+    /// The active WAL has a new identity each time its handle is opened.
+    Wal(PagerFileIdentity),
+}
+
+/// Borrowed storage-only information used to service B-tree file controls.
+#[doc(hidden)]
+pub struct PagerFileAccess<'a> {
+    pub(crate) vfs: &'a Arc<dyn Vfs>,
+    pub(crate) database_file: Option<&'a Arc<Mutex<OsFile>>>,
+    pub(crate) database_id: PagerFileIdentity,
+    pub(crate) journal_id: JournalFileIdentity,
+}
 
 /// The closing connection's SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -177,6 +246,15 @@ pub trait Pager: Send {
     fn data_version(&self) -> u32;
     fn memory_used(&self) -> i32;
     fn filename(&self, null_if_memdb: bool) -> Option<&FileName>;
+    /// Alternate pager implementations may not support shared filenames.
+    fn filename_handle(&self) -> Option<Arc<PagerFilenames>> {
+        None
+    }
+    /// Alternate pager implementations may not support file-control access.
+    #[doc(hidden)]
+    fn file_access(&self) -> Option<PagerFileAccess<'_>> {
+        None
+    }
     fn vfs(&self) -> &dyn Vfs;
     fn file(&self) -> Option<&Mutex<OsFile>>;
     fn journal_file(&mut self) -> JournalHandle<'_>;
@@ -192,6 +270,8 @@ pub trait Pager: Send {
     fn rekey(&mut self, page: &DbPage, number: Pgno, flags: u16) -> DbResult<()>;
     fn lock_page(&self) -> Pgno;
 }
+
+pub(crate) use access::{dispatch_file_control, lock_database_file};
 
 #[cfg(test)]
 mod tests {

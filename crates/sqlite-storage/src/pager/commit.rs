@@ -3,9 +3,9 @@
 use crate::bitvec::Bitvec;
 use crate::btreeint::SQLITE_FILE_HEADER;
 use crate::pager::access::{MainJournal, PagerAccess, PagerAccessOps, PagerSavepoint, PagerState};
-use crate::pager::{super_journal_page, DbPage, JournalMode, LockingMode, Pgno};
+use crate::pager::{lock_database_file, super_journal_page, DbPage, JournalMode, LockingMode, Pgno};
 use crate::pcache::{header_size, PGHDR_CLEAN, PGHDR_DIRTY, PGHDR_NEED_SYNC};
-use crate::wal::{checkpoint_sync_flags, part_01::WriteAheadLog, Wal, WalCloseMode};
+use crate::wal::{checkpoint_sync_flags, WalCloseMode};
 use core::sqliteint::{
     BackupObserver, Bitvec as _, CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName,
     InterruptFlag, ResultCode, SavepointOp,
@@ -56,6 +56,12 @@ pub enum JournalHandle<'a> {
 }
 
 static BUILTIN_MEMDB_VFS: OnceLock<Arc<dyn Vfs>> = OnceLock::new();
+
+pub(super) fn is_builtin_memdb_vfs(vfs: &Arc<dyn Vfs>) -> bool {
+    BUILTIN_MEMDB_VFS
+        .get()
+        .is_some_and(|builtin| Arc::ptr_eq(builtin, vfs))
+}
 
 /// Record the storage-owned memdb VFS when registering it, independently of
 /// its registry name and the backing flags it returns on open.
@@ -380,7 +386,7 @@ impl PagerAccess {
                     && self.lock_db(LockLevel::Reserved).is_ok()
             };
             if locked {
-                if let Some(name) = &self.journal_name {
+                if let Some(name) = self.filenames.journal() {
                     let _ = os_delete(self.vfs.as_ref(), filename_path(name), false);
                 }
             }
@@ -427,7 +433,7 @@ impl PagerAccess {
         !self.no_lock
             && self.file.as_deref().is_some_and(|file| {
                 self.locking_mode == LockingMode::Exclusive
-                    || file.lock().is_ok_and(|file| {
+                    || lock_database_file(file).is_ok_and(|file| {
                         file.io_methods()
                             .is_some_and(|methods| methods.version >= 2 && methods.shared_memory)
                     })
@@ -462,22 +468,7 @@ impl PagerAccess {
             if exclusive {
                 self.lock_exclusive_for_wal()?;
             }
-            let db = self
-                .file
-                .as_ref()
-                .ok_or_else(|| misuse("WAL has no database file"))?;
-            let name = self
-                .wal_name
-                .as_ref()
-                .ok_or_else(|| misuse("WAL has no filename"))?;
-            self.wal = Some(Box::new(WriteAheadLog::open(
-                Arc::clone(&self.vfs),
-                Arc::clone(db),
-                name,
-                exclusive,
-                self.journal_size_limit,
-            )?));
-            Ok(())
+            self.open_wal_file(exclusive)
         })();
         ops.refresh_mmap_limit(self);
         result
@@ -496,8 +487,8 @@ impl PagerAccess {
         if self.wal.is_none() {
             self.lock_db(LockLevel::Shared)?;
             let name = self
-                .wal_name
-                .as_ref()
+                .filenames
+                .wal()
                 .ok_or_else(|| misuse("WAL has no filename"))?;
             if os_access(self.vfs.as_ref(), filename_path(name), Access::Exists)? {
                 self.open_wal_handle(ops)?;
@@ -506,6 +497,7 @@ impl PagerAccess {
         if self.wal.is_some() {
             self.lock_exclusive_for_wal()?;
             let wal = self.wal.take().expect("WAL handle was opened");
+            self.wal_id = None;
             let page_size = self.page_size.get() as usize;
             let result = wal.close(
                 interrupt,
@@ -620,15 +612,10 @@ impl PagerAccess {
     }
 
     pub fn filename(&self, null_if_memdb: bool) -> Option<&FileName> {
-        if null_if_memdb
-            && (self.memory
-                || BUILTIN_MEMDB_VFS
-                    .get()
-                    .is_some_and(|builtin| Arc::ptr_eq(builtin, &self.vfs)))
-        {
-            None
+        if null_if_memdb {
+            self.filenames.database()
         } else {
-            self.filename.as_ref()
+            self.filenames.database.as_ref()
         }
     }
 
@@ -651,7 +638,7 @@ impl PagerAccess {
     }
 
     pub fn journal_name(&self) -> Option<&FileName> {
-        self.journal_name.as_ref()
+        self.filenames.journal()
     }
 
     pub fn page_refcount(&self, page: &DbPage) -> u64 {
@@ -1431,7 +1418,7 @@ mod tests {
                     CheckpointOutcome::Complete(None),
                 );
                 assert!(pager.wal.is_none());
-                assert!(!filename_path(pager.wal_name.as_ref().unwrap()).exists());
+                assert!(!filename_path(pager.filenames.wal().unwrap()).exists());
                 assert_eq!(pager.lock, Some(LockLevel::None));
             }
         }
@@ -1601,7 +1588,7 @@ mod tests {
 
         let mut reader = open_with_vfs(&database, 0, vfs);
         reader.shared_lock(&mut ops).unwrap();
-        let wal_path = filename_path(pager.wal_name.as_ref().unwrap()).to_path_buf();
+        let wal_path = filename_path(pager.filenames.wal().unwrap()).to_path_buf();
         let frames = fs::read(&wal_path).unwrap();
         assert_eq!(
             pager.close_wal(&interrupt, &mut ops).unwrap_err().code,

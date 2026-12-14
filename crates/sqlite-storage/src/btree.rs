@@ -4,14 +4,17 @@
 
 use crate::btmutex::{BtreeGuard, BtreeId, BtreeLocks, ConnectionId};
 use crate::btreeint::{BtSharedState, BtreeState, CursorData, TableLockKind};
-use crate::pager::{ClosePolicy, Pgno, PAGER_MEMORY, PAGER_OMIT_JOURNAL};
+use crate::pager::{
+    dispatch_file_control, ClosePolicy, JournalFileIdentity, PagerFileAccess, PagerFileIdentity,
+    PagerFilenames, Pgno, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
+};
 use core::sqliteint::{
     CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName, InterruptFlag, KeyInfo,
     ResultCode, SavepointOp, Schema, UnpackedRecord, Value,
 };
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex};
-use vfs::os::{OpenFlags, Vfs};
+use vfs::os::{FileControl, OpenFlags, Vfs};
 
 pub use crate::btreeint::{BtShared, TransactionState};
 
@@ -153,6 +156,57 @@ impl Btree {
 
     pub fn id(&self) -> BtreeId {
         self.binding.tree
+    }
+
+    /// Return the original pager filename data without copying it or borrowing
+    /// mutable B-tree state.
+    pub fn pager_filenames(&self) -> DbResult<Arc<PagerFilenames>> {
+        self.shared
+            .filenames
+            .clone()
+            .ok_or_else(|| DbError::new(ResultCode::NOTFOUND, "pager has no shared filename data"))
+    }
+
+    /// Return the same VFS instance the pager uses, not the registry default.
+    pub fn pager_vfs(&self, guard: &BtreeGuard<'_>) -> DbResult<Arc<dyn Vfs>> {
+        self.with_pager_files(guard, |files| Arc::clone(files.vfs))
+    }
+
+    /// The database slot has an identity even if a temporary or in-memory
+    /// database has not opened a VFS file.
+    pub fn database_file_identity(&self, guard: &BtreeGuard<'_>) -> DbResult<PagerFileIdentity> {
+        self.with_pager_files(guard, |files| files.database_id)
+    }
+
+    /// The journal slot SQLite would return now: the live WAL if open,
+    /// otherwise the rollback slot (even if it is unopened).
+    pub fn journal_file_identity(&self, guard: &BtreeGuard<'_>) -> DbResult<JournalFileIdentity> {
+        self.with_pager_files(guard, |files| files.journal_id)
+    }
+
+    /// Delegate an xFileControl to the database file, or return NOTFOUND if
+    /// the file is unopened. The callback retains logical B-tree admission
+    /// but can reenter metadata access. Recursive control of the same file
+    /// cannot take a second mutable borrow and returns LOCKED.
+    pub fn file_control(&self, guard: &BtreeGuard<'_>, control: FileControl<'_>) -> DbResult<()> {
+        let file = self
+            .with_pager_files(guard, |files| files.database_file.cloned())?
+            .ok_or_else(|| DbError::new(ResultCode::NOTFOUND, "no VFS file methods"))?;
+        dispatch_file_control(&file, control)
+    }
+
+    fn with_pager_files<T>(
+        &self,
+        guard: &BtreeGuard<'_>,
+        read: impl FnOnce(PagerFileAccess<'_>) -> T,
+    ) -> DbResult<T> {
+        self.binding.check(guard)?;
+        let state = self.shared.state.lock()?;
+        state
+            .pager
+            .file_access()
+            .map(read)
+            .ok_or_else(|| DbError::new(ResultCode::NOTFOUND, "pager has no file-control access"))
     }
 
     pub fn read_view(&self, guard: &BtreeGuard<'_>) -> DbResult<BtreeReadView> {

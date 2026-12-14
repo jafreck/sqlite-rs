@@ -4,7 +4,7 @@ use crate::btmutex::BtreeGuard;
 use crate::btree::transaction::{begin_transaction, commit, BeginOptions, CommitOptions};
 use crate::btree::{Btree, TransactionRequest, TransactionState};
 use crate::pager::commit::set_builtin_memdb_vfs;
-use crate::pager::{Pager, Pgno};
+use crate::pager::{lock_database_file, Pager, Pgno};
 use core::global::SQLITE3_CONFIG;
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
 use core::sqliteint::{BusyHandler, DbError, DbResult, FileName, ResultCode};
@@ -15,8 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 use vfs::os::{
     os_current_time_int64, vfs_find, vfs_register, Access, ExtensionLibrary, FileControl, FullPath,
-    IoMethods, LockLevel, OpenFlags, SyncFlags, Vfs, VfsFile, IOERR_LOCK, IOERR_SHORT_READ,
-    IOERR_WRITE,
+    IoMethods, LockLevel, OpenFlags, SyncFlags, Vfs, VfsFile, IOERR_SHORT_READ, IOERR_WRITE,
 };
 
 const OPEN_MEMORY: OpenFlags = OpenFlags::from_bits(0x80);
@@ -608,8 +607,7 @@ pub fn is_memdb(vfs: &Arc<dyn Vfs>) -> bool {
 
 fn transfer(pager: &dyn Pager, image: &mut ImageTransfer) -> DbResult<()> {
     let file = pager.file().ok_or_else(not_found)?;
-    file.lock()
-        .map_err(|_| DbError::new(IOERR_LOCK, "pager file guard is poisoned"))?
+    lock_database_file(file)?
         .file_control(FileControl::Custom {
             opcode: IMAGE_TRANSFER,
             argument: image,

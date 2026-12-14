@@ -7,9 +7,10 @@ use super::state::{
     IOCAP_SAFE_APPEND, MAGIC, MAX_SECTOR_SIZE, SPILL_OFF, SPILL_ROLLBACK,
 };
 use super::{
-    super_journal_page, ClosePolicy, DbPage, JournalMode, LockingMode, PageReinitializer, Pager,
-    Pgno, PAGER_CACHESPILL, PAGER_CKPT_FULLFSYNC, PAGER_FULLFSYNC, PAGER_SYNCHRONOUS_EXTRA,
-    PAGER_SYNCHRONOUS_FULL, PAGER_SYNCHRONOUS_MASK, PAGER_SYNCHRONOUS_OFF,
+    lock_database_file, super_journal_page, ClosePolicy, DbPage, JournalFileIdentity, JournalMode,
+    LockingMode, PageReinitializer, Pager, PagerFileAccess, PagerFilenames, Pgno, PAGER_CACHESPILL,
+    PAGER_CKPT_FULLFSYNC, PAGER_FULLFSYNC, PAGER_SYNCHRONOUS_EXTRA, PAGER_SYNCHRONOUS_FULL,
+    PAGER_SYNCHRONOUS_MASK, PAGER_SYNCHRONOUS_OFF,
 };
 use crate::bitvec::Bitvec;
 use crate::pcache::{PCache, PGHDR_DONT_WRITE, PGHDR_NEED_SYNC};
@@ -26,7 +27,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use vfs::os::{
     os_access, os_delete, os_open, Access, FileControl, LockLevel, OpenFlags, OsFile, SyncFlags,
-    Vfs, IOERR_LOCK, IOERR_SHORT_READ, IOERR_WRITE, SQLITE_DEFAULT_SECTOR_SIZE,
+    Vfs, IOERR_SHORT_READ, IOERR_WRITE, SQLITE_DEFAULT_SECTOR_SIZE,
 };
 
 const IOCAP_SEQUENTIAL: u32 = 0x0400;
@@ -169,9 +170,7 @@ fn truncate_database(pager: &mut PagerAccess, pages: Pgno) -> DbResult<()> {
     let page_size = u64::from(pager.page_size.get());
     let new_size = page_size * u64::from(pages);
     let file = Arc::clone(pager.file.as_ref().expect("open database"));
-    let mut file = file
-        .lock()
-        .map_err(|_| DbError::new(IOERR_LOCK, "pager file guard is poisoned"))?;
+    let mut file = lock_database_file(&file)?;
     let current = file.file_size()?;
     if current != new_size {
         if current > new_size {
@@ -188,7 +187,7 @@ fn truncate_database(pager: &mut PagerAccess, pages: Pgno) -> DbResult<()> {
 }
 
 fn delete_super_journal(pager: &PagerAccess, name: &[u8]) -> DbResult<()> {
-    let Some(ours) = pager.journal_name.as_ref() else {
+    let Some(ours) = pager.filenames.journal() else {
         return Ok(());
     };
     if !super_journal_name(name) {
@@ -480,7 +479,7 @@ impl JournalOps {
                 b"recovered %d pages from %s",
                 &[
                     PrintfArg::Integer(count),
-                    PrintfArg::Text(pager.journal_name.as_ref().map(|name| name.path.as_ref())),
+                    PrintfArg::Text(pager.filenames.journal().map(|name| name.path.as_ref())),
                 ],
                 &mut PrintfContext::default(),
             );
@@ -589,9 +588,7 @@ fn undo_page(
                 .file
                 .as_ref()
                 .ok_or_else(|| misuse("WAL database is not open"))?;
-            let mut file = file
-                .lock()
-                .map_err(|_| DbError::new(IOERR_LOCK, "pager file guard is poisoned"))?;
+            let mut file = lock_database_file(file)?;
             match file.read(page_offset(pgno, pager.page_size), bytes) {
                 Err(error) if error.code == IOERR_SHORT_READ => Ok(()),
                 result => result,
@@ -845,7 +842,7 @@ impl PagerCommitOps for JournalOps {
 
     fn refresh_mmap_limit(&mut self, pager: &mut PagerAccess) {
         let Some(file) = &pager.file else { return };
-        match file.lock() {
+        match lock_database_file(file) {
             Ok(mut file)
                 if file
                     .io_methods()
@@ -857,10 +854,7 @@ impl PagerCommitOps for JournalOps {
                 file.file_control_hint(FileControl::MmapSize(&mut limit));
             }
             Ok(_) => {}
-            Err(_) => diagnostic(Err(DbError::new(
-                IOERR_LOCK,
-                "pager file guard is poisoned",
-            ))),
+            Err(error) => diagnostic(Err(error)),
         }
     }
 }
@@ -929,15 +923,12 @@ impl Pager for JournalPager {
     fn set_busy_handler(&mut self, busy: BusyHandler) {
         self.access.busy = busy;
         if let Some(file) = &self.access.file {
-            match file.lock() {
+            match lock_database_file(file) {
                 Ok(mut file) => file.file_control_hint(FileControl::Custom {
                     opcode: FCNTL_BUSYHANDLER,
                     argument: &mut self.access.busy,
                 }),
-                Err(_) => diagnostic(Err(DbError::new(
-                    IOERR_LOCK,
-                    "pager file guard is poisoned",
-                ))),
+                Err(error) => diagnostic(Err(error)),
             }
         }
     }
@@ -1183,6 +1174,27 @@ impl Pager for JournalPager {
 
     fn filename(&self, null_if_memdb: bool) -> Option<&FileName> {
         self.access.filename(null_if_memdb)
+    }
+
+    fn filename_handle(&self) -> Option<Arc<PagerFilenames>> {
+        Some(Arc::clone(&self.access.filenames))
+    }
+
+    fn file_access(&self) -> Option<PagerFileAccess<'_>> {
+        let pager = &self.access;
+        Some(PagerFileAccess {
+            vfs: &pager.vfs,
+            database_file: pager.file.as_ref(),
+            database_id: pager.database_id,
+            journal_id: if pager.wal.is_some() {
+                JournalFileIdentity::Wal(pager.wal_id.expect("open WAL file identity"))
+            } else {
+                JournalFileIdentity::Rollback {
+                    id: pager.rollback_id,
+                    open: pager.journal.is_some(),
+                }
+            },
+        })
     }
 
     fn vfs(&self) -> &dyn Vfs {

@@ -73,9 +73,10 @@ pub(super) struct PagerAccess {
     pub(super) vfs: Arc<dyn Vfs>,
     pub(super) vfs_flags: OpenFlags,
     pub(super) file: Option<Arc<Mutex<OsFile>>>,
-    pub(super) filename: Option<FileName>,
-    pub(super) journal_name: Option<FileName>,
-    pub(super) wal_name: Option<FileName>,
+    pub(super) filenames: Arc<super::PagerFilenames>,
+    pub(super) database_id: super::PagerFileIdentity,
+    pub(super) rollback_id: super::PagerFileIdentity,
+    pub(super) wal_id: Option<super::PagerFileIdentity>,
     pub(super) state: PagerState,
     /// `None` is an unknown OS lock after a failed unlock in the error state.
     /// Recovery must acquire EXCLUSIVE before trusting the database again.
@@ -423,7 +424,7 @@ impl PagerAccess {
 
     pub(super) fn write_super_journal(&mut self, name: Option<&FileName>) -> DbResult<()> {
         let Some(name) = name.filter(|_| {
-            self.journal_name.is_some()
+            self.filenames.journal().is_some()
                 && self.journal.is_some()
                 && self.journal_mode != JournalMode::Memory
         }) else {
@@ -600,8 +601,8 @@ impl PagerAccess {
             self.journal = None;
             if !self.temporary {
                 let name = self
-                    .journal_name
-                    .as_ref()
+                    .filenames
+                    .journal()
                     .ok_or_else(|| DbError::new(ResultCode::MISUSE, "journal has no filename"))?;
                 os_delete(self.vfs.as_ref(), path(&name.path), self.extra_sync)?;
             }
@@ -788,7 +789,7 @@ mod tests {
         let mut pager = dir.pager();
         let (file, _) = os_open(
             pager.vfs.as_ref(),
-            pager.journal_name.as_ref(),
+            pager.filenames.journal(),
             OpenFlags::MAIN_JOURNAL | OpenFlags::READ_WRITE | OpenFlags::CREATE,
         )
         .unwrap();
@@ -892,7 +893,7 @@ mod tests {
         ] {
             let (file, _) = os_open(
                 pager.vfs.as_ref(),
-                pager.journal_name.as_ref(),
+                pager.filenames.journal(),
                 access | OpenFlags::MAIN_JOURNAL,
             )
             .unwrap();

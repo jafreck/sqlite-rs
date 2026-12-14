@@ -10,7 +10,7 @@ use crate::btree::{
     Btree, BtreeBackup, TransactionRequest, TransactionState, BTREE_SCHEMA_VERSION,
 };
 use crate::btreeint::{BtSharedState, BTS_PAGESIZE_FIXED, BTS_READ_ONLY};
-use crate::pager::{JournalMode, Pager, Pgno, PAGER_GET_READONLY};
+use crate::pager::{lock_database_file, JournalMode, Pager, Pgno, PAGER_GET_READONLY};
 use core::global::SQLITE3_PENDING_BYTE;
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
 use core::sqliteint::{BackupObserver, DbError, DbResult, ResultCode};
@@ -18,7 +18,7 @@ use core::sqlitelimit::{SQLITE_MAX_PAGE_COUNT, SQLITE_MAX_PAGE_SIZE};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, Weak};
-use vfs::os::{FileControl, OsFile, IOERR_LOCK};
+use vfs::os::{FileControl, OsFile};
 
 const FCNTL_OVERWRITE: i32 = 11;
 const LOCKED_SHAREDCACHE: ResultCode = ResultCode(ResultCode::LOCKED.0 | (1 << 8));
@@ -780,11 +780,10 @@ fn copy_pages(
 }
 
 fn db_file(pager: &dyn Pager) -> DbResult<std::sync::MutexGuard<'_, OsFile>> {
-    pager
+    let file = pager
         .file()
-        .ok_or_else(|| misuse("backup destination has no database file"))?
-        .lock()
-        .map_err(|_| DbError::new(IOERR_LOCK, "pager file guard is poisoned"))
+        .ok_or_else(|| misuse("backup destination has no database file"))?;
+    lock_database_file(file)
 }
 
 struct Completion<'a> {

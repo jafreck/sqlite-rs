@@ -9,8 +9,8 @@ use super::state::{path, MAX_SECTOR_SIZE, ROLLBACK_JOURNAL_BUFFER};
 pub(super) use super::state::{PagerAccess, PagerSavepoint, PagerState};
 pub use super::state::{DIRECT_MODE, SPILL_NO_SYNC};
 use super::{
-    super_journal_page, DbPage, JournalMode, LockingMode, PageReinitializer, Pgno,
-    PAGER_GET_NOCONTENT, PAGER_GET_READONLY, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
+    super_journal_page, DbPage, JournalMode, LockingMode, PageReinitializer, PagerFileIdentity,
+    PagerFilenames, Pgno, PAGER_GET_NOCONTENT, PAGER_GET_READONLY, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
     SQLITE_DEFAULT_JOURNAL_SIZE_LIMIT,
 };
 use crate::bitvec::Bitvec;
@@ -30,9 +30,10 @@ use core::sqliteint::{
 use core::sqlitelimit::{
     SQLITE_DEFAULT_PAGE_SIZE, SQLITE_MAX_DEFAULT_PAGE_SIZE, SQLITE_MAX_PAGE_COUNT,
 };
+use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use vfs::os::{
     os_access, os_delete, os_full_pathname, os_open, Access, FileControl, LockLevel, OpenFlags,
     OsFile, SyncFlags, Vfs, IOERR_LOCK, IOERR_MMAP, IOERR_SHORT_READ, IOERR_WRITE,
@@ -163,9 +164,37 @@ fn short_read_ok(result: DbResult<()>) -> DbResult<()> {
     }
 }
 
-fn lock_file(file: &Mutex<OsFile>) -> DbResult<MutexGuard<'_, OsFile>> {
-    file.lock()
-        .map_err(|_| DbError::new(IOERR_LOCK, "pager file guard is poisoned"))
+thread_local! {
+    static IN_FILE_CONTROL: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn lock_database_file(file: &Mutex<OsFile>) -> DbResult<MutexGuard<'_, OsFile>> {
+    let poisoned = || DbError::new(IOERR_LOCK, "pager file guard is poisoned");
+    if IN_FILE_CONTROL.get() {
+        // A VFS callback owns a mutable file borrow. Reentrant storage
+        // operations can read metadata but cannot wait on a borrowed file.
+        return file.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => DbError::new(ResultCode::LOCKED, "database file is in use"),
+            TryLockError::Poisoned(_) => poisoned(),
+        });
+    }
+    file.lock().map_err(|_| poisoned())
+}
+
+pub(crate) fn dispatch_file_control(
+    file: &Mutex<OsFile>,
+    control: FileControl<'_>,
+) -> DbResult<()> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_FILE_CONTROL.set(self.0);
+        }
+    }
+
+    let mut file = lock_database_file(file)?;
+    let _restore = Restore(IN_FILE_CONTROL.replace(true));
+    file.file_control(control)
 }
 
 fn statement_spill() -> i32 {
@@ -290,13 +319,20 @@ impl PagerAccess {
         let cache = make_cache(page_size.get() as usize, extra_size, !memory)?;
         let full_sync = !temporary && SQLITE_DEFAULT_SYNCHRONOUS >= 2;
         let memory_vfs = file.is_some() && actual.contains(OPEN_MEMORY);
+        let hide_database = memory || super::commit::is_builtin_memdb_vfs(&vfs);
         Ok(Self {
             vfs,
             vfs_flags,
             file: file.map(|f| Arc::new(Mutex::new(f))),
-            filename,
-            journal_name,
-            wal_name,
+            filenames: Arc::new(PagerFilenames {
+                database: filename,
+                journal: journal_name,
+                wal: wal_name,
+                hide_database,
+            }),
+            database_id: PagerFileIdentity::new(),
+            rollback_id: PagerFileIdentity::new(),
+            wal_id: None,
             state: if temporary {
                 PagerState::Reader
             } else {
@@ -383,7 +419,7 @@ impl PagerAccess {
     /// The C filename-pointer provenance is resolved by the ABI layer. Here
     /// the companion name is scoped to the pager that supplied it.
     pub(super) fn database_file_object(&self, companion: &FileName) -> Option<&Mutex<OsFile>> {
-        [&self.journal_name, &self.wal_name]
+        [self.filenames.journal(), self.filenames.wal()]
             .into_iter()
             .flatten()
             .any(|name| name.path == companion.path)
@@ -392,7 +428,7 @@ impl PagerAccess {
     }
 
     pub(super) fn db(&self) -> DbResult<MutexGuard<'_, OsFile>> {
-        lock_file(
+        lock_database_file(
             self.file.as_deref().ok_or_else(|| {
                 DbError::new(ResultCode::MISUSE, "pager database file is not open")
             })?,
@@ -420,7 +456,7 @@ impl PagerAccess {
     }
 
     fn has_hot_journal(&mut self) -> DbResult<bool> {
-        let Some(name) = self.journal_name.as_ref() else {
+        let Some(name) = self.filenames.journal() else {
             return Ok(false);
         };
         if !self.use_journal
@@ -434,7 +470,7 @@ impl PagerAccess {
             // Stale journal deletion for an empty database is best effort.
             begin_benign_malloc();
             if self.lock_db(LockLevel::Reserved).is_ok() {
-                let name = self.journal_name.as_ref().expect("named rollback journal");
+                let name = self.filenames.journal().expect("named rollback journal");
                 let _ = os_delete(self.vfs.as_ref(), path(&name.path), false);
                 if self.locking_mode != LockingMode::Exclusive {
                     let _ = self.unlock_db(LockLevel::Shared);
@@ -448,7 +484,7 @@ impl PagerAccess {
             Some(journal) => journal.read(0, &mut first),
             None => match os_open(
                 self.vfs.as_ref(),
-                self.journal_name.as_ref(),
+                self.filenames.journal(),
                 OpenFlags::READ_ONLY | OpenFlags::MAIN_JOURNAL,
             ) {
                 Ok((mut file, _)) => file.read(0, &mut first),
@@ -462,7 +498,7 @@ impl PagerAccess {
     }
 
     fn reopen_hot_journal(&mut self) -> DbResult<()> {
-        let Some(name) = &self.journal_name else {
+        let Some(name) = self.filenames.journal() else {
             return Ok(());
         };
         if self.journal.is_some()
@@ -525,12 +561,12 @@ impl PagerAccess {
     }
 
     pub(super) fn open_wal_if_present(&mut self) -> DbResult<()> {
-        let Some(name) = &self.wal_name else {
+        let Some(name) = self.filenames.wal() else {
             return Ok(());
         };
         if os_access(self.vfs.as_ref(), path(&name.path), Access::Exists)? {
             if self.count_pages()? == 0 {
-                let name = self.wal_name.as_ref().expect("named WAL");
+                let name = self.filenames.wal().expect("named WAL");
                 os_delete(self.vfs.as_ref(), path(&name.path), false)?;
             } else {
                 self.open_wal()?;
@@ -572,18 +608,30 @@ impl PagerAccess {
                 return Err(error);
             }
         }
-        let db = Arc::clone(self.file.as_ref().expect("WAL database file"));
-        let name = self.wal_name.as_ref().expect("named WAL");
+        self.open_wal_file(exclusive)?;
+        self.journal_mode = JournalMode::Wal;
+        self.state = PagerState::Open;
+        Ok(false)
+    }
+
+    pub(super) fn open_wal_file(&mut self, exclusive: bool) -> DbResult<()> {
+        let db = self
+            .file
+            .as_ref()
+            .ok_or_else(|| DbError::new(ResultCode::MISUSE, "WAL has no database file"))?;
+        let name = self
+            .filenames
+            .wal()
+            .ok_or_else(|| DbError::new(ResultCode::MISUSE, "WAL has no filename"))?;
         self.wal = Some(Box::new(WriteAheadLog::open(
             Arc::clone(&self.vfs),
-            db,
+            Arc::clone(db),
             name,
             exclusive,
             self.journal_size_limit,
         )?));
-        self.journal_mode = JournalMode::Wal;
-        self.state = PagerState::Open;
-        Ok(false)
+        self.wal_id = Some(PagerFileIdentity::new());
+        Ok(())
     }
 
     pub(super) fn shared_lock(&mut self, ops: &mut impl PagerAccessOps) -> DbResult<()> {
@@ -753,7 +801,7 @@ impl PagerAccess {
             .file
             .as_deref()
             .ok_or_else(|| DbError::new(ResultCode::MISUSE, "fetch requires a database file"))?;
-        let mut file = lock_file(file)?;
+        let mut file = lock_database_file(file)?;
         let Some(bytes) = file.fetch(u64::from(pgno - 1) * len as u64, len)? else {
             return Ok(None);
         };
@@ -875,7 +923,7 @@ impl PagerAccess {
                 .read_frame(frame, bytes)
         } else {
             let file = self.file.as_deref().expect("database read requires a file");
-            short_read_ok(lock_file(file)?.read(u64::from(pgno - 1) * len as u64, bytes))
+            short_read_ok(lock_database_file(file)?.read(u64::from(pgno - 1) * len as u64, bytes))
         };
         if pgno == 1 {
             if result.is_ok() {
@@ -973,7 +1021,7 @@ impl PagerAccess {
                                 statement_spill(),
                             )?
                         } else {
-                            let name = self.journal_name.as_ref().expect("named rollback journal");
+                            let name = self.filenames.journal().expect("named rollback journal");
                             journal_open(
                                 Arc::clone(&self.vfs),
                                 Some(copy_name(&name.path, b"", name)?),
@@ -1224,7 +1272,7 @@ impl PagerAccess {
         let mut name = super_journal
             .map(|name| copy_bytes(&name.path))
             .transpose()?;
-        let mut file = lock_file(file)?;
+        let mut file = lock_database_file(file)?;
         match file.file_control(FileControl::Custom {
             opcode: FCNTL_SYNC,
             argument: &mut name,
@@ -1242,14 +1290,19 @@ impl PagerAccess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::btmutex::BtreeLocks;
+    use crate::btree::{mutation, transaction, TransactionRequest};
     use crate::pager::journal::JournalOps;
     use crate::pager::state::read_super_journal;
+    use crate::pager::JournalFileIdentity;
     use crate::wal::WalFrame;
     use core::random::{sqlite3_randomness, Prng};
+    use core::sqliteint::InterruptFlag;
     use std::collections::{BTreeMap, VecDeque};
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use vfs::os::{
@@ -1262,6 +1315,8 @@ mod tests {
     const WAL: &[u8] = b"/pager-test-wal";
     const PAGE: usize = SQLITE_DEFAULT_PAGE_SIZE as usize;
     const SUBPAGE_READ: u32 = 0x8000;
+    const TEST_FCNTL_CALLBACK: i32 = 1001;
+    type TestFileControl = Box<dyn FnMut() -> DbResult<()>>;
 
     #[derive(Debug, PartialEq, Eq)]
     enum Event {
@@ -1535,23 +1590,27 @@ mod tests {
             Ok(())
         }
         fn file_control(&mut self, control: FileControl<'_>) -> DbResult<()> {
-            if let FileControl::Custom {
-                opcode: FCNTL_SYNC,
-                argument,
-            } = control
-            {
-                let name = argument.downcast_ref::<Option<Box<[u8]>>>().unwrap();
-                self.model
-                    .lock()
-                    .unwrap()
-                    .events
-                    .push(Event::SyncControl(name.clone()));
-                Ok(())
-            } else {
-                Err(DbError::new(
+            match control {
+                FileControl::Custom {
+                    opcode: FCNTL_SYNC,
+                    argument,
+                } => {
+                    let name = argument.downcast_ref::<Option<Box<[u8]>>>().unwrap();
+                    self.model
+                        .lock()
+                        .unwrap()
+                        .events
+                        .push(Event::SyncControl(name.clone()));
+                    Ok(())
+                }
+                FileControl::Custom {
+                    opcode: TEST_FCNTL_CALLBACK,
+                    argument,
+                } => argument.downcast_mut::<TestFileControl>().unwrap()(),
+                _ => Err(DbError::new(
                     ResultCode::NOTFOUND,
                     "test unhandled file control",
-                ))
+                )),
             }
         }
         fn fetch(&mut self, offset: u64, len: usize) -> DbResult<Option<&[u8]>> {
@@ -1665,7 +1724,7 @@ mod tests {
     fn open_main_journal(pager: &mut PagerAccess) {
         let (file, _) = os_open(
             pager.vfs.as_ref(),
-            pager.journal_name.as_ref(),
+            pager.filenames.journal(),
             OpenFlags::MAIN_JOURNAL | OpenFlags::READ_WRITE | OpenFlags::CREATE,
         )
         .unwrap();
@@ -1894,6 +1953,149 @@ mod tests {
         let memory = open(vfs, Some(&filename(b":memory:")), 0, OpenFlags::READ_WRITE).unwrap();
         assert!(memory.memory && memory.file.is_none());
         assert_eq!(memory.journal_mode, JournalMode::Memory);
+    }
+
+    #[test]
+    fn btree_file_control_reenters_metadata_and_preserves_extended_error() {
+        if !isolated("btree_file_control_reenters_metadata_and_preserves_extended_error") {
+            return;
+        }
+        let (vfs, _) = fixture(Vec::new(), 512);
+        let mut locks = BtreeLocks::default();
+        let tree = transaction::open(
+            &mut locks,
+            vfs,
+            Some(&filename(DB)),
+            0,
+            OpenFlags::READ_WRITE | OpenFlags::MAIN_DB,
+        )
+        .unwrap();
+        let (locks, tree) = (Rc::new(locks), Rc::new(tree));
+        let guard = tree.enter(&locks).unwrap();
+        let id = tree.database_file_identity(&guard).unwrap();
+        let mut callback: TestFileControl = Box::new({
+            let (locks, tree) = (Rc::clone(&locks), Rc::clone(&tree));
+            move || {
+                assert!(tree.shared.state.try_lock().is_ok(), "B-tree data is locked");
+                let guard = tree.enter(&locks)?;
+                assert_eq!(tree.database_file_identity(&guard)?, id);
+                assert_eq!(mutation::pager_diagnostics(&tree, &guard)?.page_count, 0);
+                let nested = tree.file_control(&guard, FileControl::LastErrno(&mut 0));
+                assert_eq!(nested.unwrap_err().code, ResultCode::LOCKED);
+                Err(DbError::new(IOERR_FSYNC, "test callback error"))
+            }
+        });
+        let error = tree
+            .file_control(
+                &guard,
+                FileControl::Custom {
+                    opcode: TEST_FCNTL_CALLBACK,
+                    argument: &mut callback,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.code, IOERR_FSYNC);
+        assert_eq!(
+            tree.file_control(&guard, FileControl::LastErrno(&mut 0))
+                .unwrap_err()
+                .code,
+            ResultCode::NOTFOUND
+        );
+    }
+
+    #[test]
+    fn btree_pager_filenames_and_file_identities_follow_the_live_pager() {
+        if !isolated("btree_pager_filenames_and_file_identities_follow_the_live_pager") {
+            return;
+        }
+        let (vfs, model) = fixture(Vec::new(), 512);
+        model.0.lock().unwrap().io_methods = Some(IoMethods {
+            version: 3,
+            shared_memory: true,
+        });
+        let vfs: Arc<dyn Vfs> = vfs;
+        let mut locks = BtreeLocks::default();
+        let mut name = filename(b"db");
+        name.parameters
+            .push((b"test".as_slice().into(), [0xff].into()));
+        let flags = OpenFlags::READ_WRITE | OpenFlags::MAIN_DB | OpenFlags::URI;
+        let mut tree =
+            transaction::open(&mut locks, Arc::clone(&vfs), Some(&name), 0, flags).unwrap();
+        let memory = transaction::open(
+            &mut locks,
+            Arc::clone(&vfs),
+            Some(&filename(b":memory:")),
+            0,
+            flags,
+        )
+        .unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        let memory_guard = memory.enter(&locks).unwrap();
+        let other_locks = BtreeLocks::default();
+        let wrong_guard = other_locks.enter_all();
+
+        assert!(Arc::ptr_eq(&tree.pager_vfs(&guard).unwrap(), &vfs));
+        assert_eq!(
+            tree.database_file_identity(&wrong_guard).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        let filenames = tree.pager_filenames().unwrap();
+        assert!(Arc::ptr_eq(&filenames, &tree.pager_filenames().unwrap()));
+        let database = filenames.database().unwrap();
+        assert_eq!(database.path.as_ref(), DB);
+        assert_eq!(database.parameters, name.parameters);
+        assert_eq!(filenames.journal().unwrap().path.as_ref(), JOURNAL);
+        assert_eq!(filenames.wal().unwrap().path.as_ref(), WAL);
+        assert!(memory.pager_filenames().unwrap().database().is_none());
+        assert_eq!(
+            memory
+                .file_control(&memory_guard, FileControl::LastErrno(&mut 0))
+                .unwrap_err()
+                .code,
+            ResultCode::NOTFOUND
+        );
+
+        let database_id = tree.database_file_identity(&guard).unwrap();
+        assert_ne!(
+            database_id,
+            memory.database_file_identity(&memory_guard).unwrap()
+        );
+        let closed = tree.journal_file_identity(&guard).unwrap();
+        let JournalFileIdentity::Rollback { id, open: false } = closed else {
+            panic!("expected an unopened rollback slot");
+        };
+        assert_ne!(id, database_id);
+        transaction::begin_transaction(
+            &mut tree,
+            &guard,
+            TransactionRequest::Write,
+            None,
+            transaction::BeginOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            tree.journal_file_identity(&guard).unwrap(),
+            JournalFileIdentity::Rollback { id, open: true }
+        );
+        transaction::commit(&mut tree, &guard, transaction::CommitOptions::default()).unwrap();
+        assert_eq!(tree.journal_file_identity(&guard).unwrap(), closed);
+
+        let open_wal = || {
+            let mut state = tree.shared.state.lock().unwrap();
+            state.pager.shared_lock().unwrap();
+            assert!(!state.pager.open_wal().unwrap());
+        };
+        open_wal();
+        let first = tree.journal_file_identity(&guard).unwrap();
+        assert!(matches!(first, JournalFileIdentity::Wal(_)));
+        transaction::close_wal(&tree, &guard, &InterruptFlag::default()).unwrap();
+        assert_eq!(tree.journal_file_identity(&guard).unwrap(), closed);
+        open_wal();
+        let reopened = tree.journal_file_identity(&guard).unwrap();
+        assert!(matches!(reopened, JournalFileIdentity::Wal(_)));
+        assert_ne!(first, reopened);
+        assert_eq!(tree.database_file_identity(&guard).unwrap(), database_id);
+        assert!(Arc::ptr_eq(&filenames, &tree.pager_filenames().unwrap()));
     }
 
     #[test]

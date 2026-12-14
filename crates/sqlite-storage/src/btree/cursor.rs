@@ -9,7 +9,7 @@ use crate::btreeint::{
     BTCF_PINNED, BTCF_VALID_NKEY, BTCF_VALID_OVFL, BTCF_WRITE_FLAG, BTCURSOR_MAX_DEPTH,
     BTS_READ_ONLY, PTRMAP_BTREE, PTRMAP_OVERFLOW2, PTRMAP_ROOTPAGE,
 };
-use crate::pager::{DbPage, Pgno, PAGER_GET_READONLY};
+use crate::pager::{lock_database_file, DbPage, Pgno, PAGER_GET_READONLY};
 use core::sqliteint::{DbError, DbResult, KeyInfo, ResultCode, UnpackedRecord};
 use core::util::varint_value;
 use core::vdbemem::PayloadReader;
@@ -1093,10 +1093,7 @@ fn read_overflow_direct(
     let buffer = &mut output[start - 4..start + len];
     let mut saved = [0; 4];
     saved.copy_from_slice(&buffer[..4]);
-    let result = file
-        .lock()
-        .expect("B-tree database file lock")
-        .read(offset, buffer);
+    let result = lock_database_file(file).and_then(|mut file| file.read(offset, buffer));
     let next = get_4byte(buffer);
     buffer[..4].copy_from_slice(&saved);
     result?;
