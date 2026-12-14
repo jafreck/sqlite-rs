@@ -476,10 +476,11 @@ pub trait UnixPlatform: Send + Sync {
 
 /// Native Unix VFS.
 ///
-/// The built-in file locks use `/tmp` for inode-keyed rollback lock files.
-/// Restricted deployments can set `SQLITE_VFS_LOCK_DIR` to an existing absolute
-/// directory instead. Set it before using the VFS; all processes accessing the
-/// same database must use the same directory, including through hard links.
+/// The built-in file locks use `/tmp` for inode-keyed rollback lock files,
+/// falling back to the database directory if creating a gate there is denied.
+/// An explicit `SQLITE_VFS_LOCK_DIR` selects an existing absolute directory
+/// instead. All processes that need to rendezvous across directories must be
+/// able to use the same shared lock directory.
 pub struct UnixVfs {
     pub(super) name: &'static [u8],
     style: LockingStyle,
@@ -2363,23 +2364,34 @@ fn remove_staged_coordination(stage: &Path, gate: &Path) -> io::Result<()> {
 
 const LOCK_DIR_ENV: &str = "SQLITE_VFS_LOCK_DIR";
 
+struct DatabaseCoordination {
+    directory: PathBuf,
+    fallback: bool,
+}
+
+static DATABASE_COORDINATION: LazyLock<DatabaseCoordination> = LazyLock::new(|| {
+    if let Some(dir) = env::var_os(LOCK_DIR_ENV) {
+        return DatabaseCoordination {
+            directory: PathBuf::from(dir),
+            fallback: false,
+        };
+    }
+    // Test subprocesses share the build's writable namespace even when
+    // a test changes TMPDIR.
+    #[cfg(test)]
+    let directory = option_env!("TMPDIR")
+        .filter(|dir| Path::new(dir).is_absolute())
+        .unwrap_or("/tmp");
+    #[cfg(not(test))]
+    let directory = "/tmp";
+    DatabaseCoordination {
+        directory: PathBuf::from(directory),
+        fallback: true,
+    }
+});
+
 fn database_coordination_directory() -> &'static Path {
-    static DIRECTORY: LazyLock<PathBuf> = LazyLock::new(|| {
-        if let Some(dir) = env::var_os(LOCK_DIR_ENV) {
-            return PathBuf::from(dir);
-        }
-        // Test subprocesses share the build's writable namespace even when
-        // a test changes TMPDIR.
-        #[cfg(test)]
-        if let Some(dir) = option_env!("TMPDIR")
-            .map(Path::new)
-            .filter(|dir| dir.is_absolute())
-        {
-            return dir.to_path_buf();
-        }
-        PathBuf::from("/tmp")
-    });
-    &DIRECTORY
+    &DATABASE_COORDINATION.directory
 }
 
 #[cfg(test)]
@@ -2481,7 +2493,6 @@ impl StdInode {
     pub(super) fn coordination_path(&self, role: &str) -> PathBuf {
         let name = coordination_name(self.id, self.birth, role);
         if matches!(role, "pending" | "reserved") {
-            // Database locks must rendezvous even through cross-directory hard links.
             database_coordination_directory().join(name)
         } else {
             self.path.with_file_name(name)
@@ -2492,18 +2503,7 @@ impl StdInode {
     pub(super) fn coordination(&self, role: &str, create: bool) -> io::Result<File> {
         let path = self.coordination_path(role);
         if matches!(role, "pending" | "reserved") {
-            if !path.is_absolute() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "SQLITE_VFS_LOCK_DIR must be an absolute path",
-                ));
-            }
-            return match self.open_database_gate(&path) {
-                Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                    self.publish_database_gate(&path)
-                }
-                result => result,
-            };
+            return self.database_gate(&path, create);
         }
         let file = match open_shm_coordination(&path) {
             Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
@@ -2515,6 +2515,51 @@ impl StdInode {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(file)
+    }
+
+    fn database_gate(&self, path: &Path, create: bool) -> io::Result<File> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SQLITE_VFS_LOCK_DIR must be an absolute path",
+            ));
+        }
+        let adjacent = DATABASE_COORDINATION
+            .fallback
+            .then(|| {
+                self.path
+                    .with_file_name(path.file_name().expect("lock gate name"))
+            })
+            .filter(|adjacent| adjacent.parent() != path.parent());
+        if let Some(adjacent) = &adjacent {
+            // Reuse a fallback gate even for callers that can write to /tmp.
+            match self.open_database_gate(adjacent) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                result => return result,
+            }
+        }
+        let open = |path: &Path| match self.open_database_gate(path) {
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                self.publish_database_gate(path)
+            }
+            result => result,
+        };
+        match (open(path), adjacent) {
+            // A denial opening an existing gate must not create a second
+            // lock namespace.
+            (Err(error), Some(adjacent))
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && fs::symlink_metadata(path).is_err_and(|error| {
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                        )
+                    }) =>
+            {
+                open(&adjacent)
+            }
+            (result, _) => result,
+        }
     }
 
     fn publish_shm_coordination(&self, path: &Path) -> io::Result<File> {
@@ -4254,6 +4299,65 @@ mod tests {
         // An existing, unusable gate must not be treated as an absent gate.
         fs::create_dir(&pending).unwrap();
         assert_eq!(reader.lock(LockLevel::Shared).unwrap_err().code, IOERR_LOCK);
+    }
+
+    #[test]
+    fn default_database_gates_fall_back_to_the_database_directory() {
+        const CHILD: &str = "SQLITE_VFS_TEST_DEFAULT_GATE_FALLBACK";
+        const PEER_DB: &str = "SQLITE_VFS_TEST_DEFAULT_GATE_FALLBACK_PEER";
+        let flags = OpenFlags::READ_WRITE | OpenFlags::MAIN_DB;
+        let vfs = UnixVfs::default();
+        if let Some(path) = env::var_os(PEER_DB) {
+            let mut peer = os_open(&vfs, Some(&filename(Path::new(&path))), flags)
+                .unwrap()
+                .0;
+            peer.lock(LockLevel::Shared).unwrap();
+            assert!(peer.check_reserved_lock().unwrap());
+            assert_eq!(
+                peer.lock(LockLevel::Reserved).unwrap_err().code,
+                ResultCode::BUSY
+            );
+            return;
+        }
+        if env::var_os(CHILD).is_none() {
+            run_test_child(
+                test_child("default_database_gates_fall_back_to_the_database_directory")
+                    .env_remove(LOCK_DIR_ENV)
+                    .env(CHILD, "1"),
+            );
+            return;
+        }
+
+        fn deny_shared_gate(path: &Path, options: &OpenOptions) -> io::Result<File> {
+            if path.file_name() == Some(OsStr::new("gate"))
+                && path.parent().and_then(Path::parent) == Some(database_coordination_directory())
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            options.open(path)
+        }
+
+        let dir = Scratch::new();
+        let path = dir.0.join("db");
+        fs::write(&path, b"db").unwrap();
+        let inode = StdInode::get(&path, &File::open(&path).unwrap()).unwrap();
+        unix_set_system_call(Some("open"), Some(UnixSyscall::Open(deny_shared_gate))).unwrap();
+        let mut writer = os_open(&vfs, Some(&filename(&path)), flags).unwrap().0;
+        writer.lock(LockLevel::Shared).unwrap();
+        writer.lock(LockLevel::Reserved).unwrap();
+        for role in ["pending", "reserved"] {
+            assert!(!inode.coordination_path(role).exists());
+            assert!(inode
+                .path
+                .with_file_name(coordination_name(inode.id, inode.birth, role))
+                .is_dir());
+        }
+        run_test_child(
+            test_child("default_database_gates_fall_back_to_the_database_directory")
+                .env(PEER_DB, &path),
+        );
+        writer.lock(LockLevel::Exclusive).unwrap();
+        writer.unlock(LockLevel::None).unwrap();
     }
 
     #[test]

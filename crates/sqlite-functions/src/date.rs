@@ -418,7 +418,7 @@ fn os_localtime(unix_seconds: i64) -> DbResult<LocalTime> {
         return alternate.ok_or_else(localtime_unavailable)?(unix_seconds)
             .map_err(|_| localtime_unavailable());
     }
-    local_zone::localtime(unix_seconds).ok_or_else(localtime_unavailable)
+    local_zone::localtime(unix_seconds)
 }
 
 fn to_localtime(
@@ -1641,7 +1641,9 @@ mod tests {
 }
 
 mod local_zone {
-    use super::{days_of_month, DateTime, LocalTime, UNIX_EPOCH_MS};
+    use super::{
+        days_of_month, localtime_unavailable, DateTime, DbResult, LocalTime, UNIX_EPOCH_MS,
+    };
     use std::env;
     use std::ffi::OsStr;
     use std::fs;
@@ -1729,15 +1731,24 @@ mod local_zone {
         Some(file)
     }
 
-    fn read_tzif(path: &Path, seconds: i64, retarget: Option<(i32, i32)>) -> Option<ZoneOffset> {
-        read_zone_offset(open_tzif(path)?, seconds, retarget)
+    fn read_tzif(
+        path: &Path,
+        seconds: i64,
+        retarget: Option<(i32, i32)>,
+    ) -> DbResult<Option<ZoneOffset>> {
+        let Some(file) = open_tzif(path) else {
+            return Ok(None);
+        };
+        read_zone_offset_with(file, seconds, retarget, || {
+            load_posixrules(Path::new(DARWIN_ZONE_DIR))
+        })
     }
 
     fn load_posixrules(zone_dir: &Path) -> Option<TzifData> {
         TzifData::read(open_tzif(&zone_dir.join("posixrules"))?, false)
     }
 
-    pub(super) fn localtime(seconds: i64) -> Option<LocalTime> {
+    pub(super) fn localtime(seconds: i64) -> DbResult<LocalTime> {
         localtime_with_env(
             seconds,
             env::var_os("TZ").as_deref(),
@@ -1750,8 +1761,8 @@ mod local_zone {
         seconds: i64,
         zone: Option<&OsStr>,
         tzdir: Option<&OsStr>,
-        load_zone: impl FnOnce(&Path, i64) -> Option<ZoneOffset>,
-    ) -> Option<LocalTime> {
+        load_zone: impl FnOnce(&Path, i64) -> DbResult<Option<ZoneOffset>>,
+    ) -> DbResult<LocalTime> {
         let zone_dir = if cfg!(target_os = "macos") {
             Path::new(DARWIN_ZONE_DIR)
         } else {
@@ -1762,7 +1773,7 @@ mod local_zone {
         // As with localtime(), an unavailable zone file is not itself a
         // conversion failure: try a POSIX rule and then use GMT.
         let offset = match zone {
-            None => load_zone(Path::new("/etc/localtime"), seconds).unwrap_or_default(),
+            None => load_zone(Path::new("/etc/localtime"), seconds)?.unwrap_or_default(),
             Some(zone) => {
                 let name = zone.as_bytes();
                 if name.is_empty() {
@@ -1770,19 +1781,20 @@ mod local_zone {
                 } else {
                     let file_only = name.strip_prefix(b":");
                     let path = zone_dir.join(OsStr::from_bytes(file_only.unwrap_or(name)));
-                    if let Some(offset) = load_zone(&path, seconds) {
+                    if let Some(offset) = load_zone(&path, seconds)? {
                         offset
                     } else if cfg!(target_os = "macos") && file_only.is_some() {
                         ZoneOffset::default()
                     } else if let Some(zone) = PosixZone::parse(name) {
-                        zone.at(seconds, zone_dir)?
+                        zone.at(seconds, zone_dir)
+                            .ok_or_else(localtime_unavailable)?
                     } else {
                         ZoneOffset::default()
                     }
                 }
             }
         };
-        offset.localtime(seconds)
+        offset.localtime(seconds).ok_or_else(localtime_unavailable)
     }
 
     struct TzifHeader {
@@ -1898,6 +1910,7 @@ mod local_zone {
         }
     }
 
+    #[cfg(test)]
     fn read_zone_offset(
         input: impl Read,
         seconds: i64,
@@ -1906,6 +1919,7 @@ mod local_zone {
         read_zone_offset_with(input, seconds, retarget, || {
             load_posixrules(Path::new(DARWIN_ZONE_DIR))
         })
+        .unwrap()
     }
 
     fn read_zone_offset_with(
@@ -1913,25 +1927,35 @@ mod local_zone {
         seconds: i64,
         retarget: Option<(i32, i32)>,
         load_default: impl FnOnce() -> Option<TzifData>,
-    ) -> Option<ZoneOffset> {
+    ) -> DbResult<Option<ZoneOffset>> {
         // Darwin reads the POSIX default rule file without extending its table.
-        let data = TzifData::read(input, !(cfg!(target_os = "macos") && retarget.is_some()))?;
-        let zone = data.zone()?;
+        let Some(data) = TzifData::read(input, !(cfg!(target_os = "macos") && retarget.is_some()))
+        else {
+            return Ok(None);
+        };
+        let Some(zone) = data.zone() else {
+            return Ok(None);
+        };
         if cfg!(target_os = "macos") {
-            if let Some((standard, daylight)) = retarget {
-                let mut table = zone.darwin_table(zone.indices.len())?;
-                let repeats = darwin_repeats(&table);
-                retarget_darwin(
-                    &mut table,
-                    offset_type(standard, false),
-                    offset_type(daylight, true),
-                )?;
-                return darwin_lookup(seconds, &table, repeats, standard, Some(&zone));
-            }
-            let defaults = zone.future.and_then(|_| load_default());
-            return zone.darwin_at(seconds, defaults.as_ref().and_then(TzifData::zone).as_ref());
+            let lookup = || {
+                if let Some((standard, daylight)) = retarget {
+                    let mut table = zone.darwin_table(zone.indices.len())?;
+                    let repeats = darwin_repeats(&table);
+                    retarget_darwin(
+                        &mut table,
+                        offset_type(standard, false),
+                        offset_type(daylight, true),
+                    )?;
+                    return darwin_lookup(seconds, &table, repeats, standard, Some(&zone));
+                }
+                let defaults = zone.future.and_then(|_| load_default());
+                zone.darwin_at(seconds, defaults.as_ref().and_then(TzifData::zone).as_ref())
+            };
+            return lookup().map(Some).ok_or_else(localtime_unavailable);
         }
-        zone.offset(seconds, zone.east_at(seconds, retarget)?)
+        Ok(zone
+            .east_at(seconds, retarget)
+            .and_then(|east| zone.offset(seconds, east)))
     }
 
     fn take<'a>(input: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -2578,7 +2602,9 @@ mod local_zone {
                     &zone_dir.join("posixrules"),
                     seconds,
                     Some((self.standard, dst)),
-                ) {
+                )
+                .ok()?
+                {
                     return Some(offset);
                 }
             }
@@ -2751,7 +2777,8 @@ mod local_zone {
         fn darwin_accepts_posix_standard_and_daylight_offsets_above_24_hours() {
             let seconds = calendar_seconds(2024, 1, 15) + 12 * 3600;
             let local =
-                localtime_with_env(seconds, Some(OsStr::new("XST25")), None, |_, _| None).unwrap();
+                localtime_with_env(seconds, Some(OsStr::new("XST25")), None, |_, _| Ok(None))
+                    .unwrap();
             assert_eq!(
                 (local.year, local.month, local.day, local.hour),
                 (2024, 1, 14, 11)
@@ -2782,7 +2809,7 @@ mod local_zone {
                         path,
                         Path::new("/var/db/timezone/zoneinfo/America/New_York")
                     );
-                    read_zone_offset(ny.as_slice(), seconds, None)
+                    read_zone_offset_with(ny.as_slice(), seconds, None, || None)
                 },
             )
             .unwrap();
@@ -2798,7 +2825,7 @@ mod local_zone {
             let noon = calendar_seconds(2024, 1, 15) + 12 * 3600;
             let local = localtime_with_env(noon, Some(OsStr::new(":XST5")), None, |path, _| {
                 assert_eq!(path, Path::new(DARWIN_ZONE_DIR).join("XST5"));
-                None
+                Ok(None)
             })
             .unwrap();
             assert_eq!(local.hour, 12);
@@ -3001,6 +3028,7 @@ mod local_zone {
             let hour = |data: &[u8]| {
                 read_zone_offset_with(data, seconds, None, || None)
                     .unwrap()
+                    .unwrap()
                     .localtime(seconds)
                     .unwrap()
                     .hour
@@ -3039,6 +3067,7 @@ mod local_zone {
                 let merged = read_zone_offset_with(tzif.as_slice(), time, None, || {
                     Some(darwin_default_rules_fixture())
                 })
+                .unwrap()
                 .unwrap();
                 assert_eq!(merged.east, east);
                 assert_eq!(merged.leap_correction, 0);
@@ -3159,7 +3188,7 @@ mod local_zone {
 
             let file_offset =
                 with_tzif_file("oversized", &bytes, |path| read_tzif(path, seconds, None));
-            assert_eq!(file_offset.unwrap().east, 3600);
+            assert_eq!(file_offset.unwrap().unwrap().east, 3600);
         }
 
         #[cfg(target_os = "macos")]
@@ -3319,6 +3348,33 @@ mod local_zone {
                     "UTC instant {seconds}"
                 );
             }
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn darwin_tzif_repeat_failure_does_not_fall_back_to_utc() {
+            let first = calendar_seconds(2024, 1, 1) + 2 * 3600;
+            let cutoff = calendar_seconds(2424, 1, 1);
+            let times: Vec<_> = (first..first + 1197).chain([cutoff]).collect();
+            let mut extended = tzif_block_with_tables(b'2', 8, &times, 2, 8, false);
+            let dst_type = TZIF_HEADER_LEN + times.len() * 9 + 6;
+            extended[dst_type..dst_type + 4].copy_from_slice(&10_800i32.to_be_bytes());
+            extended[dst_type + 10..dst_type + 13].copy_from_slice(b"UDT");
+            let mut bytes = tzif_block(b'2', 4, false);
+            bytes.extend(extended);
+            bytes.extend_from_slice(b"\nUTC0UDT-3,365/2,0/0\n");
+            let seconds = first - 3600;
+            with_tzif_file("failed-repeat", &bytes, |path| {
+                let mut name = std::ffi::OsString::from(":");
+                name.push(path);
+                assert_eq!(
+                    localtime_with_env(seconds, Some(&name), None, |path, seconds| {
+                        read_tzif(path, seconds, None)
+                    })
+                    .err(),
+                    Some(localtime_unavailable())
+                );
+            });
         }
 
         #[cfg(target_os = "macos")]
