@@ -214,6 +214,30 @@ impl BitvecFactory for StorageBitvecFactory {
 /// Return zero on agreement, a discrepancy (preferring the first mismatching
 /// bit), or -1 on allocation failure.
 pub fn bitvec_builtin_test(size: i32, program: &[i32]) -> DbResult<i32> {
+    execute_builtin_test(size, BuiltinProgram::ReadOnly(program))
+}
+
+/// Like [`bitvec_builtin_test`], but decrement the count and advance the start
+/// (for sequenced operations) in place before each bitmap operation.
+pub fn bitvec_builtin_test_mut(size: i32, program: &mut [i32]) -> DbResult<i32> {
+    execute_builtin_test(size, BuiltinProgram::Writable(program))
+}
+
+enum BuiltinProgram<'a> {
+    ReadOnly(&'a [i32]),
+    Writable(&'a mut [i32]),
+}
+
+impl BuiltinProgram<'_> {
+    fn as_slice(&self) -> &[i32] {
+        match self {
+            Self::ReadOnly(program) => program,
+            Self::Writable(program) => program,
+        }
+    }
+}
+
+fn execute_builtin_test(size: i32, program: BuiltinProgram<'_>) -> DbResult<i32> {
     match run_builtin_test(size, program, Bitvec::new) {
         Err(error) if error.code == ResultCode::NOMEM => Ok(-1),
         result => result,
@@ -222,7 +246,7 @@ pub fn bitvec_builtin_test(size: i32, program: &[i32]) -> DbResult<i32> {
 
 fn run_builtin_test<B: Bitmap>(
     size: i32,
-    mut program: &[i32],
+    mut program: BuiltinProgram<'_>,
     create: impl FnOnce(u32) -> DbResult<B>,
 ) -> DbResult<i32> {
     let span = size.unsigned_abs();
@@ -241,26 +265,27 @@ fn run_builtin_test<B: Bitmap>(
     };
 
     let malformed = || DbError::new(ResultCode::MISUSE, "invalid bitmap test program");
+    let mut pc = 0;
     loop {
-        let (&op, operands) = program.split_first().ok_or_else(malformed)?;
+        let (&op, operands) = program.as_slice()[pc..]
+            .split_first()
+            .ok_or_else(malformed)?;
         match op {
             0 => break,
             // Diagnostic opcodes only print in the upstream SQLITE_DEBUG profile.
             6.. => {
-                program = operands;
+                pc += 1;
                 continue;
             }
             _ => {}
         }
         let (&count, operands) = operands.split_first().ok_or_else(malformed)?;
         let sequence = matches!(op, 1 | 2 | 5);
-        let (mut start, stride) = if sequence {
-            let ([start, stride], rest) = operands.split_first_chunk().ok_or_else(malformed)?;
-            program = rest;
-            (*start, *stride)
+        let (mut start, stride, instruction_len) = if sequence {
+            let &[start, stride] = operands.first_chunk().ok_or_else(malformed)?;
+            (start, stride, 4)
         } else {
-            program = operands;
-            (0, 0)
+            (0, 0, 2)
         };
         if bitmap.size() == 0 {
             return Err(malformed());
@@ -269,7 +294,7 @@ fn run_builtin_test<B: Bitmap>(
         let entropy = vfs.as_deref().map(VfsEntropy);
         let entropy = entropy.as_ref().map(|source| source as &dyn EntropySource);
 
-        for _ in 0..count.max(1) {
+        for iteration in 1..=count.max(1) {
             let raw_index = if sequence {
                 let raw_index = start.wrapping_sub(1);
                 start = start.wrapping_add(stride);
@@ -279,6 +304,12 @@ fn run_builtin_test<B: Bitmap>(
                 sqlite3_randomness(entropy, Some(&mut bytes))?;
                 i32::from_ne_bytes(bytes)
             };
+            if let BuiltinProgram::Writable(program) = &mut program {
+                if sequence {
+                    program[pc + 2] = start;
+                }
+                program[pc + 1] = count.wrapping_sub(iteration);
+            }
             let bit = (raw_index as u32 & i32::MAX as u32) % span + 1;
             let set = op & 1 != 0;
             if let Some(bytes) = &mut reference {
@@ -298,6 +329,7 @@ fn run_builtin_test<B: Bitmap>(
                 bitmap.clear(bit);
             }
         }
+        pc += instruction_len;
     }
 
     if let Some(bytes) = reference {
@@ -400,6 +432,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn builtin_test_mut_reuses_updated_operands_on_the_next_run() {
+        let mut program = [5, 1, 3, 1, 0];
+        assert_eq!(bitvec_builtin_test_mut(8, &mut program).unwrap(), 3);
+        assert_eq!(program, [5, 0, 4, 1, 0]);
+        assert_eq!(bitvec_builtin_test_mut(8, &mut program).unwrap(), 4);
+        assert_eq!(program, [5, -1, 5, 1, 0]);
+    }
+
+    #[test]
+    fn builtin_test_mut_keeps_updates_through_a_failing_operation() {
+        let mut program = [1, 4, 3, 1, 5, 1, 7, 1, 0];
+        let result = run_builtin_test(8, BuiltinProgram::Writable(&mut program), |_| {
+            Bitvec::new(4)
+        });
+        assert_eq!(result.unwrap_err().code, ResultCode::RANGE);
+        assert_eq!(program, [1, 1, 6, 1, 5, 1, 7, 1, 0]);
+    }
+
     struct FaultyDenseBitmap {
         bitmap: Bitvec,
         reported_size: u32,
@@ -438,7 +489,7 @@ mod tests {
     fn builtin_test_detects_dense_bit_aliasing() {
         let program = [1, 1, 1, 0, 0];
         assert_eq!(bitvec_builtin_test(8, &program).unwrap(), 0);
-        let result = run_builtin_test(8, &program, |size| {
+        let result = run_builtin_test(8, BuiltinProgram::ReadOnly(&program), |size| {
             Ok(FaultyDenseBitmap {
                 bitmap: Bitvec::new(size)?,
                 reported_size: size,
@@ -452,7 +503,7 @@ mod tests {
     fn builtin_test_checks_size_and_both_out_of_range_bits() {
         let program = [1, 1, 1, 0, 0];
         for (reported_size, alias_to_one) in [(9, None), (8, Some(0)), (8, Some(9))] {
-            let result = run_builtin_test(8, &program, |size| {
+            let result = run_builtin_test(8, BuiltinProgram::ReadOnly(&program), |size| {
                 Ok(FaultyDenseBitmap {
                     bitmap: Bitvec::new(size)?,
                     reported_size,
