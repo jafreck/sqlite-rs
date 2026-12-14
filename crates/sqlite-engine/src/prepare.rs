@@ -21,6 +21,7 @@ use storage::btree::mutation::{get_meta, is_readonly};
 use storage::btree::{
     Btree, BTREE_DEFAULT_CACHE_SIZE, BTREE_FILE_FORMAT, BTREE_SCHEMA_VERSION, BTREE_TEXT_ENCODING,
 };
+use syntax::tokenize::ParseOptions;
 use vm::vdbeaux::part_01::PreparedCode;
 use vm::vdbeaux::part_02::ReprepareInput;
 use vm::vdbeint::{ExplainMode, PREPARE_SAVESQL};
@@ -87,6 +88,24 @@ fn check_prepare_input(host: &impl PrepareHost, sql: Option<&[u8]>) -> DbResult<
     Ok(())
 }
 
+pub(crate) fn parser_options<'a>(
+    host: &impl PrepareHost,
+    flags: u8,
+    interrupt: Option<&'a InterruptFlag>,
+) -> ParseOptions<'a> {
+    let view = host.connection();
+    ParseOptions {
+        sql_length_limit: view.limits[LIMIT_SQL_LENGTH] as usize,
+        error_length_limit: view.limits[LIMIT_LENGTH] as u32,
+        parser_depth_limit: view.limits[LIMIT_PARSER_DEPTH],
+        comments_enabled: view.flags.contains(core::sqliteint::ConnectionFlags::COMMENTS),
+        prep_flags: flags,
+        interrupt,
+        active_vms: host.has_active_vm(),
+        ..ParseOptions::default()
+    }
+}
+
 fn prepare_attempt(
     host: &mut impl PrepareHost,
     sql: &[u8],
@@ -136,15 +155,7 @@ fn prepare_attempt(
     let view = host.connection();
     let interrupt = host.prepare_interrupt();
     let mut options = CompileOptions::default();
-    options.parser.sql_length_limit = sql_limit;
-    options.parser.error_length_limit = view.limits[LIMIT_LENGTH] as u32;
-    options.parser.parser_depth_limit = view.limits[LIMIT_PARSER_DEPTH];
-    options.parser.comments_enabled = view
-        .flags
-        .contains(core::sqliteint::ConnectionFlags::COMMENTS);
-    options.parser.prep_flags = flags;
-    options.parser.interrupt = interrupt.as_deref();
-    options.parser.active_vms = host.has_active_vm();
+    options.parser = parser_options(host, flags, interrupt.as_deref());
     options.opcode_limit = (view.limits[LIMIT_VDBE_OP] as usize).min(SQLITE_MAX_VDBE_OP as usize);
     options.trigger_query_plan = view
         .flags

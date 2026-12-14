@@ -676,6 +676,31 @@ mod tests {
     }
 
     #[test]
+    fn sql_load_extension_uses_the_live_connection_and_closes_the_library() {
+        let (vfs, probe) = vfs(b"adapter".to_vec(), DEFAULT_ENTRY);
+        let mut runtime = crate::ConnectionRuntime::open(Some(b":memory:"))
+            .connection
+            .unwrap();
+        runtime.connection_mut().vfs = Some(Arc::new(vfs));
+        let sql = b"SELECT load_extension('adapter')";
+        assert_eq!(
+            runtime.exec(Some(sql), None).unwrap_err().message_bytes(),
+            b"not authorized"
+        );
+        assert!(probe.paths.lock().unwrap().is_empty());
+
+        assert_eq!(
+            sqlite3_enable_load_extension(runtime.connection_mut(), true),
+            ResultCode::OK
+        );
+        runtime.exec(Some(sql), None).unwrap();
+        assert_eq!(*probe.symbols.lock().unwrap(), [DEFAULT_ENTRY.to_vec()]);
+        assert!(probe.closed.lock().unwrap().is_empty());
+        assert_eq!(runtime.close(), ResultCode::OK);
+        assert_eq!(*probe.closed.lock().unwrap(), [1]);
+    }
+
+    #[test]
     fn staged_extension_reenters_before_completion_and_keeps_its_library_until_close() {
         use crate::ConnectionRuntime;
         use std::cell::RefCell;

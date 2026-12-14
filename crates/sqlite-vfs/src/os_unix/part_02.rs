@@ -2316,6 +2316,45 @@ fn open_coordination(path: &Path) -> io::Result<File> {
     })
 }
 
+fn open_shm_coordination(path: &Path) -> io::Result<File> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        open_coordination(&path.join("gate")).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                io::Error::new(io::ErrorKind::InvalidData, "incomplete WAL coordination gate")
+            } else {
+                error
+            }
+        })
+    } else {
+        open_coordination(path)
+    }
+}
+
+fn stage_coordination(path: &Path) -> io::Result<PathBuf> {
+    static NEXT_STAGE: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let serial = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+        let stage = path.with_file_name(format!(
+            ".sqlite-rs-stage-{}-{serial:x}",
+            std::process::id()
+        ));
+        match retry(|| DirBuilder::new().mode(0o700).create(&stage)) {
+            Ok(()) => return Ok(stage),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn remove_staged_coordination(stage: &Path, gate: &Path) -> io::Result<()> {
+    match retry(|| fs::remove_file(gate)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    retry(|| fs::remove_dir(stage))
+}
+
 fn database_coordination_directory() -> PathBuf {
     #[cfg(test)]
     if let Some(dir) = env::var_os("SQLITE_VFS_TEST_GATE_DIR").map(PathBuf::from) {
@@ -2450,35 +2489,50 @@ impl StdInode {
                 result => result,
             };
         }
-        let file = retry(|| match open_coordination(&path) {
+        let file = match open_shm_coordination(&path) {
             Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                let effective_uid = system_effective_uid()?;
-                match OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)
-                {
-                    Ok(file) => {
-                        self.apply_owner(&file, effective_uid)?;
-                        if file.metadata()?.mode() & 0o777 != self.mode {
-                            file.set_permissions(fs::Permissions::from_mode(self.mode))?;
-                        }
-                        Ok(file)
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        open_coordination(&path)
-                    }
-                    Err(error) => Err(error),
-                }
+                self.publish_shm_coordination(&path)
             }
             result => result,
-        })?;
+        }?;
         if !file.metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(file)
+    }
+
+    fn publish_shm_coordination(&self, path: &Path) -> io::Result<File> {
+        let uid = system_effective_uid()?;
+        let stage = stage_coordination(path)?;
+        let staged_gate = stage.join("gate");
+        let result = (|| {
+            let file = retry(|| {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&staged_gate)
+            })?;
+            self.apply_owner(&file, uid)?;
+            if file.metadata()?.mode() & 0o777 != self.mode {
+                file.set_permissions(fs::Permissions::from_mode(self.mode))?;
+            }
+            fs::set_permissions(&stage, fs::Permissions::from_mode(0o711))?;
+            // A directory rename cannot replace a nonempty directory or a flat gate.
+            retry(|| fs::rename(&stage, path))?;
+            Ok(file)
+        })();
+        match result {
+            Ok(file) => Ok(file),
+            Err(error) => {
+                remove_staged_coordination(&stage, &staged_gate)?;
+                match open_shm_coordination(path) {
+                    Err(missing) if missing.kind() == io::ErrorKind::NotFound => Err(error),
+                    result => result,
+                }
+            }
+        }
     }
 
     fn open_database_gate(&self, path: &Path) -> io::Result<File> {
@@ -2527,19 +2581,7 @@ impl StdInode {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
 
-        static NEXT_STAGE: AtomicU32 = AtomicU32::new(0);
-        let stage = loop {
-            let serial = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
-            let stage = path.with_file_name(format!(
-                ".sqlite-rs-stage-{}-{serial:x}",
-                std::process::id()
-            ));
-            match retry(|| DirBuilder::new().mode(0o700).create(&stage)) {
-                Ok(()) => break stage,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        };
+        let stage = stage_coordination(path)?;
         let staged_gate = stage.join("gate");
         let result = (|| {
             let file = system_open(
@@ -2570,12 +2612,7 @@ impl StdInode {
         match result {
             Ok(file) => Ok(file),
             Err(error) => {
-                match retry(|| fs::remove_file(&staged_gate)) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-                retry(|| fs::remove_dir(&stage))?;
+                remove_staged_coordination(&stage, &staged_gate)?;
                 match self.open_database_gate(path) {
                     Err(missing) if missing.kind() == io::ErrorKind::NotFound => Err(error),
                     result => result,
@@ -5573,6 +5610,51 @@ mod tests {
             child = unprivileged;
         }
         run_test_child(child.env(CHILD_DB, &path));
+    }
+
+    #[test]
+    fn failed_wal_coordination_ownership_does_not_publish_a_gate() {
+        const CHILD: &str = "SQLITE_VFS_TEST_WAL_GATE_CHOWN";
+        if env::var_os(CHILD).is_none() {
+            run_test_child(
+                test_child("failed_wal_coordination_ownership_does_not_publish_a_gate")
+                    .env(CHILD, "1"),
+            );
+            return;
+        }
+
+        let dir = Scratch::new();
+        let path = dir.0.join("db");
+        fs::write(&path, b"db").unwrap();
+        let native = StdInode::get(&path, &File::open(&path).unwrap()).unwrap();
+        let mut inode = Arc::try_unwrap(native).ok().unwrap();
+        let owner = inode.owner;
+        inode.owner.0 = owner.0.wrapping_add(1);
+        unix_set_system_call(Some("geteuid"), Some(UnixSyscall::Geteuid(|| Ok(0)))).unwrap();
+        unix_set_system_call(
+            Some("fchown"),
+            Some(UnixSyscall::Fchown(|_, _, _| {
+                Err(io::Error::from_raw_os_error(EIO))
+            })),
+        )
+        .unwrap();
+
+        assert_eq!(
+            inode
+                .coordination("shm-gate", true)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(EIO)
+        );
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        assert!(!inode.coordination_path("shm-gate").exists());
+        inode.owner = owner;
+        assert!(inode
+            .coordination("shm-gate", true)
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .is_file());
     }
 
     #[test]

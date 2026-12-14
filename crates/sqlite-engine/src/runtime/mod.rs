@@ -22,7 +22,7 @@ use catalog::Catalog;
 use core::mutex::MutexHandle;
 use core::printf::ErrorOffset;
 use core::sqliteint::{
-    Authorizer, BlobId, BlobMode, ConnectionFlags, DbError, DbResult, Encoding, OpenState,
+    Authorizer, BlobId, BlobMode, ConnectionFlags, DbError, DbMask, DbResult, Encoding, OpenState,
     PrepareFlags, ResultCode, SqlHost, StatementId, StepOutcome, TraceEvent, Value, VariableNumber,
 };
 use core::util;
@@ -114,6 +114,8 @@ pub struct PragmaFileControl {
 
 struct StatementSlot {
     id: StatementId,
+    // Schema reloads can expire a statement while its continuation is checked out.
+    databases: DbMask,
     statement: Option<Statement>,
     sql_row: Option<Vec<Value>>,
     vtab_internal: bool,
@@ -446,6 +448,7 @@ impl ConnectionRuntime {
         let id = statement.id;
         self.statements.push(StatementSlot {
             id,
+            databases: statement.code.vm.program().metadata().databases,
             statement: Some(statement),
             sql_row: None,
             vtab_internal: false,
@@ -521,6 +524,7 @@ impl ConnectionRuntime {
             let i = host.slot(id).expect("active continuation retains its slot");
             if let Some(mut statement) = restored {
                 merge_expiration(&mut statement.expiration, host.db.statements[i]);
+                host.statements[i].databases = statement.code.vm.program().metadata().databases;
                 host.statements[i].statement = Some(statement);
             } else if retire_on_finalize {
                 host.retire_statement(i);

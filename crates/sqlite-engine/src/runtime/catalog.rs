@@ -2,8 +2,9 @@ use super::{copy_bytes, unsupported, ConnectionRuntime};
 use crate::callback::{sqlite3_schema_clear, CollationContext, SchemaCleanup};
 use crate::prepare::{self, PrepareHost, SchemaFile, SchemaLoadHost};
 use crate::vtab::{self, VtabHost};
+use compiler::alter::RenameDqsGuard;
 use compiler::build::{
-    catalog::{unlink_and_delete_table, SchemaObjects},
+    catalog::{rebind_table_expressions, unlink_and_delete_table, SchemaObjects},
     SchemaLoadRow,
 };
 use compiler::expr::ast_affinity;
@@ -18,6 +19,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::{ControlFlow, Range};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use storage::btree::{mutation, transaction, Btree, TransactionRequest, TransactionState};
 use vm::vdbeaux::part_02::StatementExpiration;
@@ -35,6 +37,7 @@ pub(super) struct Catalog {
     child_keys: HashMap<TableId, Range<u32>>,
     row: Option<[Option<Vec<u8>>; 3]>,
     memory: Option<ConnectionMemory>,
+    rename_dqs_suspended: Arc<AtomicBool>,
 }
 
 fn stale() -> DbError {
@@ -313,16 +316,25 @@ impl ConnectionRuntime {
 
     pub(super) fn parse_schema_rows(
         &mut self,
+        active: StatementId,
         db: DbId,
         filter: Option<&[u8]>,
         flags: u16,
         max_page: Option<u32>,
     ) -> DbResult<usize> {
         if filter.is_none() {
-            StatementExpiration::expire_all(&mut self.db.statements, false);
-            self.reset_schema(Some(db))?;
-            prepare::sqlite3_init_one(self, db, u32::from(flags))?;
-            return Ok(0);
+            for (slot, expiration) in self.statements.iter().zip(&mut self.db.statements) {
+                if slot.id != active && slot.databases.test(db) {
+                    *expiration = StatementExpiration::Immediate;
+                }
+            }
+            self.clear_schema_slot(db)?;
+            let result = prepare::sqlite3_init_one(self, db, u32::from(flags));
+            self.db.db_flags.insert(DbFlags::SCHEMA_CHANGE);
+            if let Some(slot) = self.slot(active) {
+                self.db.statements[slot] = StatementExpiration::Current;
+            }
+            return result.map(|()| 0);
         }
         let file = self.schema_file(db)?;
         let mut data = InitData {
@@ -338,11 +350,37 @@ impl ConnectionRuntime {
         self.db.schema_load.busy = prior;
         result.map(|()| data.rows_processed as usize)
     }
+
+    fn clear_schema_slot(&mut self, db: DbId) -> DbResult<()> {
+        if self.vtabs.schema_lock != 0 {
+            return Err(DbError::new(
+                ResultCode::LOCKED,
+                "virtual table constructor holds the schema",
+            ));
+        }
+        self.queue_schema_vtabs(db)?;
+        self.catalog.clear(db)?;
+        self.db.db_flags.remove(DbFlags::SCHEMA_KNOWN_OK);
+        Ok(())
+    }
 }
 
 impl CompileHost for ConnectionRuntime {
     fn connection(&self) -> ConnectionView<'_> {
-        self.db.view()
+        let mut view = self.db.view();
+        if self.catalog.rename_dqs_suspended.load(AtomicOrdering::Relaxed) {
+            view.flags
+                .remove(ConnectionFlags::DQS_DDL.union(ConnectionFlags::DQS_DML));
+        }
+        view
+    }
+
+    fn suspend_rename_dqs(&mut self) -> DbResult<RenameDqsGuard> {
+        let suspended = Arc::clone(&self.catalog.rename_dqs_suspended);
+        let prior = suspended.swap(true, AtomicOrdering::Relaxed);
+        Ok(RenameDqsGuard::new(move || {
+            suspended.store(prior, AtomicOrdering::Relaxed)
+        }))
     }
 
     fn connection_memory(&self) -> Option<&ConnectionMemory> {
@@ -581,11 +619,12 @@ impl CompileHost for ConnectionRuntime {
     fn install_schema_table_with_indexes(
         &mut self,
         db: DbId,
-        _: TableId,
+        draft: TableId,
         mut table: Table,
         mut indexes: Vec<Index>,
     ) -> DbResult<TableId> {
         let id = TableId(u32::try_from(self.catalog.tables.len()).map_err(|_| stale())?);
+        rebind_table_expressions(&mut table, draft, id);
         let mut parents: Vec<(Box<[u8]>, Vec<ForeignKeyId>)> = Vec::new();
         let first_key = u32::try_from(self.catalog.foreign_keys.len()).map_err(|_| stale())?;
         let mut end_key = first_key;
@@ -984,18 +1023,10 @@ impl PrepareHost for ConnectionRuntime {
     }
 
     fn reset_schema(&mut self, db: Option<DbId>) -> DbResult<()> {
-        if self.vtabs.schema_lock != 0 {
-            return Err(DbError::new(ResultCode::LOCKED, "virtual table constructor holds the schema"));
-        }
         if db.is_none_or(|db| db != DbId::TEMP) {
-            let db = db.unwrap_or(DbId::MAIN);
-            self.queue_schema_vtabs(db)?;
-            self.catalog.clear(db)?;
+            self.clear_schema_slot(db.unwrap_or(DbId::MAIN))?;
         }
-        self.queue_schema_vtabs(DbId::TEMP)?;
-        self.catalog.clear(DbId::TEMP)?;
-        self.db.db_flags.remove(DbFlags::SCHEMA_KNOWN_OK);
-        Ok(())
+        self.clear_schema_slot(DbId::TEMP)
     }
 
     fn lookaside_for_prepare(&mut self, disable: bool) {

@@ -1,9 +1,10 @@
 use super::{copy_bytes, unsupported, ConnectionRuntime};
 use crate::callback::{ConnectionCollations, OwnedCollation};
 use crate::main::part_01::{report, rollback_all_before_hook, run_wal_hook};
-use crate::prepare::{PrepareHost, SchemaLoadHost};
+use crate::prepare::{self, PrepareHost, SchemaLoadHost};
 use crate::vtab;
 use crate::vtab::VtabHost;
+use compiler::alter::{invoke_alter_scalar, AlterRuntime};
 use compiler::CompileHost;
 use core::malloc::ConnectionMemory;
 use core::sqliteint::*;
@@ -269,6 +270,35 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
 impl Drop for NativeVm<'_, '_> {
     fn drop(&mut self) {
         self.sync_transaction();
+    }
+}
+
+impl AlterRuntime for NativeVm<'_, '_> {
+    fn with_authorizer_suspended_schema<T>(
+        &mut self,
+        _lock_all: bool,
+        inspect: impl FnOnce(&mut dyn CompileHost) -> DbResult<T>,
+    ) -> DbResult<T> {
+        // The native VM already holds admission for every attached B-tree.
+        self.runtime
+            .with_schema_authorizer_disabled(|runtime| inspect(runtime))
+    }
+
+    fn with_authorizer_suspended_sql<T>(
+        &mut self,
+        execute: impl FnOnce(&mut dyn SqlHost) -> DbResult<T>,
+    ) -> DbResult<T> {
+        self.runtime
+            .with_schema_authorizer_disabled(|runtime| execute(runtime))
+    }
+
+    fn has_deferred_foreign_key_violations(&self) -> bool {
+        let db = &self.runtime.db;
+        vm::vdbeaux::part_01::check_fk_deferred((
+            db.deferred_constraints,
+            db.deferred_immediate_constraints,
+        ))
+        .is_err()
     }
 }
 
@@ -553,6 +583,17 @@ impl VmHost for NativeVm<'_, '_> {
         Ok((None, Some(db as &mut dyn FunctionHost), clock))
     }
 
+    fn invoke_internal_scalar(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+    ) -> DbResult<Option<Value>> {
+        self.sync_transaction();
+        let interrupt = self.runtime.prepare_interrupt();
+        let options = prepare::parser_options(self.runtime, 0, interrupt.as_deref());
+        invoke_alter_scalar(self, options, function, args)
+    }
+
     fn virtual_transaction(&mut self, effect: VirtualTransaction) -> DbResult<()> {
         self.sync_transaction();
         match effect {
@@ -792,6 +833,7 @@ impl StatementHost for NativeVm<'_, '_> {
             .reprepare_statement(self.id, input, bindings, explain)?;
         if let Some(i) = self.runtime.slot(self.id) {
             self.runtime.db.statements[i] = StatementExpiration::Current;
+            self.runtime.statements[i].databases = compiled.program.metadata().databases;
         }
         self.metadata = compiled.metadata;
         self.journal = compiled.uses_statement_journal;
@@ -1177,7 +1219,7 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
         max_page: Option<u32>,
     ) -> DbResult<usize> {
         self.sync_transaction();
-        self.runtime.parse_schema_rows(db, filter, flags, max_page)
+        self.runtime.parse_schema_rows(self.id, db, filter, flags, max_page)
     }
     fn reset_all_schemas_and_expire(&mut self) {
         if let Err(error) = self.expire_and_reset_schemas() {

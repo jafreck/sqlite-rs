@@ -176,6 +176,7 @@ fn initialize() -> DbResult<()> {
     if SQLITE3_BUILTIN_FUNCTIONS.get().is_none() {
         let mut functions = FuncDefHash::default();
         sqlite3_register_builtin_functions(&mut functions, Arc::new(NativeJsonCodec))?;
+        compiler::alter::sqlite3_alter_functions(&mut functions)?;
         let _ = SQLITE3_BUILTIN_FUNCTIONS.set(functions);
     }
     if !SQLITE3_CONFIG

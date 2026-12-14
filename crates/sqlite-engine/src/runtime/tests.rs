@@ -134,6 +134,37 @@ fn exec_reads_and_writes_the_native_btree() {
 }
 
 #[test]
+fn stored_generated_columns_survive_schema_loading_for_multi_row_insert() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE TABLE rects(w CHECK (w > 0), h, area AS (w * h) STORED);
+                   INSERT INTO rects(w, h) VALUES (3, 4), (5, 6);"),
+            None,
+        )
+        .unwrap();
+    let error = runtime
+        .exec(Some(b"INSERT INTO rects(w, h) VALUES (0, 7)"), None)
+        .unwrap_err();
+    assert_eq!(error.code.primary(), ResultCode::CONSTRAINT);
+    assert_eq!(error.message_bytes(), b"CHECK constraint failed: w > 0");
+    let result = crate::table::sqlite3_get_table(
+        &mut runtime,
+        Some(b"SELECT area FROM rects ORDER BY area"),
+    )
+    .unwrap();
+    let crate::table::GetTableOutcome::Table(table) = result else {
+        panic!("expected generated column result rows");
+    };
+    assert_eq!((table.rows, table.columns), (2, 1));
+    assert_eq!(
+        table.cells,
+        [Some(b"area".to_vec()), Some(b"12".to_vec()), Some(b"30".to_vec())],
+    );
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
 fn stored_triggers_fire_in_creation_order_from_newest_to_oldest() {
     let mut runtime = memory();
     runtime
@@ -162,6 +193,48 @@ fn stored_triggers_fire_in_creation_order_from_newest_to_oldest() {
         )
         .unwrap();
     assert_eq!(rows, [b"second:z".as_slice(), b"first:z", b"first:y"]);
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
+fn alter_table_renames_update_from_sources_in_stored_triggers() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE TABLE t1(x); CREATE TABLE t2(y); CREATE TABLE t3(z);
+                   CREATE TEMP TABLE tmp(x);
+                   CREATE TRIGGER r1 INSERT ON t1 BEGIN UPDATE t1 SET d='xyz' FROM t2, t3; END;"),
+            None,
+        )
+        .unwrap();
+    let independent = runtime
+        .prepare(Some(b"SELECT 1 UNION ALL SELECT 2"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    let dependent = runtime
+        .prepare(Some(b"SELECT z FROM t3"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    assert_eq!(runtime.step(independent).unwrap(), StepOutcome::Row);
+    runtime.exec(Some(b"ALTER TABLE t3 RENAME TO t5"), None).unwrap();
+    assert_eq!(runtime.step(independent).unwrap(), StepOutcome::Row);
+    runtime.finalize(independent).unwrap();
+    assert_eq!(runtime.step(dependent).unwrap_err().code, ResultCode::ERROR);
+    assert_eq!(runtime.finalize(dependent).unwrap_err().code, ResultCode::SCHEMA);
+    let mut rows = Vec::new();
+    runtime
+        .exec(
+            Some(b"SELECT sql FROM sqlite_schema WHERE name='r1'"),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    let expected = b"CREATE TRIGGER r1 INSERT ON t1 BEGIN UPDATE t1 SET d='xyz' FROM t2, \"t5\"; END";
+    assert_eq!(rows, [expected.as_slice()]);
     assert_eq!(runtime.close(), ResultCode::OK);
 }
 

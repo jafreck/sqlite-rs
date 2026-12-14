@@ -11,10 +11,11 @@ use core::sqliteint::{
     schema_table, AuthorizerDecision, Column, ColumnFlags, ConnectionFlags, CursorId, Db, DbError,
     DbFlags, DbId, DbMask, DbResult, Expr, ExprArguments, ExprDetail, ExprFlags, ExprList,
     ExprLiteral, ExprOp, FKey, FrameBound, ImposterMode, Index, IndexId, IndexedColumn,
-    LocateFlags, Pc, PrepareFlags, Register, ResultCode, Schema, SchemaFlags, SchemaId,
+    LocateFlags, Parse, Pc, PrepareFlags, Register, ResultCode, Schema, SchemaFlags, SchemaId,
     SchemaLoadState, SourceBinding, SrcItem, StatementId, Table, TableFlags, TableId, TableKind,
-    TableLock, Token, VmSchemaUsage, LEGACY_SCHEMA_TABLE, LEGACY_TEMP_SCHEMA_TABLE, OMIT_TEMPDB,
-    PREFERRED_SCHEMA_TABLE, PREFERRED_TEMP_SCHEMA_TABLE, SCHEMA_ROOT, SQLITE_MAX_DB,
+    TableLock, Token, VmSchemaUsage, WalkControl, Walker, LEGACY_SCHEMA_TABLE,
+    LEGACY_TEMP_SCHEMA_TABLE, OMIT_TEMPDB, PREFERRED_SCHEMA_TABLE, PREFERRED_TEMP_SCHEMA_TABLE,
+    SCHEMA_ROOT, SQLITE_MAX_DB,
     SQLITE_PRINTF_INTERNAL,
 };
 use core::util::dequote;
@@ -35,6 +36,32 @@ use crate::spine::CompileContext;
 type Context<'scope, 'sql, 'draft> = CompileContext<'scope, 'sql, 'draft>;
 const ZERO: vm::Operand = Int(0);
 const LENGTH_LIMIT: usize = 0;
+
+/// Rebind CHECK and generated-column expressions when publishing a table draft.
+pub fn rebind_table_expressions(table: &mut Table, draft: TableId, live: TableId) {
+    let TableKind::Ordinary { defaults, .. } = &mut table.kind else {
+        return;
+    };
+    let mut parse = Parse::default();
+    let mut walker = Walker {
+        parse: &mut parse,
+        expr_callback: Some(|walker, expr| {
+            let (draft, live) = walker.context;
+            if matches!(expr.detail, ExprDetail::Table(Some(id)) if id == draft) {
+                expr.detail = ExprDetail::Table(Some(live));
+            }
+            WalkControl::Continue
+        }),
+        select_callback: None,
+        select_exit: None,
+        depth: 0,
+        code: 0,
+        flags: 0,
+        context: (draft, live),
+    };
+    crate::walker::walk_expr_list(&mut walker, &mut table.checks_or_view_column_names);
+    crate::walker::walk_expr_list(&mut walker, defaults);
+}
 
 fn record_error<T>(context: &mut Context<'_, '_, '_>, error: DbError) -> DbResult<T> {
     context.with_parse(|parse| {

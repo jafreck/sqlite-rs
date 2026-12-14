@@ -230,10 +230,11 @@ pub trait CompileHost {
     /// Publish a loaded table and its automatic indexes and foreign keys as
     /// one catalog update, without callbacks or a schema version change.
     /// Allocate stable catalog IDs, populate `Table::indexes` in the supplied
-    /// index order, replace draft table references (including `Index::table`
-    /// and `FKey::child`), and link foreign-key IDs by child ordinal and parent
-    /// name. If the stored name is exactly `sqlite_sequence`, also set the
-    /// owning schema's `sequence_table` to the new live ID in the same update.
+    /// index order, replace draft table references (including `Index::table`,
+    /// `FKey::child` and bound table expressions), and link foreign-key IDs by
+    /// child ordinal and parent name. If the stored name is exactly
+    /// `sqlite_sequence`, also set the owning schema's `sequence_table` to the
+    /// new live ID in the same update.
     /// Return the live table ID with its transient bit clear. On error leave
     /// the catalog unchanged.
     fn install_schema_table_with_indexes(
