@@ -3616,51 +3616,25 @@ impl UnixShmBacking for StdShmLocks {
             .fill_with(|| None);
         let mut state = self.lifetime.lock().expect("Unix WAL lifetime");
         let live = state.live.take();
-        if delete {
-            let path = &self.inode.path;
-            let gate = self
+        if !delete {
+            return Ok(());
+        }
+        let path = &self.inode.path;
+        // Without the gate, deletion could race a writable initializer.
+        let Some(_gate) = self.inode.lock_shm_gate_if_present(IOERR_SHMLOCK)? else {
+            return Ok(());
+        };
+        let live = match live {
+            Some(live) => Some(live),
+            None => self
                 .inode
-                .coordination("shm-gate", true)
-                .map_err(|error| coord_error(IOERR_SHMLOCK, "open shm gate", path, &error))?;
-            let _gate = self.inode.hold_shm_gate(gate, IOERR_SHMLOCK)?;
-            let live = match live {
-                Some(live) => live,
-                None => StdFileLock::new(self.inode.coordination("shm-live", true).map_err(
-                    |error| coord_error(IOERR_SHMLOCK, "open shm lifetime", path, &error),
-                )?),
-            };
-            match live.file().try_lock() {
-                Ok(()) => {
-                    // Readers without a lifetime lock can still hold slot
-                    // zero. Keep its inode reachable until they unlock.
-                    let reader_zero = self.clone_wal_file(IOERR_SHMLOCK)?;
-                    let _reader_zero = match robust_flock(|| reader_zero.try_lock()) {
-                        Ok(()) => StdFileLock::new(reader_zero),
-                        Err(TryLockError::WouldBlock) => return Ok(()),
-                        Err(TryLockError::Error(error)) => {
-                            return Err(coord_error(
-                                IOERR_SHMLOCK,
-                                "lock WAL reader zero for deletion",
-                                path,
-                                &error,
-                            ));
-                        }
-                    };
-                    let shm = path_with_suffix(path, "-shm");
-                    let stat_error =
-                        |error| coord_error(IOERR_DELETE, "stat WAL index", &shm, &error);
-                    let opened = self.wal_file.metadata().map_err(stat_error)?;
-                    match fs::symlink_metadata(&shm) {
-                        Ok(named) if (named.dev(), named.ino()) == (opened.dev(), opened.ino()) => {
-                        }
-                        Ok(_) => return Ok(()),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                        Err(error) => return Err(stat_error(error)),
-                    }
-                    // Like unixShmUnmap, deletion after detaching is best effort.
-                    let _ = system_unlink(&shm);
-                }
-                Err(TryLockError::WouldBlock) => {}
+                .gate("shm-live", false, IOERR_SHMLOCK)?
+                .map(StdFileLock::new),
+        };
+        if let Some(live) = &live {
+            match robust_flock(|| live.file().try_lock()) {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(()),
                 Err(TryLockError::Error(error)) => {
                     return Err(coord_error(
                         IOERR_SHMLOCK,
@@ -3670,8 +3644,32 @@ impl UnixShmBacking for StdShmLocks {
                     ));
                 }
             }
-            drop(live);
         }
+        // Readers without a lifetime lock can still hold slot zero.
+        let reader_zero = self.clone_wal_file(IOERR_SHMLOCK)?;
+        let _reader_zero = match robust_flock(|| reader_zero.try_lock()) {
+            Ok(()) => StdFileLock::new(reader_zero),
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Error(error)) => {
+                return Err(coord_error(
+                    IOERR_SHMLOCK,
+                    "lock WAL reader zero for deletion",
+                    path,
+                    &error,
+                ));
+            }
+        };
+        let shm = path_with_suffix(path, "-shm");
+        let stat_error = |error| coord_error(IOERR_DELETE, "stat WAL index", &shm, &error);
+        let opened = self.wal_file.metadata().map_err(stat_error)?;
+        match fs::symlink_metadata(&shm) {
+            Ok(named) if (named.dev(), named.ino()) == (opened.dev(), opened.ino()) => {}
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(stat_error(error)),
+        }
+        // Like unixShmUnmap, deletion after detaching is best effort.
+        let _ = system_unlink(&shm);
         Ok(())
     }
 }
@@ -4721,9 +4719,16 @@ mod tests {
         reader
             .shm_lock(FIRST_WAL_READER_SLOT, 1, ShmLock::LockShared)
             .unwrap();
+        let inode = StdInode::get(&path, &File::open(&path).unwrap()).unwrap();
+        let lifetime = inode.coordination_path("shm-live");
+        assert!(!lifetime.exists());
         unix_set_system_call(Some("unlink"), Some(UnixSyscall::Unlink(deny_unlink))).unwrap();
         reader.shm_unmap(true).unwrap();
         assert_eq!(UNLINKS.load(Ordering::Relaxed), 1);
+        assert!(
+            !lifetime.exists(),
+            "read-only teardown must not create a lifetime gate"
+        );
         assert!(shm.exists());
         assert_eq!(
             reader

@@ -164,6 +164,7 @@ impl ConnectionRuntime {
         let database = &mut self.db.databases[id.index()];
         database.schema = SchemaId(schema);
         database.btree = Some(BtreeId(schema));
+        self.catalog.set_attachment_schema_id(id, database.schema);
         let old = self.db.trees[id.index()]
             .replace(replacement)
             .expect("existing schema B-tree");

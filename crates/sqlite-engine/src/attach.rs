@@ -588,11 +588,13 @@ pub fn detach_func(host: &mut impl AttachmentHost, name: Option<&[u8]>) -> DbRes
         return Err(detach_error(b"cannot detach database ", name, b""));
     }
     let schema = view.databases[db.index()].schema;
-    if host.attachment_slots().trees[db.index()]
-        .as_ref()
-        .is_some_and(tree_is_busy)
     {
-        return Err(detach_error(b"database ", name, b" is locked"));
+        let slots = host.attachment_slots();
+        if let Some(tree) = &slots.trees[db.index()] {
+            if tree_is_busy(tree) || slots.locks.is_admitted(tree.id())? {
+                return Err(detach_error(b"database ", name, b" is locked"));
+            }
+        }
     }
     detach_temp_triggers(host, schema)?;
     let tree = host
@@ -602,6 +604,14 @@ pub fn detach_func(host: &mut impl AttachmentHost, name: Option<&[u8]>) -> DbRes
     close_tree(host, tree);
     host.attachment_slots().collapse();
     Ok(())
+}
+
+pub(crate) fn is_attachment_scalar(function: &FuncDef) -> bool {
+    function.flags & SQLITE_FUNC_INTERNAL != 0
+        && matches!(
+            (function.name.as_ref(), function.arity),
+            (b"sqlite_attach", 3) | (b"sqlite_detach", 1)
+        )
 }
 
 /// Dispatch from `VmHost::invoke_internal_scalar`, with no registration or

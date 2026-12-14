@@ -179,6 +179,13 @@ impl BtreeLocks {
         }
     }
 
+    /// Check whether an enclosing operation still holds admission for a tree.
+    pub fn is_admitted(&self, id: BtreeId) -> DbResult<bool> {
+        let registry = self.admission.registry()?;
+        let at = attached_at(&registry.attachments, id)?;
+        Ok(registry.attachments[at].wanted != 0)
+    }
+
     pub(super) fn attach(&mut self, mutex: Arc<BtreeMutex>, sharable: bool) -> DbResult<()> {
         let mut registry = self.admission.registry()?;
         let at = match attachment_index(&registry.attachments, mutex.id()) {

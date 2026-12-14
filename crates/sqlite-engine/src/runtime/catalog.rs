@@ -1,4 +1,5 @@
 use super::{copy_bytes, unsupported, ConnectionRuntime};
+use crate::attach::{self, AttachmentHost, AttachmentOptions, AttachmentSlots};
 use crate::callback::{sqlite3_schema_clear, CollationContext, SchemaCleanup};
 use crate::prepare::{self, PrepareHost, SchemaFile, SchemaLoadHost};
 use crate::vtab::{self, VtabHost};
@@ -22,7 +23,9 @@ use std::num::NonZeroU32;
 use std::ops::{ControlFlow, Range};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use storage::btmutex::BtreeLocks;
 use storage::btree::{mutation, transaction, Btree, TransactionRequest, TransactionState};
+use storage::pager::{ClosePolicy, LockingMode};
 use vm::vdbeaux::part_02::StatementExpiration;
 
 #[derive(Default)]
@@ -31,6 +34,8 @@ pub(super) struct Catalog {
     // physical metadata and shared-cache admission; the cookie is read live.
     main: Schema,
     temp: Schema,
+    // Keep slot order for DbId lookups, and stable IDs for DETACH compaction.
+    attached: Vec<(SchemaId, Schema)>,
     tables: Vec<Option<Table>>,
     indexes: Vec<Option<Index>>,
     triggers: Vec<Option<Arc<Trigger>>>,
@@ -157,7 +162,11 @@ impl Catalog {
         match db {
             DbId::MAIN => Ok(&self.main),
             DbId::TEMP => Ok(&self.temp),
-            _ => Err(stale()),
+            _ => self
+                .attached
+                .get(db.index() - 2)
+                .map(|(_, schema)| schema)
+                .ok_or_else(stale),
         }
     }
 
@@ -165,7 +174,11 @@ impl Catalog {
         match db {
             DbId::MAIN => Ok(&mut self.main),
             DbId::TEMP => Ok(&mut self.temp),
-            _ => Err(stale()),
+            _ => self
+                .attached
+                .get_mut(db.index() - 2)
+                .map(|(_, schema)| schema)
+                .ok_or_else(stale),
         }
     }
 
@@ -187,6 +200,12 @@ impl Catalog {
         let result = sqlite3_schema_clear(&mut schema, self);
         *self.schema_mut(db)? = schema;
         result
+    }
+
+    pub(super) fn set_attachment_schema_id(&mut self, db: DbId, schema: SchemaId) {
+        if db.index() >= 2 {
+            self.attached[db.index() - 2].0 = schema;
+        }
     }
 }
 
@@ -257,6 +276,41 @@ impl SchemaCleanup for Catalog {
 }
 
 impl ConnectionRuntime {
+    pub(super) fn invoke_attachment_function(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+    ) -> DbResult<Option<Value>> {
+        let result = attach::invoke_attachment_scalar(&mut LiveAttachment(self), function, args);
+        let mut cleanup = Ok(());
+        let mut index = 0;
+        while let Some((id, schema)) = self.catalog.attached.get(index) {
+            if self
+                .db
+                .databases
+                .iter()
+                .any(|db| db.schema == *id && db.btree.is_some())
+            {
+                index += 1;
+                continue;
+            }
+            for table in schema.tables.iter() {
+                self.vtabs.registry.queue_disconnect(*table.data());
+            }
+            let (_, mut schema) = self.catalog.attached.remove(index);
+            cleanup = cleanup.and(sqlite3_schema_clear(&mut schema, &mut self.catalog));
+        }
+        match (result, cleanup) {
+            (Ok(value), cleanup) => cleanup.map(|()| value),
+            (Err(error), cleanup) => {
+                if let Err(cleanup) = cleanup {
+                    super::super::report(&cleanup);
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub(super) fn unlink_catalog_table(&mut self, db: DbId, name: &[u8]) -> DbResult<()> {
         let name = copy_bytes(name)?.into_boxed_slice();
         let mut schema = std::mem::take(self.catalog.schema_mut(db)?);
@@ -788,6 +842,10 @@ impl CompileHost for ConnectionRuntime {
             .find_function(super::super::builtins(), name, arity, encoding, prefer)
     }
 
+    fn attachment_function(&self, attach: bool) -> DbResult<Arc<FuncDef>> {
+        Ok(attach::attachment_function(attach))
+    }
+
     fn function_id(&self, function: &FuncDef) -> DbResult<FunctionId> {
         self.db.functions.function_id(super::super::builtins(), function)
     }
@@ -1041,8 +1099,19 @@ impl PrepareHost for ConnectionRuntime {
     }
 
     fn reset_schema(&mut self, db: Option<DbId>) -> DbResult<()> {
-        if db.is_none_or(|db| db != DbId::TEMP) {
-            self.clear_schema_slot(db.unwrap_or(DbId::MAIN))?;
+        match db {
+            Some(db) if db != DbId::TEMP => self.clear_schema_slot(db)?,
+            Some(_) => {}
+            None => {
+                self.clear_schema_slot(DbId::MAIN)?;
+                for index in 2..2 + self.catalog.attached.len() {
+                    let db = u8::try_from(index)
+                        .ok()
+                        .and_then(DbId::new)
+                        .ok_or_else(stale)?;
+                    self.clear_schema_slot(db)?;
+                }
+            }
         }
         self.clear_schema_slot(DbId::TEMP)
     }
@@ -1067,6 +1136,113 @@ impl PrepareHost for ConnectionRuntime {
 
     fn prepare_api_exit(&mut self, error: Option<&DbError>, offset: Option<usize>) -> ResultCode {
         self.publish_result(error, offset)
+    }
+}
+
+struct LiveAttachment<'a>(&'a mut ConnectionRuntime);
+
+impl AttachmentHost for LiveAttachment<'_> {
+    type Catalog = Catalog;
+
+    fn attachment_view(&self) -> ConnectionView<'_> {
+        self.0.db.view()
+    }
+
+    fn attachment_options(&self) -> AttachmentOptions<'_> {
+        let db = &self.0.db;
+        AttachmentOptions {
+            vfs_name: db.vfs.as_ref().expect("open connection VFS").name(),
+            open_flags: db.open_flags,
+            locking_mode: LockingMode::Normal,
+            close_policy: if db.flags.contains(ConnectionFlags::NO_CHECKPOINT_ON_CLOSE) {
+                ClosePolicy::NoCheckpoint
+            } else {
+                ClosePolicy::Checkpoint
+            },
+            temp_in_memory: super::super::sqlite3_temp_in_memory(db.temp_store),
+            mmap_limit: core::global::SQLITE3_CONFIG
+                .read()
+                .expect("SQLite configuration lock")
+                .mmap_size,
+        }
+    }
+
+    fn attachment_slots(&mut self) -> AttachmentSlots<'_> {
+        let db = &mut self.0.db;
+        AttachmentSlots {
+            databases: &mut db.databases,
+            trees: &mut db.trees,
+            next_schema_id: &mut db.next_schema_id,
+            locks: &mut db.locks,
+        }
+    }
+
+    fn attachment_close_parts(&mut self) -> (&mut BtreeLocks, &mut Catalog) {
+        (&mut self.0.db.locks, &mut self.0.catalog)
+    }
+
+    fn attachment_memory(&self) -> &core::malloc::DbMemory {
+        self.0.db.memory()
+    }
+
+    fn attachment_interrupt(&self) -> Arc<InterruptFlag> {
+        Arc::clone(&self.0.db.interrupt)
+    }
+
+    fn visit_temp_triggers(&mut self, mut visit: impl FnMut(&mut Trigger)) -> DbResult<()> {
+        let catalog = &mut self.0.catalog;
+        for entry in catalog.temp.triggers.iter() {
+            catalog
+                .triggers
+                .get_mut(entry.data().0 as usize)
+                .and_then(Option::as_mut)
+                .and_then(Arc::get_mut)
+                .ok_or_else(stale)?;
+        }
+        for entry in catalog.temp.triggers.iter() {
+            let trigger = catalog.triggers[entry.data().0 as usize]
+                .as_mut()
+                .and_then(Arc::get_mut)
+                .expect("validated TEMP trigger");
+            visit(trigger);
+        }
+        Ok(())
+    }
+
+    fn invalidate_attachment_schema_cache(&mut self) {
+        let db = &mut self.0.db;
+        db.schema_load.db = Some(DbId::MAIN);
+        db.db_flags.remove(DbFlags::SCHEMA_KNOWN_OK);
+    }
+
+    fn load_attachment_schemas(&mut self) -> DbResult<()> {
+        let runtime = &mut *self.0;
+        let db = runtime
+            .db
+            .databases
+            .get(runtime.catalog.attached.len() + 2)
+            .ok_or_else(stale)?;
+        runtime.catalog.attached.try_reserve(1)?;
+        runtime
+            .catalog
+            .attached
+            .push((db.schema, Schema::default()));
+        let admission = runtime.db.locks.admission_handle();
+        let _guard = admission.enter_all()?;
+        prepare::sqlite3_init(runtime)
+    }
+
+    fn reset_attachment_schemas(&mut self) -> DbResult<()> {
+        StatementExpiration::expire_all(&mut self.0.db.statements, false);
+        self.0.reset_schema(None)
+    }
+
+    fn clear_eponymous_tables(&mut self) -> DbResult<()> {
+        vtab::sqlite3_vtab_eponymous_table_clear_all(self.0)
+    }
+
+    fn expire_attachment_statements_advisory(&mut self) {
+        StatementExpiration::expire_all(&mut self.0.db.statements, true);
     }
 }
 

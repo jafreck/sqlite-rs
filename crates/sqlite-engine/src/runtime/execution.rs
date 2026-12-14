@@ -1,4 +1,5 @@
 use super::{copy_bytes, unsupported, ConnectionRuntime};
+use crate::attach::is_attachment_scalar;
 use crate::callback::{ConnectionCollations, OwnedCollation};
 use crate::main::part_01::{report, rollback_all_before_hook, run_wal_hook};
 use crate::prepare::{self, PrepareHost, SchemaLoadHost};
@@ -92,6 +93,22 @@ fn missing_transient() -> DbError {
 }
 
 impl<'a, 'guard> NativeVm<'a, 'guard> {
+    fn with_released_btrees<T>(
+        &mut self,
+        run: impl FnOnce(&mut ConnectionRuntime) -> DbResult<T>,
+    ) -> DbResult<T> {
+        drop(self.scope.guard.take());
+        let result = run(self.runtime);
+        // Connection admission remains held while the operation changes the tree set.
+        self.scope.guard = Some(
+            self.scope
+                .admission
+                .enter_all()
+                .expect("connection remains admitted"),
+        );
+        result
+    }
+
     pub(super) fn new(
         runtime: &'a mut ConnectionRuntime,
         scope: TreeScope<'guard>,
@@ -589,6 +606,11 @@ impl VmHost for NativeVm<'_, '_> {
         args: &[FunctionValue<'_>],
     ) -> DbResult<Option<Value>> {
         self.sync_transaction();
+        if is_attachment_scalar(function) {
+            return self.with_released_btrees(|runtime| {
+                runtime.invoke_attachment_function(function, args)
+            });
+        }
         let interrupt = self.runtime.prepare_interrupt();
         let options = prepare::parser_options(self.runtime, 0, interrupt.as_deref());
         invoke_alter_scalar(self, options, function, args)
@@ -810,17 +832,7 @@ impl StatementHost for NativeVm<'_, '_> {
     }
     fn wal_callback(&mut self, index: usize, frames: u32) -> DbResult<()> {
         let name = copy_bytes(&self.runtime.db.databases[index].schema_name)?;
-        drop(self.scope.guard.take());
-        let result = run_wal_hook(&mut self.runtime.db, &name, frames as i32);
-        // Connection admission is still held, so another thread cannot own
-        // this B-tree registry while the callback is running.
-        self.scope.guard = Some(
-            self.scope
-                .admission
-                .enter_all()
-                .expect("connection remains admitted after the WAL callback"),
-        );
-        result
+        self.with_released_btrees(|runtime| run_wal_hook(&mut runtime.db, &name, frames as i32))
     }
     fn reprepare(
         &mut self,

@@ -13,6 +13,103 @@ fn memory() -> ConnectionRuntime {
 }
 
 #[test]
+fn attach_and_detach_keep_live_catalogs_aligned() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(value); INSERT INTO t VALUES(1);\
+              ATTACH ':memory:' AS first;\
+              CREATE TABLE first.t(value); INSERT INTO first.t VALUES(2);\
+              ATTACH ':memory:' AS second;\
+              CREATE TABLE second.t(value); INSERT INTO second.t VALUES(3);",
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        db.exec(Some(b"ATTACH ':memory:' AS SECOND"), None)
+            .unwrap_err()
+            .message_bytes(),
+        b"database SECOND is already in use",
+    );
+    let saved = db
+        .prepare_v2(Some(b"SELECT value FROM second.t"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    db.exec(Some(b"BEGIN; INSERT INTO first.t VALUES(4)"), None)
+        .unwrap();
+    assert_eq!(
+        db.exec(Some(b"DETACH first"), None)
+            .unwrap_err()
+            .message_bytes(),
+        b"database first is locked",
+    );
+    db.exec(Some(b"ROLLBACK; DETACH first"), None).unwrap();
+    assert_eq!(db.step(saved).unwrap(), StepOutcome::Row);
+    assert_eq!(
+        db.with_statement(saved, |stmt, host| stmt.column_int64(host, 0))
+            .unwrap(),
+        3,
+    );
+    db.finalize(saved).unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"SELECT value FROM main.t UNION ALL SELECT value FROM second.t"),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"1".to_vec(), b"3".to_vec()]);
+    assert_eq!(
+        db.exec(Some(b"SELECT * FROM first.t"), None)
+            .unwrap_err()
+            .message_bytes(),
+        b"no such table: first.t",
+    );
+    db.exec(Some(b"DETACH second"), None).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn replacing_an_attached_image_keeps_its_catalog_slot_live() {
+    use storage::memdb::{DeserializeFlags, MemImage, SerializeMode, SerializedBytes};
+
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(value); INSERT INTO t VALUES(42);\
+              ATTACH ':memory:' AS aux;",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut size = -1;
+    let Some(SerializedBytes::Owned(bytes)) =
+        db.serialize(None, SerializeMode::Copy, &mut size).unwrap()
+    else {
+        panic!("expected serialized database image");
+    };
+    let image = MemImage::new(bytes, size, DeserializeFlags::READ_ONLY).unwrap();
+    db.deserialize(Some(b"aux"), image).unwrap();
+    db.exec(Some(b"ATTACH ':memory:' AS other; DETACH other;"), None)
+        .unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"SELECT value FROM aux.t"),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"42".to_vec()]);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
 fn failed_open_preserves_the_allocated_sick_handle_and_diagnostic() {
     let result = ConnectionRuntime::open_v2(
         Some(b":memory:"),
