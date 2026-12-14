@@ -242,6 +242,91 @@ fn replacing_an_attached_image_keeps_its_catalog_slot_live() {
 }
 
 #[test]
+fn deleting_from_a_read_only_database_reports_the_standard_diagnostic() {
+    use storage::memdb::{DeserializeFlags, MemImage, SerializeMode, SerializedBytes};
+
+    let mut db = memory();
+    db.exec(
+        Some(b"CREATE TABLE t(a); INSERT INTO t VALUES(123);"),
+        None,
+    )
+    .unwrap();
+    let mut size = -1;
+    let Some(SerializedBytes::Owned(bytes)) =
+        db.serialize(None, SerializeMode::Copy, &mut size).unwrap()
+    else {
+        panic!("expected serialized database image");
+    };
+    db.deserialize(
+        None,
+        MemImage::new(bytes, size, DeserializeFlags::READ_ONLY).unwrap(),
+    )
+    .unwrap();
+    for sql in [
+        b"DELETE FROM t".as_slice(),
+        b"DELETE FROM t WHERE 1",
+        b"DELETE FROM t WHERE a<100",
+    ] {
+        let error = db.exec(Some(sql), None).unwrap_err();
+        assert_eq!(error.code, ResultCode::READONLY);
+        assert_eq!(error.message_bytes(), b"attempt to write a readonly database");
+    }
+    let mut values = Vec::new();
+    db.exec(
+        Some(b"SELECT a FROM t"),
+        Some(&mut |_, _, row| {
+            values.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(values, [b"123".to_vec()]);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn set_not_null_reports_corrupt_truncated_schema() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(a, b, c); PRAGMA writable_schema=ON;\
+              UPDATE sqlite_schema SET sql='CREATE TABLE t(a, b' WHERE name='t';",
+        ),
+        None,
+    )
+    .unwrap();
+    let error = db
+        .exec(Some(b"ALTER TABLE t ALTER c SET NOT NULL"), None)
+        .unwrap_err();
+    assert_eq!(error.code, ResultCode::CORRUPT);
+    assert_eq!(error.message_bytes(), b"database disk image is malformed");
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn nested_coroutine_can_resolve_a_rowid_from_an_outer_table() {
+    let mut db = memory();
+    db.exec(Some(b"CREATE TABLE t(a); INSERT INTO t VALUES(9);"), None)
+        .unwrap();
+    let mut values = Vec::new();
+    db.exec(
+        Some(
+            b"SELECT (SELECT a FROM t GROUP BY (
+                SELECT b FROM (SELECT c AS b FROM (SELECT 1 AS c) WHERE rowid IS NOT 1)
+                WHERE b=1
+            ));",
+        ),
+        Some(&mut |_, _, row| {
+            values.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(values, [b"9".to_vec()]);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
 fn failed_open_preserves_the_allocated_sick_handle_and_diagnostic() {
     let result = ConnectionRuntime::open_v2(
         Some(b":memory:"),

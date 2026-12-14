@@ -102,7 +102,9 @@ impl AutocommitChange {
 
     pub fn finish(self, state: &mut TransactionState, outcome: &HaltOutcome, has_error: bool) {
         match (self, outcome) {
-            (Self::Set(desired), HaltOutcome::Retry(_)) => state.autocommit = !desired,
+            (Self::Set(desired), HaltOutcome::Retry(_) | HaltOutcome::RetryWithMessage(_)) => {
+                state.autocommit = !desired;
+            }
             (Self::ReleaseTransactionSavepoint, HaltOutcome::Complete) if !has_error => {
                 state.savepoints.clear();
                 state.transaction_savepoint = false;
@@ -594,16 +596,18 @@ fn transaction(
     let write = mode != TransactionRequest::Read;
     let service = services(host)?;
     let state = service.transaction_state();
+    let readonly =
+        || DbError::new(ResultCode::READONLY, "attempt to write a readonly database");
     if write && state.query_only {
-        return Err(DbError::new(
-            ResultCode::READONLY,
-            "attempt to write a readonly database",
-        ));
+        return Err(readonly());
     }
     if write && state.corrupt_readonly {
         return Err(corrupt("database disk image is malformed"));
     }
-    let actual = service.begin_database(db, mode)?;
+    let actual = match service.begin_database(db, mode) {
+        Err(error) if error.code == ResultCode::READONLY => return Err(readonly()),
+        result => result?,
+    };
     let needs_journal = write && actual.is_some() && service.uses_statement_journal() && {
         let state = service.transaction_state();
         !state.autocommit || state.active_readers > 1

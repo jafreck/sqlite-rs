@@ -1314,19 +1314,24 @@ impl VmState {
                 return Exit::SuspendedError(self.suspend(invalid, action, self.frame.pc).into());
             }
             Ok(HaltOutcome::Complete) => {}
-            Ok(HaltOutcome::Retry(busy))
-                if busy.code == ResultCode::BUSY && self.frame.program.read_only() =>
-            {
-                if let Some(AbortError::Diagnostic(error)) = error {
+            Ok(retry @ (HaltOutcome::Retry(_) | HaltOutcome::RetryWithMessage(_))) => {
+                let (busy, import) = match retry {
+                    HaltOutcome::Retry(error) => (error, false),
+                    HaltOutcome::RetryWithMessage(error) => (error, true),
+                    _ => unreachable!(),
+                };
+                if busy.code != ResultCode::BUSY || !self.frame.program.read_only() {
+                    let invalid =
+                        invalid("halt retry requires exact SQLITE_BUSY on a read-only program");
+                    host.report_abort(site, &invalid);
+                    return Exit::SuspendedError(self.suspend(invalid, action, self.frame.pc).into());
+                }
+                if import {
+                    self.record_statement_message(busy.clone());
+                } else if let Some(AbortError::Diagnostic(error)) = error {
                     self.record_statement_message(error);
                 }
                 return Exit::Busy(self.suspend(busy, action, self.frame.pc));
-            }
-            Ok(HaltOutcome::Retry(_)) => {
-                let invalid =
-                    invalid("halt retry requires exact SQLITE_BUSY on a read-only program");
-                host.report_abort(site, &invalid);
-                return Exit::SuspendedError(self.suspend(invalid, action, self.frame.pc).into());
             }
             Ok(HaltOutcome::ReplaceError(replacement)) => {
                 host.report_abort(site, &replacement);

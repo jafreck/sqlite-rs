@@ -1500,14 +1500,8 @@ mod tests {
 
     impl Drop for TestDb {
         fn drop(&mut self) {
-            for name in ["test.db", "test.db-journal", "test.db-wal", "test.db-shm"] {
-                match fs::remove_file(self.0.join(name)) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => panic!("cannot remove test database file: {error}"),
-                }
-            }
-            fs::remove_dir(&self.0).unwrap();
+            // Lock coordination may leave additional sidecars next to the database.
+            fs::remove_dir_all(&self.0).unwrap();
         }
     }
 

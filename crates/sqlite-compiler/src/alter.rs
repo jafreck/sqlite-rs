@@ -1198,19 +1198,23 @@ fn find_constraint_func(sql: &[u8], name: &[u8]) -> DbResult<bool> {
 }
 
 fn add_constraint_func(sql: &[u8], definition: &[u8], column: i32) -> DbResult<Vec<u8>> {
+    let invalid_schema = || {
+        let code = ResultCode::CORRUPT;
+        DbError::new(code, canonical_error_message(code))
+    };
     let mut offset = skip_create_table(sql)?;
     let mut item = 0;
     loop {
         let (kind, width) = get_constraint_token(&sql[offset..]);
         if matches!(kind, Illegal | Rp | Comma) {
-            return Err(corrupt());
+            return Err(invalid_schema());
         }
         offset += width;
         let (delimiter, delimiter_width) = loop {
             let (kind, width) = get_constraint_token(&sql[offset..]);
             match kind {
                 Comma | Rp => break (kind, width),
-                Illegal => return Err(corrupt()),
+                Illegal => return Err(invalid_schema()),
                 _ => offset += width,
             }
         };
@@ -1218,7 +1222,7 @@ fn add_constraint_func(sql: &[u8], definition: &[u8], column: i32) -> DbResult<V
             break;
         }
         if delimiter == Rp {
-            return Err(corrupt());
+            return Err(invalid_schema());
         }
         offset += delimiter_width;
         item += 1;

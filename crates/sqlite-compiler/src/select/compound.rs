@@ -24,7 +24,7 @@ use super::output::{
 };
 use crate::auth::auth_check;
 use crate::expr::analysis_subqueries::{expr_is_integer, expr_truth_value, vector_error_msg};
-use crate::expr::ast_affinity::{expr_int32, expr_is_vector, expr_list_append};
+use crate::expr::ast_affinity::{expr_int32, expr_is_vector, expr_list_append, with_expr_collation};
 use crate::expr::emit::ExprEmitServices;
 use crate::expr::matching_aggregates::{get_temp_range, release_temp_range};
 use crate::spine::CompileContext;
@@ -1412,29 +1412,21 @@ pub(crate) fn subst_expr(
                 copy.op = ExprOp::Token(TK_INTEGER);
                 copy.flags.insert(ExprFlags::INT_VALUE);
             }
-            let (needs_collate, name) = replacement.compile.with_collations(|parse, host| {
-                let natural = host
-                    .expr_coll_seq(parse, &copy)?
-                    .map(|seq| copy_bytes(seq.name))
-                    .transpose()?;
-                let expected = host
-                    .expr_coll_seq(parse, collation)?
-                    .map(|seq| copy_bytes(seq.name))
-                    .transpose()?;
-                let same = match (&natural, &expected) {
-                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                    _ => natural == expected,
-                };
-                Ok((
-                    !same || (!is_column(&copy) && copy.op != ExprOp::Token(TK_COLLATE)),
-                    expected,
-                ))
+            let natural = with_expr_collation(replacement.compile, &copy, |seq| {
+                seq.map(|seq| copy_bytes(seq.name)).transpose()
             })?;
-            if needs_collate {
+            let expected = with_expr_collation(replacement.compile, collation, |seq| {
+                seq.map(|seq| copy_bytes(seq.name)).transpose()
+            })?;
+            let same = match (&natural, &expected) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => natural == expected,
+            };
+            if !same || (!is_column(&copy) && copy.op != ExprOp::Token(TK_COLLATE)) {
                 copy = add_collation(
                     replacement.compile,
                     copy,
-                    name.as_deref().unwrap_or(b"BINARY"),
+                    expected.as_deref().unwrap_or(b"BINARY"),
                 )?;
             }
             copy.flags.remove(ExprFlags::COLLATE);

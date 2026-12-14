@@ -87,6 +87,8 @@ pub enum HaltOutcome {
     Complete,
     /// Exact SQLITE_BUSY on a read-only program. The host leaves the journal open.
     Retry(DbError),
+    /// Like `Retry`, but the error carries a diagnostic imported from xSync.
+    RetryWithMessage(DbError),
     /// The finalization result supersedes the incoming statement result.
     /// This includes a statement-savepoint close error after SQLITE_CONSTRAINT.
     ReplaceError(DbError),
@@ -432,7 +434,7 @@ pub trait VmHost {
     fn restore_trigger_counters(&mut self, counters: TriggerCounters);
 
     /// Finalize connection effects after the VM has closed its cursors.
-    /// Only a retryable commit lock failure returns `HaltOutcome::Retry`.
+    /// Only a retryable commit lock failure returns a retry outcome.
     /// A saved BUSY in `halt.error` is an error to finalize, not a new commit.
     /// All outcomes except `Retry` consume the statement journal.
     fn finish_statement(&mut self, halt: HaltContext<'_>) -> HaltOutcome;

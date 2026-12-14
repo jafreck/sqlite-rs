@@ -173,7 +173,7 @@ impl VmHost for Host {
         }
         let token = halt.statement_journal;
         let outcome = self.finish_statement(halt);
-        if matches!(outcome, HaltOutcome::Retry(_)) {
+        if matches!(outcome, HaltOutcome::Retry(_) | HaltOutcome::RetryWithMessage(_)) {
             self.retained_journal = token;
         }
         Ok(outcome)
@@ -2418,6 +2418,11 @@ fn return_progress_preserves_xsync_diagnostics_but_not_commit_busy_text() {
             "xSync diagnostic",
         ),
         (HaltOutcome::Retry(commit_busy()), "interrupted"),
+        (
+            HaltOutcome::RetryWithMessage(DbError::new(ResultCode::BUSY, "xSync diagnostic")),
+            "xSync diagnostic",
+        ),
+        (HaltOutcome::RetryWithMessage(DbError::new(ResultCode::BUSY, "")), ""),
     ] {
         let program = builder(ProgramLayout::default(), &[(Opcode::Halt, 0, 0, 0)])
             .finish()

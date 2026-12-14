@@ -1189,7 +1189,12 @@ pub fn finalize_on_connection(
                         host.commit_internal_changes();
                     }
                     Err(error) if read_only && error.code == ResultCode::BUSY => {
-                        return Ok(HaltOutcome::Retry(commit_statement_error(
+                        let retry = if message.is_some() {
+                            HaltOutcome::RetryWithMessage
+                        } else {
+                            HaltOutcome::Retry
+                        };
+                        return Ok(retry(commit_statement_error(
                             host, error.code, halt.error, message,
                         )));
                     }
@@ -2209,28 +2214,37 @@ mod tests {
         let mut builder = ProgramBuilder::new(ProgramLayout::default());
         builder.emit_op2(Opcode::Transaction, 0, 0).unwrap();
         let program = builder.finish().unwrap();
-        let mut host = Host::two_writes();
-        host.lock_busy = true;
-        host.active = 1;
-        let outcome = finalize_on_connection(
-            &mut host,
-            HaltContext {
-                program: &program,
-                error: None,
-                action: ConflictAction::None,
-                statement_journal: None,
-                changes: 0,
-            },
-            StatementMetadata::default(),
-            false,
-            None,
-        );
-        assert!(matches!(outcome, Ok(HaltOutcome::Retry(error)) if error.code == ResultCode::BUSY));
-        assert_eq!(host.active, 1);
-        assert_eq!(
-            *host.events.borrow(),
-            [Event::SyncVirtual, Event::Lock(DbId::MAIN)]
-        );
+        for message in [None, Some(&b"xSync diagnostic"[..]), Some(&b""[..])] {
+            let mut host = Host::two_writes();
+            host.lock_busy = true;
+            host.active = 1;
+            host.vtab_sync_message = message.map(Cow::Borrowed);
+            let outcome = finalize_on_connection(
+                &mut host,
+                HaltContext {
+                    program: &program,
+                    error: None,
+                    action: ConflictAction::None,
+                    statement_journal: None,
+                    changes: 0,
+                },
+                StatementMetadata::default(),
+                false,
+                None,
+            );
+            match (message, outcome) {
+                (None, Ok(HaltOutcome::Retry(error))) => assert_eq!(error.code, ResultCode::BUSY),
+                (Some(message), Ok(HaltOutcome::RetryWithMessage(error))) => {
+                    assert_eq!(error, DbError::from_bytes(ResultCode::BUSY, message));
+                }
+                _ => panic!("expected a retry preserving any xSync diagnostic"),
+            }
+            assert_eq!(host.active, 1);
+            assert_eq!(
+                *host.events.borrow(),
+                [Event::SyncVirtual, Event::Lock(DbId::MAIN)]
+            );
+        }
 
         let mut host = Host::two_writes();
         host.lock_extended_busy = true;

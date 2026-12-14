@@ -546,6 +546,41 @@ fn resolve_comparison<'a, T>(
     missing.map_or(Ok(collation), Err)
 }
 
+pub(crate) fn comparison_collation_for_transient_table(
+    ctx: &mut CompileContext<'_, '_, '_>,
+    expr: &Expr,
+) -> DbResult<Option<Expr>> {
+    let (left, right) = if expr.flags.contains(ExprFlags::COMMUTED) {
+        (expr.right.as_deref(), expr.left.as_deref())
+    } else {
+        (expr.left.as_deref(), expr.right.as_deref())
+    };
+    let mut local = false;
+    for operand in comparison_candidates(left, right).into_iter().flatten() {
+        if matches!(
+            collation_source(Some(operand))?,
+            Some(CollationSource::Column(id, _)) if CompileContext::is_transient_table_id(id)
+        ) {
+            local = true;
+            break;
+        }
+    }
+    if !local {
+        return Ok(None);
+    }
+    let name = with_binary_comparison_collation(ctx, left, right, |seq| copy_bytes(seq.name))?;
+    // The host can classify the registered comparator without the transient table.
+    let mut collate = Expr::new(ExprOp::Token(TK_COLLATE), expr.origin);
+    collate.literal =
+        ExprLiteral::Token(name.map_or_else(|| copy_bytes(SQLITE3_STR_BINARY), Ok)?);
+    collate.flags.insert(ExprFlags::COLLATE);
+    collate.left = Some(Box::new(Expr::new(ExprOp::Token(TK_NULL), expr.origin)));
+    let mut comparison = Expr::new(expr.op, expr.origin);
+    comparison.left = Some(Box::new(collate));
+    comparison.right = Some(Box::new(Expr::new(ExprOp::Token(TK_NULL), expr.origin)));
+    Ok(Some(comparison))
+}
+
 pub(super) fn with_binary_comparison_collation<T>(
     ctx: &mut CompileContext<'_, '_, '_>,
     left: Option<&Expr>,

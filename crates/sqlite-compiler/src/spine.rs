@@ -1434,7 +1434,11 @@ impl<'scope, 'sql, 'draft> CompileContext<'scope, 'sql, 'draft> {
         expr: &Expr,
         inspect: impl FnOnce(ComparisonCollation<'_>) -> DbResult<T>,
     ) -> DbResult<T> {
-        self.edit_parse(|parse, host| inspect(host.comparison_collation(parse, expr)?))
+        let local =
+            crate::expr::ast_affinity::comparison_collation_for_transient_table(self, expr)?;
+        self.edit_parse(|parse, host| {
+            inspect(host.comparison_collation(parse, local.as_ref().unwrap_or(expr))?)
+        })
     }
 
     pub fn with_diagnostics<T>(

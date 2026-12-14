@@ -1942,6 +1942,24 @@ mod tests {
     }
 
     impl CollationHost for Host {
+        fn find_coll_seq(
+            &mut self,
+            encoding: Encoding,
+            name: Option<&[u8]>,
+            mode: CollationLookupMode,
+        ) -> DbResult<CollationLookup<'_>> {
+            assert_eq!(
+                (encoding, name, mode),
+                (Encoding::Utf8, None, CollationLookupMode::Existing)
+            );
+            Ok(CollationLookup::Callable(ResolvedCollation {
+                name: b"BINARY",
+                encoding,
+                aligned: false,
+                compare: &<[u8]>::cmp,
+            }))
+        }
+
         fn expr_coll_seq(
             &mut self,
             _: &mut Parse<'_>,
@@ -1956,7 +1974,6 @@ mod tests {
         }
 
         unused_methods! {
-            fn find_coll_seq(&mut self, _: Encoding, _: Option<&[u8]>, _: CollationLookupMode) -> DbResult<CollationLookup<'_>>;
             fn locate_coll_seq(&mut self, _: &mut Parse<'_>, _: &[u8], _: SchemaLoadState) -> DbResult<CollationLookup<'_>>;
             fn expr_nn_coll_seq(&mut self, _: &mut Parse<'_>, _: &Expr) -> DbResult<ResolvedCollation<'_>>;
             fn expr_coll_seq_match(&mut self, _: &mut Parse<'_>, _: &Expr, _: &Expr) -> DbResult<bool>;
