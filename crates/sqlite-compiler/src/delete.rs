@@ -2241,6 +2241,7 @@ pub(crate) mod tests {
             BTREE_INTKEY, BTREE_MEMORY, BTREE_SCHEMA_VERSION, BTREE_WRCSR,
         };
         use vfs::{os::OpenFlags, os_unix::part_02::UnixVfs};
+        use vm::exec::exit::AbortError;
         use vm::exec::sorter_index_schema::{
             DdlActivity, DeferredForeignKeys, IndexAccess, IndexFallback, IndexRecords,
             IndexSourceRun, IntegrityAccess, SchemaObject as VmSchemaObject, SorterIndexSchemaHost,
@@ -2486,7 +2487,7 @@ pub(crate) mod tests {
             }
             fn virtual_update(
                 &mut self, table: VirtualTableId, args: &mut [Mem<'static>], conflict: ConflictAction,
-            ) -> DbResult<(bool, DbResult<i64>)> {
+            ) -> DbResult<(bool, Result<i64, AbortError>)> {
                 assert_eq!(self.virtual_row.unwrap().0, table);
                 assert_eq!(conflict, ConflictAction::Abort);
                 self.virtual_updates.push(args.iter().map(Mem::as_integer).collect());

@@ -1,5 +1,8 @@
 //! Connection-local virtual-table registration and callback dispatch.
 
+mod fts3;
+mod fts3_aux;
+mod fts3_tokenize;
 mod fts5;
 pub(super) mod pragma;
 mod rtree;
@@ -37,7 +40,7 @@ pub trait RuntimeVtabModule: Send + Sync {
 }
 
 /// Instance callbacks run with connection admission, not with registry guards.
-pub trait RuntimeVtabTable: Send + Sync {
+pub trait RuntimeVtabTable: Send + Sync + std::any::Any {
     fn best_index(
         &self,
         runtime: &mut ConnectionRuntime,
@@ -110,7 +113,10 @@ pub trait RuntimeVtabTable: Send + Sync {
     }
 }
 
-pub trait RuntimeVtabCursor: Send {
+pub trait RuntimeVtabCursor: Send + std::any::Any {
+    /// The identity used by cursors that return connection-local typed handles.
+    fn set_handle(&mut self, _id: VirtualCursorId) {}
+
     fn filter(
         &mut self,
         runtime: &mut ConnectionRuntime,
@@ -169,6 +175,14 @@ fn missing_instance() -> DbError {
 }
 
 impl ConnectionRuntime {
+    pub(super) fn invoke_fts3_scalar(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+    ) -> DbResult<Option<Value>> {
+        fts3::invoke_scalar(self, function, args)
+    }
+
     pub fn register_virtual_table_module(
         &mut self,
         name: &[u8],
@@ -219,6 +233,21 @@ impl ConnectionRuntime {
     }
 
     pub(super) fn install_runtime_modules(&mut self) -> DbResult<()> {
+        for name in [b"fts3".as_slice(), b"fts4"] {
+            if let Some(registry) = self.lifecycle.fts3_registry(name) {
+                vtab::sqlite3_vtab_create_module(self, name, Some(fts3::registration(registry)))?;
+            }
+            if let Some(registry) = self.lifecycle.fts3_registry(b"fts4aux") {
+                vtab::sqlite3_vtab_create_module(self, b"fts4aux", Some(fts3_aux::registration(registry)))?;
+            }
+            if let Some(module) = self.lifecycle.fts3_tokenize_module() {
+                vtab::sqlite3_vtab_create_module(
+                    self,
+                    fts3_fts4::fts3_tokenize_vtab::Fts3TokenizeModule::NAME,
+                    Some(fts3_tokenize::registration(module)),
+                )?;
+            }
+        }
         if let Some(registry) = &self.db.fts5 {
             vtab::sqlite3_vtab_create_module(
                 self,
@@ -283,7 +312,8 @@ impl ConnectionRuntime {
         let result = self.with_vtab_callback(|runtime| instance.open(runtime));
         let i = self.vtab_cursor_slot(id)?;
         match result {
-            Ok(cursor) => {
+            Ok(mut cursor) => {
+                cursor.set_handle(id);
                 self.vtabs.cursors[i].cursor = Some(cursor);
                 Ok(id)
             }

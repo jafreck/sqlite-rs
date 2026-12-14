@@ -6,7 +6,7 @@ use compiler::{parse_vtab_declaration, CompileHost, CompileOptions};
 use core::sqliteint::{
     ColumnFlags, ConflictAction, ConnectionId, DbError, DbResult, Expr, ExprOp, FuncDef,
     FuncDestructor, Index, ModuleId, Parse, ResultCode, SavepointOp, Table, TableFlags, TableId,
-    VTable, VirtualTableId, VtabCtx, VtabRisk, SQLITE_FUNC_EPHEM,
+    VTable, VirtualTableId, VtabCtx, VtabRisk, SQLITE_FUNC_EPHEM, SQLITE_FUNC_INTERNAL,
 };
 use syntax::parse::TokenKind;
 use syntax::tokenize::sqlite3_get_token;
@@ -1124,7 +1124,7 @@ pub fn sqlite3_vtab_overload_function(
         function.name = Arc::clone(&original.name);
         function.arity = original.arity;
         function.encoding = original.encoding;
-        function.flags = original.flags | SQLITE_FUNC_EPHEM;
+        function.flags = original.flags | SQLITE_FUNC_EPHEM | (function.flags & SQLITE_FUNC_INTERNAL);
         return Ok(Some(function));
     }
     Ok(None)

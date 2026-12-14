@@ -1623,6 +1623,101 @@ fn rtree_query_callback_filters_native_sql_and_preserves_its_error() {
 }
 
 #[test]
+fn fts3_and_fts4_run_match_across_savepoint_and_schema_reload() {
+    use crate::prepare::PrepareHost;
+
+    for module in ["fts3", "fts4"] {
+        let mut runtime = memory();
+        let sql = format!("CREATE VIRTUAL TABLE docs USING {module}(title, body)");
+        runtime.exec(Some(sql.as_bytes()), None).unwrap();
+        runtime
+            .exec(
+                Some(b"BEGIN;
+                       INSERT INTO docs VALUES ('first', 'inverted index');
+                       SAVEPOINT edit;
+                       INSERT INTO docs VALUES ('removed', 'inverted index');
+                       ROLLBACK TO edit;
+                       RELEASE edit;
+                       INSERT INTO docs VALUES ('last', 'index lookup');
+                       COMMIT;"),
+                None,
+            )
+            .unwrap();
+        runtime.reset_schema(None).unwrap();
+        let mut titles = Vec::new();
+        runtime
+            .exec(
+                Some(b"SELECT title FROM docs WHERE docs MATCH 'index' ORDER BY docid DESC"),
+                Some(&mut |_, _, values| {
+                    titles.push(values.unwrap()[0].clone().unwrap());
+                    false
+                }),
+            )
+            .unwrap();
+        assert_eq!(titles, [b"last".to_vec(), b"first".to_vec()]);
+        let mut hit = None;
+        runtime
+            .exec(
+                Some(b"SELECT offsets(docs), SnIpPeT(docs, '[', ']', '...', 1), length(matchinfo(docs, 'p')) \
+                       FROM docs WHERE docs MATCH 'index' AND docid=2"),
+                Some(&mut |_, _, values| {
+                    hit = values.map(<[_]>::to_vec);
+                    false
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            hit.unwrap(),
+            [Some(b"1 0 0 5".to_vec()), Some(b"[index] lookup".to_vec()), Some(b"4".to_vec())]
+        );
+        runtime.exec(Some(b"DROP TABLE docs"), None).unwrap();
+        let error = SqlHost::prepare(&mut runtime, b"SELECT * FROM docs_segdir", PrepareFlags::default())
+            .unwrap_err();
+        assert_eq!(error.message_bytes(), b"no such table: docs_segdir");
+        assert_eq!(runtime.close(), ResultCode::OK);
+    }
+}
+
+#[test]
+fn legacy_fts_modules_read_index_statistics_and_tokenize_input() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE VIRTUAL TABLE docs USING fts4(body, order=DESC);
+                   INSERT INTO docs VALUES ('alpha beta'), ('alpha alpha');
+                   CREATE VIRTUAL TABLE vocab USING fts4aux(docs);
+                   CREATE VIRTUAL TABLE tokens USING fts3tokenize(porter);"),
+            None,
+        )
+        .unwrap();
+    for (sql, expected) in [
+        (
+            b"SELECT term || ':' || documents || ':' || occurrences \
+              FROM vocab WHERE term='alpha' AND col='*'".as_slice(),
+            [b"alpha:2:3".as_slice()].as_slice(),
+        ),
+        (
+            b"SELECT token || ':' || start || ':' || end FROM tokens \
+              WHERE input='Running HOME' ORDER BY position",
+            [b"run:0:7".as_slice(), b"home:8:12"].as_slice(),
+        ),
+    ] {
+        let mut rows = Vec::new();
+        runtime
+            .exec(
+                Some(sql),
+                Some(&mut |_, _, values| {
+                    rows.push(values.unwrap()[0].clone().unwrap());
+                    false
+                }),
+            )
+            .unwrap();
+        assert_eq!(rows, expected);
+    }
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
 fn fts5_indexes_and_reconnects_native_sql_documents() {
     use crate::prepare::PrepareHost;
 

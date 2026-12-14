@@ -49,6 +49,24 @@ impl Lifecycle {
             .map(|registration| registration.name.as_ref())
     }
 
+    pub(super) fn fts3_registry(&self, name: &[u8]) -> Option<Fts3SharedRegistry> {
+        self.modules
+            .iter()
+            .find(|registration| registration.name.as_ref() == name)?
+            .module
+            .downcast_ref::<Fts3SharedRegistry>()
+            .cloned()
+    }
+
+    pub(super) fn fts3_tokenize_module(&self) -> Option<Fts3TokenizeModule> {
+        self.modules
+            .iter()
+            .find(|registration| registration.name.as_ref() == Fts3TokenizeModule::NAME)?
+            .module
+            .downcast_ref::<Fts3TokenizeModule>()
+            .cloned()
+    }
+
     pub(super) fn rtree_module(&self, name: &[u8]) -> Option<rtree::RtreeModule<ConnectionRuntime>> {
         let module = self.modules.iter().find(|module| module.name.as_ref() == name)?
             .module.downcast_ref::<rtree::RtreeModule<ConnectionRuntime>>()?;
@@ -64,10 +82,7 @@ impl ConnectionRuntime {
     pub fn fts3_tokenizers(&self) -> DbResult<Arc<TokenizerRegistry>> {
         let wrapper = self
             .lifecycle
-            .modules
-            .iter()
-            .find(|registration| registration.name.as_ref() == b"fts3")
-            .and_then(|registration| registration.module.downcast_ref::<Fts3SharedRegistry>())
+            .fts3_registry(b"fts3")
             .ok_or_else(|| unsupported("FTS3 is not initialized"))?;
         let wrapper = wrapper
             .read()

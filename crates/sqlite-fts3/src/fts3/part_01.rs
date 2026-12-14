@@ -1020,13 +1020,6 @@ fn db_exec(host: &mut dyn Fts3SqlHost, format: &[u8], args: &[PrintfArg<'_>]) ->
 pub trait Fts3VtabHost: Fts3SqlHost {
     /// Prepare on the caller connection with its authorizer and no FROM_DDL flag.
     fn prepare_plain(&mut self, sql: &[u8]) -> DbResult<StatementId>;
-    /// Step the prepared INSERT normally, using the supplied table borrow for
-    /// any xUpdate or savepoint callbacks instead of reacquiring its state.
-    fn step_fts3_insert(
-        &mut self,
-        statement: StatementId,
-        table: &mut Fts3Table,
-    ) -> DbResult<Fts3Step>;
     fn declare_fts3_vtab(
         &mut self,
         sql: &[u8],
@@ -1989,13 +1982,14 @@ pub fn fts3_rename_method(
     result
 }
 
-pub fn fts3_savepoint_method(
-    host: &mut dyn Fts3VtabHost,
+/// If pending terms must be flushed, return the SQL to run with the table
+/// available for its reentrant xUpdate and xSavepoint callbacks.
+pub fn fts3_prepare_savepoint(
     table: &mut Fts3Table,
     savepoint: i32,
-) -> DbResult<()> {
+) -> DbResult<Option<FormattedString>> {
     if table.ignore_savepoint {
-        return Ok(());
+        return Ok(None);
     }
     if table
         .indexes
@@ -2007,17 +2001,19 @@ pub fn fts3_savepoint_method(
             &[text(&table.database), text(&table.name), text(&table.name)],
         )?;
         table.ignore_savepoint = true;
-        let result = (|| {
-            let stmt = host.prepare_plain(&sql)?;
-            let step = (|| {
-                while host.step_fts3_insert(stmt, table)? == Fts3Step::Row {}
-                Ok(())
-            })();
-            step.and(host.finalize(stmt))
-        })();
-        table.ignore_savepoint = false;
-        result?;
+        return Ok(Some(sql));
     }
+    fts3_finish_savepoint(table, savepoint, Ok(()))?;
+    Ok(None)
+}
+
+pub fn fts3_finish_savepoint(
+    table: &mut Fts3Table,
+    savepoint: i32,
+    flush: DbResult<()>,
+) -> DbResult<()> {
+    table.ignore_savepoint = false;
+    flush?;
     table.savepoint = savepoint
         .checked_add(1)
         .ok_or_else(|| misuse("invalid FTS3 savepoint"))?;
@@ -2341,7 +2337,8 @@ pub struct Fts3Module {
     pub rollback: fn(&mut Fts3Table),
     pub find_function: fn(&[u8]) -> Option<Fts3Function>,
     pub rename: fn(&mut dyn Fts3VtabHost, &mut Fts3Table, &[u8]) -> DbResult<()>,
-    pub savepoint: fn(&mut dyn Fts3VtabHost, &mut Fts3Table, i32) -> DbResult<()>,
+    pub prepare_savepoint: fn(&mut Fts3Table, i32) -> DbResult<Option<FormattedString>>,
+    pub finish_savepoint: fn(&mut Fts3Table, i32, DbResult<()>) -> DbResult<()>,
     pub release: fn(&mut Fts3Table, i32),
     pub rollback_to: fn(&mut Fts3Table, i32),
     pub shadow_name: fn(&[u8]) -> bool,
@@ -2369,7 +2366,8 @@ pub const FTS3_MODULE: Fts3Module = Fts3Module {
     rollback: fts3_rollback_method,
     find_function: fts3_find_function_method,
     rename: fts3_rename_method,
-    savepoint: fts3_savepoint_method,
+    prepare_savepoint: fts3_prepare_savepoint,
+    finish_savepoint: fts3_finish_savepoint,
     release: fts3_release_method,
     rollback_to: fts3_rollback_to_method,
     shadow_name: fts3_shadow_name,
@@ -2793,24 +2791,6 @@ mod tests {
             self.prepare(sql, false)
         }
 
-        fn step_fts3_insert(
-            &mut self,
-            statement: StatementId,
-            table: &mut Fts3Table,
-        ) -> DbResult<Fts3Step> {
-            let sql = &self.sql[statement.0 as usize - 1];
-            assert_eq!(sql, b"INSERT INTO 'main'.'terms'('terms') VALUES('flush')");
-            assert!(table.ignore_savepoint);
-            (FTS3_MODULE.savepoint)(self, table, 99)?;
-            let mut args: Vec<_> = (0..table.columns.len() + 5)
-                .map(|_| Mem::default())
-                .collect();
-            args[table.columns.len() + 2] = text_cell(b"flush");
-            let args: Vec<_> = args.iter().map(Mem::callback_value).collect();
-            (FTS3_MODULE.update)(self, table, ConflictAction::Abort, &args)?;
-            Ok(Fts3Step::Done)
-        }
-
         fn declare_fts3_vtab(
             &mut self,
             sql: &[u8],
@@ -2836,6 +2816,32 @@ mod tests {
         fn set_last_insert_rowid(&mut self, rowid: i64) {
             self.rowid = rowid;
         }
+    }
+
+    fn savepoint(host: &mut TestHost, table: &mut Fts3Table, index: i32) -> DbResult<()> {
+        let Some(sql) = (FTS3_MODULE.prepare_savepoint)(table, index)? else {
+            return Ok(());
+        };
+        let result = (|| {
+            let statement = host.prepare_plain(&sql)?;
+            let update = (|| {
+                assert_eq!(
+                    &host.sql[statement.0 as usize - 1],
+                    b"INSERT INTO 'main'.'terms'('terms') VALUES('flush')"
+                );
+                assert!(table.ignore_savepoint);
+                assert!((FTS3_MODULE.prepare_savepoint)(table, 99)?.is_none());
+                let mut args: Vec<_> = (0..table.columns.len() + 5)
+                    .map(|_| Mem::default())
+                    .collect();
+                args[table.columns.len() + 2] = text_cell(b"flush");
+                let args: Vec<_> = args.iter().map(Mem::callback_value).collect();
+                (FTS3_MODULE.update)(host, table, ConflictAction::Abort, &args)?;
+                Ok(())
+            })();
+            update.and(host.finalize(statement))
+        })();
+        (FTS3_MODULE.finish_savepoint)(table, index, result)
     }
 
     fn registry() -> Fts3SharedRegistry {
@@ -3683,7 +3689,7 @@ mod tests {
             (FTS3_MODULE.connect)(&mut host, &registry(), args(&[b"fts3", b"main", b"terms"]))
                 .unwrap();
         (FTS3_MODULE.begin)(&mut host, &mut table).unwrap();
-        (FTS3_MODULE.savepoint)(&mut host, &mut table, 0).unwrap();
+        savepoint(&mut host, &mut table, 0).unwrap();
         assert!(host.plain_sql.is_empty());
         write::fts3_pending_terms_docid(&mut host, &mut table, false, 0, 7).unwrap();
         let mut words = 0;
@@ -3691,7 +3697,7 @@ mod tests {
         let writes = table.writes;
         let flush = b"INSERT INTO 'main'.'terms'('terms') VALUES('flush')";
         assert_eq!(
-            (FTS3_MODULE.savepoint)(&mut host, &mut table, 1).unwrap_err(),
+            savepoint(&mut host, &mut table, 1).unwrap_err(),
             DbError::new(ResultCode::AUTH, "not authorized")
         );
         assert_eq!(host.plain_sql, [flush]);
@@ -3702,7 +3708,7 @@ mod tests {
         assert!(!host.sql.iter().any(|sql| sql.starts_with(b"REPLACE INTO")));
 
         host.denied_flush = false;
-        (FTS3_MODULE.savepoint)(&mut host, &mut table, 1).unwrap();
+        savepoint(&mut host, &mut table, 1).unwrap();
         assert_eq!(host.plain_sql, [flush, flush]);
         assert_eq!(table.savepoint, 2);
         assert!(!table.ignore_savepoint);

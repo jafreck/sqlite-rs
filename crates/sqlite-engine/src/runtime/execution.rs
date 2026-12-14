@@ -642,6 +642,9 @@ impl VmHost for NativeVm<'_, '_> {
                 runtime.invoke_attachment_function(function, args)
             });
         }
+        if let Some(result) = self.runtime.invoke_fts3_scalar(function, args)? {
+            return Ok(Some(result));
+        }
         let interrupt = self.runtime.prepare_interrupt();
         let options = prepare::parser_options(self.runtime, 0, interrupt.as_deref());
         invoke_alter_scalar(self, options, function, args)

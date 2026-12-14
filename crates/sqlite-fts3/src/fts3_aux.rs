@@ -37,7 +37,12 @@ pub fn fts3_init_aux(
 }
 
 pub trait Fts3AuxHost: Fts3SqlHost {
-    fn connected_fts3_table(&self, id: VirtualTableId) -> Option<&Fts3Table>;
+    fn fts3_index_descending(
+        &self,
+        id: VirtualTableId,
+        database: &[u8],
+        name: &[u8],
+    ) -> DbResult<Option<bool>>;
 }
 
 pub struct Fts3auxTable {
@@ -202,14 +207,15 @@ impl Fts3auxTable {
             .wrapper
             .read()
             .map_err(|_| DbError::new(ResultCode::INTERNAL, "FTS3 table registry lock poisoned"))?;
-        self.table.descending_index = registry
-            .connected_tables()
-            .filter_map(|id| host.connected_fts3_table(id))
-            .find(|table| {
-                table.database.eq_ignore_ascii_case(&self.table.database)
-                    && table.name.eq_ignore_ascii_case(&self.table.name)
-            })
-            .is_some_and(|table| table.descending_index);
+        self.table.descending_index = false;
+        for id in registry.connected_tables() {
+            if let Some(descending) =
+                host.fts3_index_descending(id, &self.table.database, &self.table.name)?
+            {
+                self.table.descending_index = descending;
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -514,8 +520,13 @@ mod tests {
     }
 
     impl Fts3AuxHost for RangeHost {
-        fn connected_fts3_table(&self, _: VirtualTableId) -> Option<&Fts3Table> {
-            None
+        fn fts3_index_descending(
+            &self,
+            _: VirtualTableId,
+            _: &[u8],
+            _: &[u8],
+        ) -> DbResult<Option<bool>> {
+            Ok(None)
         }
     }
 
