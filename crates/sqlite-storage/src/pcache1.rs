@@ -40,7 +40,7 @@ fn benign<T>(f: impl FnOnce() -> T) -> T {
 }
 
 enum PoolBytes {
-    Configured(Box<[u8]>),
+    Configured(Vec<u8>),
     Bulk(Allocation),
 }
 
@@ -171,28 +171,43 @@ impl Drop for PageBuffer {
 
 struct BufferConfig {
     pool: Option<Arc<SlotPool>>,
+    unused_setup_buffer: Option<Vec<u8>>,
     bulk_pages: i32,
     from_core: bool,
     started: bool,
 }
 
 impl BufferConfig {
+    fn take_pool_bytes(&mut self) -> Option<Vec<u8>> {
+        let pool = Arc::into_inner(self.pool.take()?).expect("no live page buffer slots");
+        let PoolBytes::Configured(bytes) = pool
+            .slots
+            .into_inner()
+            .expect("page buffer pool lock")
+            .bytes
+        else {
+            unreachable!("startup pool is a configured buffer");
+        };
+        Some(bytes)
+    }
+
+    fn take_setup_buffer(&mut self) -> Option<Vec<u8>> {
+        if self.from_core {
+            return None;
+        }
+        self.take_pool_bytes()
+            .or_else(|| self.unused_setup_buffer.take())
+    }
+
     fn restore_core_buffer(&mut self) {
         if self.from_core {
-            let pool = self.pool.take().expect("core-configured page cache buffer");
-            let pool = Arc::into_inner(pool).expect("no live page buffer slots");
-            let PoolBytes::Configured(bytes) = pool
-                .slots
-                .into_inner()
-                .expect("page buffer pool lock")
-                .bytes
-            else {
-                unreachable!("startup pool is a configured buffer");
-            };
+            let bytes = self
+                .take_pool_bytes()
+                .expect("core-configured page cache buffer");
             SQLITE3_CONFIG
                 .write()
                 .expect("SQLite configuration lock")
-                .page_buffer = Some(bytes);
+                .page_buffer = Some(bytes.into_boxed_slice());
             self.from_core = false;
         }
     }
@@ -224,6 +239,7 @@ impl PCacheGlobal {
         Self {
             buffer: Mutex::new(BufferConfig {
                 pool: None,
+                unused_setup_buffer: None,
                 bulk_pages: pages_or_kib,
                 from_core: false,
                 started: false,
@@ -236,28 +252,10 @@ impl PCacheGlobal {
 
     pub fn with_buffer(bytes: Vec<u8>, slot_size: usize, count: usize) -> DbResult<Self> {
         let config = Self::local_bulk(0);
-        config.install_buffer(bytes, slot_size, count)?;
-        Ok(config)
-    }
-
-    fn make_pool(
-        bytes: Vec<u8>,
-        slot_size: usize,
-        count: usize,
-        status: Option<MutexHandle>,
-    ) -> DbResult<Option<Arc<SlotPool>>> {
-        if count == 0 {
-            return Ok(None);
+        if count != 0 {
+            config.install_buffer(bytes, slot_size, count)?;
         }
-        let (size, free) = Self::prepare_buffer(bytes.len(), slot_size, count)?;
-        let mut pool = SlotPool::new(
-            PoolBytes::Configured(bytes.into_boxed_slice()),
-            size,
-            free,
-            true,
-        );
-        pool.status = status;
-        Ok(Some(Arc::new(pool)))
+        Ok(config)
     }
 
     fn prepare_buffer(len: usize, slot_size: usize, count: usize) -> DbResult<(usize, Vec<usize>)> {
@@ -279,9 +277,17 @@ impl PCacheGlobal {
                 "page cache allocations have begun",
             ));
         }
-        let pool = Self::make_pool(bytes, slot_size, count, self.status.clone())?;
+        let (pool, unused_setup_buffer) = if count == 0 {
+            (None, Some(bytes))
+        } else {
+            let (size, free) = Self::prepare_buffer(bytes.len(), slot_size, count)?;
+            let mut pool = SlotPool::new(PoolBytes::Configured(bytes), size, free, true);
+            pool.status = self.status.clone();
+            (Some(Arc::new(pool)), None)
+        };
         buffer.restore_core_buffer();
         buffer.pool = pool;
+        buffer.unused_setup_buffer = unused_setup_buffer;
         if buffer.pool.is_some() {
             buffer.bulk_pages = 0;
         }
@@ -392,7 +398,7 @@ impl CacheBackendFactory for BuiltinFactory {
                 .page_buffer
                 .take()
                 .expect("core-configured page cache buffer");
-            let mut pool = SlotPool::new(PoolBytes::Configured(bytes), size, free, true);
+            let mut pool = SlotPool::new(PoolBytes::Configured(bytes.into_vec()), size, free, true);
             pool.status = cache.status.clone();
             buffer.pool = Some(Arc::new(pool));
             buffer.from_core = true;
@@ -559,26 +565,37 @@ pub fn buffer_setup(bytes: Vec<u8>, slot_size: usize, count: usize) -> DbResult<
     };
     if let Some(memory) = &cache.builtin_memory {
         memory.install_buffer(bytes, slot_size, count)?;
+    } else {
+        cache
+            .buffer
+            .lock()
+            .expect("page cache buffer setup lock")
+            .unused_setup_buffer = Some(bytes);
     }
     Ok(())
 }
 
 pub fn shutdown() -> DbResult<()> {
+    shutdown_impl(false).map(drop)
+}
+
+/// Shut down the cache and return the buffer supplied to [`buffer_setup`], if
+/// any. Returns `BUSY` without releasing the buffer while caches are in use.
+/// A buffer supplied through core configuration is restored there instead.
+pub fn shutdown_with_buffer() -> DbResult<Option<Vec<u8>>> {
+    shutdown_impl(true)
+}
+
+fn shutdown_impl(return_buffer: bool) -> DbResult<Option<Vec<u8>>> {
     let current = thread::current().id();
-    let (mut cache, _change) = {
+    let (mut cache, buffer, _change) = {
         let mut state = GLOBAL.0.lock().expect("page cache configuration lock");
         let previous = std::mem::replace(&mut state.phase, Phase::Changing(current));
-        match previous {
-            Phase::Ready(cache) => match Arc::try_unwrap(cache) {
-                Ok(cache) => (cache, PhaseChange(current)),
-                Err(cache) => {
-                    state.phase = Phase::Ready(cache);
-                    return Err(DbError::new(ResultCode::BUSY, "page cache is still in use"));
-                }
-            },
+        let cache = match previous {
+            Phase::Ready(cache) => cache,
             Phase::Idle => {
                 state.phase = Phase::Idle;
-                return Ok(());
+                return Ok(None);
             }
             Phase::Changing(owner) => {
                 state.phase = Phase::Changing(owner);
@@ -587,7 +604,40 @@ pub fn shutdown() -> DbResult<()> {
                     "page cache lifecycle is in progress",
                 ));
             }
+        };
+        // Raw built-in caches hold the allocator directly, not the outer
+        // generation. Prevent new raw leases until the buffer is detached.
+        let builtin =
+            return_buffer.then(|| BUILTIN.memory.lock().expect("built-in page cache lock"));
+        let raw_cache_in_use = match (&builtin, &cache.builtin_memory) {
+            (Some(builtin), Some(memory)) => {
+                let factory_ref = builtin.as_ref().is_some_and(|b| Arc::ptr_eq(b, memory));
+                Arc::strong_count(memory) > 1 + usize::from(factory_ref)
+            }
+            _ => false,
+        };
+        let cache = if raw_cache_in_use {
+            Err(cache)
+        } else {
+            Arc::try_unwrap(cache)
         }
+        .map_err(|cache| {
+            state.phase = Phase::Ready(cache);
+            DbError::new(ResultCode::BUSY, "page cache is still in use")
+        })?;
+        let buffer = if return_buffer {
+            cache
+                .builtin_memory
+                .as_deref()
+                .unwrap_or(&cache)
+                .buffer
+                .lock()
+                .expect("page cache buffer setup lock")
+                .take_setup_buffer()
+        } else {
+            None
+        };
+        (cache, buffer, PhaseChange(current))
     };
     let factory = cache.factory.take();
     drop(cache);
@@ -595,7 +645,7 @@ pub fn shutdown() -> DbResult<()> {
     if let Some(factory) = factory {
         factory.shutdown();
     }
-    Ok(())
+    Ok(buffer)
 }
 
 pub fn stats_mutex() -> Option<MutexHandle> {
@@ -996,6 +1046,53 @@ mod tests {
         shutdown().unwrap();
     }
 
+    #[test]
+    fn shutdown_returns_the_startup_buffer_for_reinitialization() {
+        let _serialized = LIFECYCLE_TEST.lock().unwrap();
+        set_default().unwrap();
+        drop(initialize().unwrap());
+        let mut bytes = Vec::with_capacity(1024);
+        bytes.resize(512, 0);
+        let capacity = bytes.capacity();
+        buffer_setup(bytes, 512, 1).unwrap();
+
+        let mut raw = default_backend().create(256, 0, true).unwrap();
+        assert!(raw.fetch(1, Create::Force).unwrap());
+        raw.with_page(1, &mut |data, _| data[7] = 81);
+        assert_eq!(shutdown_with_buffer().unwrap_err().code, ResultCode::BUSY);
+        drop(raw);
+
+        let mut scratch = page_malloc(512).unwrap().unwrap();
+        scratch.with_bytes(|bytes| assert_eq!(bytes[7], 81));
+        assert_eq!(shutdown_with_buffer().unwrap_err().code, ResultCode::BUSY);
+        drop(scratch);
+
+        let bytes = shutdown_with_buffer().unwrap().unwrap();
+        assert_eq!(bytes.len(), 512);
+        assert_eq!(bytes.capacity(), capacity);
+        assert_eq!(bytes[7], 81);
+        assert_eq!(shutdown_with_buffer().unwrap(), None);
+
+        drop(initialize().unwrap());
+        buffer_setup(bytes, 512, 1).unwrap();
+        let mut scratch = page_malloc(512).unwrap().unwrap();
+        scratch.with_bytes(|bytes| assert_eq!(bytes[7], 81));
+        drop(scratch);
+        shutdown().unwrap();
+    }
+
+    #[test]
+    fn shutdown_returns_a_startup_buffer_with_no_slots() {
+        let _serialized = LIFECYCLE_TEST.lock().unwrap();
+        set_default().unwrap();
+        drop(initialize().unwrap());
+        buffer_setup(vec![12; 512], 512, 0).unwrap();
+        let scratch = page_malloc(512).unwrap().unwrap();
+        assert!(matches!(scratch.storage, BufferStorage::Heap { .. }));
+        drop(scratch);
+        assert_eq!(shutdown_with_buffer().unwrap(), Some(vec![12; 512]));
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     enum Event {
         Init,
@@ -1122,7 +1219,7 @@ mod tests {
         })))
         .unwrap();
         drop(initialize().unwrap());
-        buffer_setup(vec![0; 512], 512, 1).unwrap();
+        buffer_setup(vec![53; 512], 512, 1).unwrap();
         let scratch = page_malloc(512).unwrap().unwrap();
         assert!(matches!(scratch.storage, BufferStorage::Heap { .. }));
         drop(scratch);
@@ -1152,7 +1249,7 @@ mod tests {
         drop(cache);
         assert_eq!(shutdown().unwrap_err().code, ResultCode::BUSY);
         hit.pin.discard().unwrap();
-        shutdown().unwrap();
+        assert_eq!(shutdown_with_buffer().unwrap(), Some(vec![53; 512]));
         assert!(configured_backend().is_some());
         set_default().unwrap();
         assert!(configured_backend().is_none());
