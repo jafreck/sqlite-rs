@@ -73,6 +73,45 @@ fn close_waits_for_the_last_statement_without_invalidating_a_yielded_row() {
 }
 
 #[test]
+fn live_blob_write_reports_preupdate_and_the_blob_pins_a_zombie_connection() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB);
+                   INSERT INTO t VALUES(1, x'616263');"),
+            None,
+        )
+        .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    runtime
+        .with_session_scope(|scope| {
+            scope.replace_preupdate_hook(Some(Arc::new(move |event: PreUpdate<'_>| {
+                assert_eq!(event.op, ChangeOp::Delete);
+                assert_eq!(event.table, b"t");
+                assert_eq!(vm::vdbeapi::preupdate_blobwrite(Some(&event)), 1);
+                let old = vm::vdbeapi::preupdate_old(Some(&event), 1).unwrap();
+                observed.lock().unwrap().push(old.clone());
+            })));
+            Ok(())
+        })
+        .unwrap();
+    let blob = runtime
+        .blob_open(b"main", b"t", b"b", 1, BlobMode::ReadWrite)
+        .unwrap();
+    runtime.blob_write(blob, 1, b"X").unwrap();
+    assert_eq!(*events.lock().unwrap(), [Value::Blob(b"abc".to_vec())]);
+    assert_eq!(runtime.close(), ResultCode::BUSY);
+    assert_eq!(runtime.close_v2(), ResultCode::OK);
+    assert!(!runtime.is_closed());
+    let mut data = [0; 3];
+    runtime.blob_read(blob, 0, &mut data).unwrap();
+    assert_eq!(&data, b"aXc");
+    runtime.blob_close(blob).unwrap();
+    assert!(runtime.is_closed());
+}
+
+#[test]
 fn exec_uses_native_sql_and_supports_nested_statements() {
     let mut runtime = memory();
     let mut rows = Vec::new();

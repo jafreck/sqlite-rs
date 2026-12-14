@@ -1174,16 +1174,19 @@ fn render_at(
         }
         while let Some(frame) = frames.last_mut() {
             if frame.label {
-                if at > frame.end || (at == frame.end && indent.is_none()) {
-                    return Err(JsonRenderError::Malformed);
-                }
-                out.push(b':');
                 if indent.is_some() {
+                    if at > frame.end {
+                        return Err(JsonRenderError::Malformed);
+                    }
                     // Pretty objects still visit the paired value if writing
                     // the label failed. Compact objects stop with an odd count.
+                    out.push(b':');
                     out.push(b' ');
-                } else if out.buffer.has_render_error() {
-                    return Err(JsonRenderError::Malformed);
+                } else {
+                    out.push(b':');
+                    if at >= frame.end || out.buffer.has_render_error() {
+                        return Err(JsonRenderError::Malformed);
+                    }
                 }
                 frame.label = false;
                 break;
@@ -2116,27 +2119,31 @@ mod tests {
     #[test]
     fn formatting_error_is_not_discarded_by_a_null_extract_path() {
         let registry = registry();
-        let input = Value::Blob(b"\x4c\x340x1".to_vec());
-        let settings = ValueSettings {
-            length_limit: 64,
-            ..ValueSettings::default()
-        };
-        let error = sql_with_settings(
-            &registry,
-            b"json_extract",
-            &[input.clone(), text(b"$"), Value::Null],
-            settings,
-        )
-        .unwrap_err();
-        assert_eq!(error.code, ResultCode::TOOBIG);
-        let error = sql_with_settings(
-            &registry,
-            b"json_extract",
-            &[input, text(b"$"), text(b"$")],
-            settings,
-        )
-        .unwrap_err();
-        assert_eq!(error.message_bytes(), b"malformed JSON");
+        let mut full_label = b"\xcc\x22\xc9\x20".to_vec();
+        full_label.extend(b"\\v".repeat(16));
+        for (blob, limit) in [(b"\x4c\x340x1".to_vec(), 64), (full_label, 99)] {
+            let input = Value::Blob(blob);
+            let settings = ValueSettings {
+                length_limit: limit,
+                ..ValueSettings::default()
+            };
+            let error = sql_with_settings(
+                &registry,
+                b"json_extract",
+                &[input.clone(), text(b"$"), Value::Null],
+                settings,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ResultCode::TOOBIG);
+            let error = sql_with_settings(
+                &registry,
+                b"json_extract",
+                &[input, text(b"$"), text(b"$")],
+                settings,
+            )
+            .unwrap_err();
+            assert_eq!(error.message_bytes(), b"malformed JSON");
+        }
     }
 
     #[test]

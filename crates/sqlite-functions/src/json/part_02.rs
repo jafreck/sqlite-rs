@@ -2531,9 +2531,15 @@ mod tests {
         let FunctionImplementation::Aggregate { step, .. } = &def.implementation else {
             panic!("missing group array step");
         };
-        for input in [blob(b"\x4c\x340x1"), mem(Value::Real(1.5))] {
+        let mut full_label = b"\xcc\x22\xc9\x20".to_vec();
+        full_label.extend(b"\\v".repeat(16));
+        for (input, limit) in [
+            (blob(b"\x4c\x340x1"), 64),
+            (mem(Value::Real(1.5)), 64),
+            (blob(&full_label), 99),
+        ] {
             let mut ctx = Context {
-                limit: Some(64),
+                limit: Some(limit),
                 ..Context::default()
             };
             step(&mut ctx, &[input.callback_value()]);

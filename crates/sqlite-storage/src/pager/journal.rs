@@ -792,6 +792,24 @@ impl PagerAccessOps for JournalOps {
         }
         pager.pager_error(result)
     }
+
+    fn refresh_mmap_limit(&mut self, pager: &mut PagerAccess) {
+        let Some(file) = &pager.file else { return };
+        match lock_database_file(file) {
+            Ok(mut file)
+                if file
+                    .io_methods()
+                    .is_some_and(|methods| methods.version >= 3) =>
+            {
+                // Fetch borrows never escape the VFS; the cache pin owns a snapshot.
+                pager.mmap_enabled = self.mmap_limit > 0;
+                let mut limit = self.mmap_limit;
+                file.file_control_hint(FileControl::MmapSize(&mut limit));
+            }
+            Ok(_) => {}
+            Err(error) => diagnostic(Err(error)),
+        }
+    }
 }
 
 impl PagerCommitOps for JournalOps {
@@ -838,24 +856,6 @@ impl PagerCommitOps for JournalOps {
         index: Option<usize>,
     ) -> DbResult<()> {
         self.rollback_savepoint(pager, index)
-    }
-
-    fn refresh_mmap_limit(&mut self, pager: &mut PagerAccess) {
-        let Some(file) = &pager.file else { return };
-        match lock_database_file(file) {
-            Ok(mut file)
-                if file
-                    .io_methods()
-                    .is_some_and(|methods| methods.version >= 3) =>
-            {
-                // Fetch borrows never escape the VFS; the cache pin owns a snapshot.
-                pager.mmap_enabled = self.mmap_limit > 0;
-                let mut limit = self.mmap_limit;
-                file.file_control_hint(FileControl::MmapSize(&mut limit));
-            }
-            Ok(_) => {}
-            Err(error) => diagnostic(Err(error)),
-        }
     }
 }
 
@@ -1120,16 +1120,7 @@ impl Pager for JournalPager {
     }
 
     fn shared_lock(&mut self) -> DbResult<()> {
-        self.access
-            .shared_lock_with_wal(&mut self.journal, |pager, journal| {
-                if pager.state == PagerState::Open {
-                    pager.open_wal_if_present()?;
-                    if pager.wal.is_some() {
-                        journal.refresh_mmap_limit(pager);
-                    }
-                }
-                Ok(())
-            })
+        self.access.shared_lock(&mut self.journal)
     }
 
     fn checkpoint(

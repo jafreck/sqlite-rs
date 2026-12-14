@@ -352,6 +352,7 @@ pub struct WriteAheadLog {
     name: Box<[u8]>,
     header: WalIndexHdr,
     rollback_header: Option<WalIndexHdr>,
+    unpublished_commit: bool,
     private_index: Vec<Vec<u8>>,
     locking: Locking,
     reader: Option<usize>,
@@ -754,9 +755,9 @@ impl WriteAheadLog {
         result.and(self.unlock_exclusive(first, count))
     }
 
-    fn read_index_header(&mut self, changed: &mut bool) -> DbResult<()> {
+    fn read_index_header(&mut self, changed: &mut bool) -> DbResult<ReadAttempt> {
         match self.try_index_header(changed) {
-            Ok(true) => return Ok(()),
+            Ok(true) => return Ok(ReadAttempt::Ready),
             Ok(false) => {}
             Err(error) if error.code == READONLY_CANTINIT => self.unreliable = true,
             Err(error) => return Err(error),
@@ -773,7 +774,9 @@ impl WriteAheadLog {
                     ))
                 }
             });
-            return result.and(self.unlock_shared(WAL_WRITE_LOCK));
+            return result
+                .and(self.unlock_shared(WAL_WRITE_LOCK))
+                .map(|()| ReadAttempt::Ready);
         }
         let temporary_writer = !self.writer;
         if temporary_writer {
@@ -800,12 +803,19 @@ impl WriteAheadLog {
         } else {
             Ok(())
         };
-        if self.unreliable && result.is_err() {
+        if let (true, Err(error)) = (self.unreliable, &result) {
             self.private_index.clear();
             self.unreliable = false;
+            self.shared_index_mapped = false;
             *changed = true;
+            let unmap = db_file(&self.db).and_then(|mut db| db.shm_unmap(false));
+            // Private recovery can race a writer truncating the WAL.
+            if error.code == IOERR_SHORT_READ {
+                return unmap.map(|()| ReadAttempt::Retry);
+            }
+            return result.and(unmap).map(|()| ReadAttempt::Ready);
         }
-        result.and(release)
+        result.and(release).map(|()| ReadAttempt::Ready)
     }
 
     fn try_unreliable_read(&mut self, changed: &mut bool) -> DbResult<ReadAttempt> {
@@ -866,7 +876,8 @@ impl WriteAheadLog {
         if !use_wal {
             if !self.unreliable {
                 match self.read_index_header(changed) {
-                    Ok(()) => {}
+                    Ok(ReadAttempt::Ready) => {}
+                    Ok(ReadAttempt::Retry) => return Ok(ReadAttempt::Retry),
                     Err(error)
                         if error.code == ResultCode::BUSY
                             && self.pending_unlocks.iter().all(Option::is_none) =>
@@ -883,9 +894,6 @@ impl WriteAheadLog {
                                 Err(error) => return Err(error),
                             }
                         }
-                        return Ok(ReadAttempt::Retry);
-                    }
-                    Err(error) if error.code == IOERR_SHORT_READ && self.shm_readonly => {
                         return Ok(ReadAttempt::Retry);
                     }
                     Err(error) => return Err(error),
@@ -1056,8 +1064,25 @@ impl WriteAheadLog {
                 Err(error) => return Err(error),
             }
         }
-        self.end_reader()?;
+        // Until the unlock succeeds, rollback still reads through slot zero.
+        self.lock(read_lock(0), 1, ShmLock::UnlockShared)?;
+        self.reader = None;
         self.begin_read_inner(true)?;
+        Ok(())
+    }
+
+    fn discard_unpublished_commit(&mut self) -> DbResult<()> {
+        let committed = self
+            .rollback_header
+            .expect("unpublished WAL commit has a writer");
+        // Recovery scans the WAL, not just the published index. Remove the
+        // commit record before making the old index header live again.
+        self.file
+            .truncate(frame_offset(committed.max_frame + 1, self.page_size))?;
+        self.header = committed;
+        self.cleanup_hash()?;
+        self.write_index_header(committed, false)?;
+        self.unpublished_commit = false;
         Ok(())
     }
 
@@ -1358,7 +1383,8 @@ impl WriteAheadLog {
                 }
             }
             match self.read_index_header(&mut changed) {
-                Ok(()) => {}
+                Ok(ReadAttempt::Ready) => {}
+                Ok(ReadAttempt::Retry) => return Ok(CheckpointOutcome::Busy(None)),
                 Err(error)
                     if error.code == ResultCode::BUSY
                         && self.pending_unlocks.iter().all(Option::is_none) =>
@@ -1442,6 +1468,7 @@ impl Wal for WriteAheadLog {
             name: name.into_boxed_slice(),
             header: WalIndexHdr::default(),
             rollback_header: None,
+            unpublished_commit: false,
             private_index: Vec::new(),
             locking: if no_shm {
                 Locking::Heap
@@ -1647,15 +1674,21 @@ impl Wal for WriteAheadLog {
 
     fn end_write(&mut self) -> DbResult<()> {
         let pending = self.retry_unlocks();
+        let rollback = if self.unpublished_commit {
+            self.discard_unpublished_commit()
+        } else {
+            Ok(())
+        };
         let write = if std::mem::take(&mut self.writer) {
             self.rollback_header = None;
+            self.unpublished_commit = false;
             self.rewrite_from = None;
             self.truncate_on_commit = false;
             self.unlock_exclusive(WAL_WRITE_LOCK, 1)
         } else {
             Ok(())
         };
-        pending.and(write)
+        pending.and(rollback).and(write)
     }
 
     fn undo_with_reader(&mut self, undo_page: &mut WalUndoPage<'_>) -> DbResult<()> {
@@ -1666,9 +1699,6 @@ impl Wal for WriteAheadLog {
         // A failed restart can leave copy 0 containing an unpublished generation.
         self.header = committed;
         self.rewrite_from = None;
-        if last == self.header.max_frame {
-            return Ok(());
-        }
         let result = (|| {
             for frame in self.header.max_frame + 1..=last {
                 let page = self.frame_page(frame)?;
@@ -1676,7 +1706,13 @@ impl Wal for WriteAheadLog {
             }
             Ok(())
         })();
-        result.and(self.cleanup_hash())
+        if self.unpublished_commit {
+            result.and(self.discard_unpublished_commit())
+        } else if last != self.header.max_frame {
+            result.and(self.cleanup_hash())
+        } else {
+            result
+        }
     }
 
     fn savepoint(&self) -> WalSavepoint {
@@ -1726,6 +1762,12 @@ impl Wal for WriteAheadLog {
         let mut frames = frames.peekable();
         if !self.writer || frames.peek().is_none() || is_commit != (truncate_to != 0) {
             return Err(misuse("invalid WAL write transaction or commit frame list"));
+        }
+        if self.unpublished_commit {
+            return Err(DbError::new(
+                ResultCode::ABORT,
+                "failed WAL commit requires rollback",
+            ));
         }
         if !valid_page_size(page_size) {
             return Err(DbError::new(ResultCode::CORRUPT, "invalid WAL page size"));
@@ -1779,6 +1821,7 @@ impl Wal for WriteAheadLog {
             }
             appended.try_reserve(1)?;
             number = next_frame(number)?;
+            self.unpublished_commit |= commit_frame;
             self.write_frame(
                 &frame,
                 if commit_frame { truncate_to } else { 0 },
@@ -1835,6 +1878,7 @@ impl Wal for WriteAheadLog {
             self.header.change = self.header.change.wrapping_add(1);
             self.header.pages = truncate_to;
             self.write_index_header(self.header, false)?;
+            self.unpublished_commit = false;
             self.on_commit = number;
         }
         Ok(())
@@ -2221,6 +2265,9 @@ mod tests {
         fail_unlock: Option<(usize, usize, ShmLock)>,
         fail_sync: bool,
         fail_unfetch: bool,
+        short_index_read: bool,
+        short_wal_read: bool,
+        unmaps: usize,
         events: Vec<Event>,
     }
 
@@ -2252,7 +2299,10 @@ mod tests {
         }
 
         fn read(&self, offset: usize, bytes: &mut [u8]) -> DbResult<()> {
-            let recording = self.recording.lock().unwrap();
+            let mut recording = self.recording.lock().unwrap();
+            if std::mem::take(&mut recording.short_index_read) {
+                return Err(DbError::new(IOERR_SHORT_READ, "injected SHM read failure"));
+            }
             bytes.copy_from_slice(&recording.pages[self.page][offset..offset + bytes.len()]);
             Ok(())
         }
@@ -2351,6 +2401,11 @@ mod tests {
         }
 
         fn read(&mut self, offset: u64, bytes: &mut [u8]) -> DbResult<()> {
+            if !self.is_db
+                && std::mem::take(&mut self.region.recording.lock().unwrap().short_wal_read)
+            {
+                return Err(DbError::new(IOERR_SHORT_READ, "injected WAL read failure"));
+            }
             self.base.read(offset, bytes)
         }
 
@@ -2479,6 +2534,7 @@ mod tests {
         }
 
         fn shm_unmap(&mut self, delete: bool) -> DbResult<()> {
+            self.region.recording.lock().unwrap().unmaps += 1;
             self.attachment
                 .take()
                 .map_or(Ok(()), |mut attachment| attachment.detach(delete))
@@ -2887,6 +2943,35 @@ mod tests {
     }
 
     #[test]
+    fn short_read_from_a_mapped_readonly_index_is_not_retried() {
+        let (fixture, recording) = Fixture::recording();
+        let mut writer = fixture.open(false, false);
+        commit_page(&mut writer, 7);
+        let mut reader = fixture.open(false, true);
+        recording.lock().unwrap().short_index_read = true;
+        assert_eq!(reader.begin_read().unwrap_err().code, IOERR_SHORT_READ);
+        assert!(reader.shm_readonly);
+        assert_eq!(recording.lock().unwrap().unmaps, 0);
+    }
+
+    #[test]
+    fn short_read_during_private_recovery_unmaps_before_retrying() {
+        let (fixture, recording) = Fixture::recording();
+        let mut writer = fixture.open(false, false);
+        commit_page(&mut writer, 7);
+        let mut reader = fixture.open(false, true);
+        {
+            let mut model = recording.lock().unwrap();
+            model.maps.push_back(MapResult::CannotInit);
+            model.short_wal_read = true;
+        }
+        assert!(reader.begin_read().unwrap());
+        assert!(!reader.unreliable);
+        assert_eq!(recording.lock().unwrap().unmaps, 1);
+        assert_page(&mut reader, 1, 1, 7);
+    }
+
+    #[test]
     fn begin_read_retries_initial_map_busy_and_checkpoint_reports_it_as_contention() {
         let (fixture, recording) = Fixture::recording();
         let mut wal = fixture.open(false, false);
@@ -2990,6 +3075,44 @@ mod tests {
     }
 
     #[test]
+    fn rollback_after_failed_commit_publication_excludes_the_commit_from_recovery() {
+        let (fixture, recording) = Fixture::recording();
+        let mut writer = fixture.open(false, false);
+        commit_page(&mut writer, 7);
+        writer.begin_read().unwrap();
+        writer.begin_write().unwrap();
+        recording.lock().unwrap().fail_write = Some(0);
+        let mut frames = [WalFrame {
+            page: 1,
+            data: &[8; 512],
+        }]
+        .into_iter();
+        assert_eq!(
+            writer
+                .write_frames(NonZeroU32::new(512).unwrap(), &mut frames, 1, true, 0)
+                .unwrap_err()
+                .code,
+            IOERR_SHMMAP
+        );
+        assert!(!writer.try_index_header(&mut false).unwrap());
+        let mut undone = Vec::new();
+        writer
+            .undo(&mut |page| {
+                undone.push(page);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(undone, [1]);
+        writer.end_read();
+
+        // Losing the index must not make the WAL recovery resurrect the rolled-back commit.
+        recording.lock().unwrap().pages.clear();
+        let mut peer = fixture.open(false, false);
+        assert!(peer.begin_read().unwrap());
+        assert_page(&mut peer, 1, 1, 7);
+    }
+
+    #[test]
     fn failed_writer_and_reader_unlocks_are_retried_by_transaction_cleanup() {
         let (fixture, recording) = Fixture::recording();
         let mut wal = fixture.open(false, false);
@@ -3008,6 +3131,35 @@ mod tests {
         wal.end_read();
         peer.lock_exclusive(read_lock(0), 1).unwrap();
         peer.unlock_exclusive(read_lock(0), 1).unwrap();
+    }
+
+    #[test]
+    fn failed_restart_reader_unlock_preserves_the_backfilled_snapshot_for_rollback() {
+        let (fixture, recording) = Fixture::recording();
+        let mut writer = fixture.open(false, false);
+        commit_page(&mut writer, 7);
+        checkpoint(&mut writer, CheckpointMode::Passive).unwrap();
+        writer.begin_read().unwrap();
+        assert_eq!(writer.reader, Some(0));
+        writer.begin_write().unwrap();
+        recording.lock().unwrap().fail_unlock = Some((read_lock(0), 1, ShmLock::UnlockShared));
+        let mut frames = [WalFrame {
+            page: 1,
+            data: &[8; 512],
+        }]
+        .into_iter();
+        assert_eq!(
+            writer
+                .write_frames(NonZeroU32::new(512).unwrap(), &mut frames, 1, true, 0)
+                .unwrap_err()
+                .code,
+            IOERR_SHMLOCK
+        );
+        writer.undo(&mut |_| panic!("no frames were appended")).unwrap();
+        assert_eq!(writer.find_frame(1).unwrap(), None);
+        assert_eq!(fs::read(fixture.dir.join("db")).unwrap(), [7; 512]);
+        writer.end_read();
+        assert!(writer.reader.is_none());
     }
 
     #[test]

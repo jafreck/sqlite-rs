@@ -169,6 +169,12 @@ impl Progress {
     }
 }
 
+fn normalize_step_error(error: &mut DbError) {
+    if error.code == ResultCode::IOERR_NOMEM {
+        error.code = ResultCode::NOMEM;
+    }
+}
+
 type Subscriptions = Mutex<Vec<Weak<Mutex<Progress>>>>;
 
 struct PagerBackups {
@@ -339,7 +345,7 @@ impl Backup {
         options: BackupOptions<'_>,
     ) -> DbResult<BackupStep> {
         self.check_source(&source)?;
-        if let Some(result) = self.progress.lock().expect("backup progress").terminal() {
+        if let Some(result) = self.terminal_step() {
             return result;
         }
         match destination {
@@ -349,7 +355,7 @@ impl Backup {
             }
             Err(error) => {
                 let _guard = source.tree.enter(source.locks)?;
-                if let Some(result) = self.progress.lock().expect("backup progress").terminal() {
+                if let Some(result) = self.terminal_step() {
                     return result;
                 }
                 self.record_step(Err(error))
@@ -357,11 +363,17 @@ impl Backup {
         }
     }
 
+    fn terminal_step(&self) -> Option<DbResult<BackupStep>> {
+        let mut progress = self.progress.lock().expect("backup progress");
+        if let Err(error) = &mut progress.last {
+            normalize_step_error(error);
+        }
+        progress.terminal()
+    }
+
     fn record_step(&self, result: DbResult<BackupStep>) -> DbResult<BackupStep> {
         let result = result.map_err(|mut error| {
-            if error.code == ResultCode::IOERR_NOMEM {
-                error.code = ResultCode::NOMEM;
-            }
+            normalize_step_error(&mut error);
             error
         });
         self.progress.lock().expect("backup progress").last = result.clone();
@@ -427,10 +439,12 @@ impl Backup {
         } = options;
         let (source_guard, dest_guard) = enter_endpoints(&source, &destination)?;
         if let Some(guard) = &dest_guard {
-            self.apply_updates(&destination, guard)
-                .inspect_err(log_error)?;
+            if let Err(error) = self.apply_updates(&destination, guard) {
+                log_error(&error);
+                return self.record_step(Err(error));
+            }
         }
-        if let Some(result) = self.progress.lock().expect("backup progress").terminal() {
+        if let Some(result) = self.terminal_step() {
             return result;
         }
         if source.tree.shared.state.lock()?.transaction == TransactionState::Write {
@@ -1611,10 +1625,83 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn step_normalizes_oom_from_reloading_a_previously_copied_page() {
+        if !isolated("step_normalizes_oom_from_reloading_a_previously_copied_page") {
+            return;
+        }
+        let path = disk_path("update-oom");
+        let (sl, mut source) = database();
+        let mut dl = BtreeLocks::default();
+        let fault = Arc::new(AtomicBool::new(false));
+        let mut vfs = FaultVfs::new(false);
+        vfs.fail_page_read = Some(fault.clone());
+        let mut dest = open(
+            &mut dl,
+            Arc::new(vfs),
+            Some(&name(path.as_os_str().as_bytes())),
+            0,
+            flags(),
+        )
+        .unwrap();
+        seed(&mut source, &sl, 2, 17);
+        let bytes = image(&mut source, &sl);
+        let mut backup = Backup::init(endpoint(&mut source, &sl), endpoint(&mut dest, &dl)).unwrap();
+        assert_eq!(
+            backup
+                .step(
+                    endpoint(&mut source, &sl),
+                    Ok(endpoint(&mut dest, &dl)),
+                    2,
+                    Default::default(),
+                )
+                .unwrap(),
+            BackupStep::More
+        );
+        {
+            let _guard = dest.enter(&dl).unwrap();
+            let mut shared = dest.shared.state.lock().unwrap();
+            shared.pager.flush().unwrap();
+            shared.pager.shrink();
+            assert!(shared.pager.lookup(2).is_none());
+        }
+        {
+            let _guard = source.enter(&sl).unwrap();
+            let mut shared = source.shared.state.lock().unwrap();
+            let size = shared.geometry.page_size().get() as usize;
+            shared.pager.backups()[0]
+                .update(2, &bytes[size..2 * size])
+                .unwrap();
+        }
+        fault.store(true, Relaxed);
+        for _ in 0..2 {
+            let error = backup
+                .step(
+                    endpoint(&mut source, &sl),
+                    Ok(endpoint(&mut dest, &dl)),
+                    0,
+                    Default::default(),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, ResultCode::NOMEM);
+            assert_eq!(error.message_bytes(), b"injected backup page read failure");
+        }
+        assert!(!fault.load(Relaxed));
+        assert_eq!(
+            backup
+                .finish(endpoint(&mut source, &sl), Some(endpoint(&mut dest, &dl)))
+                .unwrap_err()
+                .code,
+            ResultCode::NOMEM
+        );
+        fs::remove_file(path).unwrap();
+    }
+
     struct FaultVfs {
         unix: UnixVfs,
         fail_overwrite: bool,
         fail_journal_delete: AtomicBool,
+        fail_page_read: Option<Arc<AtomicBool>>,
     }
 
     impl FaultVfs {
@@ -1623,6 +1710,7 @@ mod tests {
                 unix: disk_vfs(),
                 fail_overwrite,
                 fail_journal_delete: AtomicBool::new(false),
+                fail_page_read: None,
             }
         }
     }
@@ -1642,8 +1730,17 @@ mod tests {
             flags: OpenFlags,
         ) -> DbResult<(Box<dyn VfsFile>, OpenFlags)> {
             let (file, actual) = self.unix.open(path, flags)?;
-            if flags.contains(OpenFlags::MAIN_DB) && self.fail_overwrite {
-                Ok((Box::new(RejectOverwrite(file)), actual))
+            if flags.contains(OpenFlags::MAIN_DB)
+                && (self.fail_overwrite || self.fail_page_read.is_some())
+            {
+                Ok((
+                    Box::new(FaultFile {
+                        inner: file,
+                        fail_overwrite: self.fail_overwrite,
+                        fail_page_read: self.fail_page_read.clone(),
+                    }),
+                    actual,
+                ))
             } else {
                 Ok((file, actual))
             }
@@ -1682,58 +1779,75 @@ mod tests {
         }
     }
 
-    struct RejectOverwrite(Box<dyn VfsFile>);
+    struct FaultFile {
+        inner: Box<dyn VfsFile>,
+        fail_overwrite: bool,
+        fail_page_read: Option<Arc<AtomicBool>>,
+    }
 
-    impl VfsFile for RejectOverwrite {
+    impl VfsFile for FaultFile {
         fn close(self: Box<Self>) -> DbResult<()> {
-            self.0.close()
+            self.inner.close()
         }
 
         fn read(&mut self, offset: u64, output: &mut [u8]) -> DbResult<()> {
-            self.0.read(offset, output)
+            if offset != 0
+                && self
+                    .fail_page_read
+                    .as_ref()
+                    .is_some_and(|fault| fault.swap(false, Relaxed))
+            {
+                return Err(DbError::new(
+                    ResultCode::IOERR_NOMEM,
+                    "injected backup page read failure",
+                ));
+            }
+            self.inner.read(offset, output)
         }
 
         fn write(&mut self, offset: u64, input: &[u8]) -> DbResult<()> {
-            self.0.write(offset, input)
+            self.inner.write(offset, input)
         }
 
         fn truncate(&mut self, size: u64) -> DbResult<()> {
-            self.0.truncate(size)
+            self.inner.truncate(size)
         }
 
         fn sync(&mut self, flags: SyncFlags) -> DbResult<()> {
-            self.0.sync(flags)
+            self.inner.sync(flags)
         }
 
         fn file_size(&mut self) -> DbResult<u64> {
-            self.0.file_size()
+            self.inner.file_size()
         }
 
         fn lock(&mut self, level: LockLevel) -> DbResult<()> {
-            self.0.lock(level)
+            self.inner.lock(level)
         }
 
         fn unlock(&mut self, level: LockLevel) -> DbResult<()> {
-            self.0.unlock(level)
+            self.inner.unlock(level)
         }
 
         fn check_reserved_lock(&mut self) -> DbResult<bool> {
-            self.0.check_reserved_lock()
+            self.inner.check_reserved_lock()
         }
 
         fn file_control(&mut self, control: FileControl<'_>) -> DbResult<()> {
-            if let FileControl::Custom {
-                opcode: FCNTL_OVERWRITE,
-                argument,
-            } = control
-            {
-                assert_eq!(argument.downcast_ref::<i64>(), Some(&8192));
-                return Err(DbError::new(
-                    ResultCode::IOERR_NOMEM,
-                    "injected overwrite error",
-                ));
+            if self.fail_overwrite {
+                if let FileControl::Custom {
+                    opcode: FCNTL_OVERWRITE,
+                    argument,
+                } = control
+                {
+                    assert_eq!(argument.downcast_ref::<i64>(), Some(&8192));
+                    return Err(DbError::new(
+                        ResultCode::IOERR_NOMEM,
+                        "injected overwrite error",
+                    ));
+                }
             }
-            self.0.file_control(control)
+            self.inner.file_control(control)
         }
     }
 

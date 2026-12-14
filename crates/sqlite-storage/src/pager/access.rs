@@ -56,6 +56,7 @@ pub(super) trait PagerAccessOps {
     fn unlock(&mut self, pager: &mut PagerAccess);
     fn unlock_and_rollback(&mut self, pager: &mut PagerAccess);
     fn stress(&mut self, pager: &mut PagerAccess, page: Pgno) -> DbResult<()>;
+    fn refresh_mmap_limit(&mut self, pager: &mut PagerAccess);
 }
 
 /// A hot journal is opened without CREATE and its actual access mode must
@@ -241,7 +242,7 @@ impl PagerAccess {
         let mut read_only = vfs_flags.contains(OpenFlags::READ_ONLY);
         let mut no_lock = temporary;
         let mut page_size = SQLITE_DEFAULT_PAGE_SIZE;
-        let mut actual = vfs_flags;
+        let mut memory_vfs = false;
         let mut file = None;
         let filename = match filename {
             Some(name) if memory => Some(copy_name(&name.path, b"", name)?),
@@ -272,8 +273,8 @@ impl PagerAccess {
                 } else {
                     vfs_flags
                 };
-                let (opened, out_flags) = os_open(vfs.as_ref(), Some(&name), open_flags)?;
-                actual = out_flags;
+                let (opened, actual) = os_open(vfs.as_ref(), Some(&name), open_flags)?;
+                memory_vfs = !immutable && actual.contains(OPEN_MEMORY);
                 read_only = immutable || actual.contains(OpenFlags::READ_ONLY);
                 if !read_only {
                     page_size = page_size
@@ -318,7 +319,6 @@ impl PagerAccess {
         scratch.resize(page_size.get() as usize + 8, 0);
         let cache = make_cache(page_size.get() as usize, extra_size, !memory)?;
         let full_sync = !temporary && SQLITE_DEFAULT_SYNCHRONOUS >= 2;
-        let memory_vfs = file.is_some() && actual.contains(OPEN_MEMORY);
         let hide_database = memory || super::commit::is_builtin_memdb_vfs(&vfs);
         Ok(Self {
             vfs,
@@ -350,7 +350,7 @@ impl PagerAccess {
             },
             journal_mode: if !use_journal {
                 JournalMode::Off
-            } else if memory || (!temporary && memory_vfs) {
+            } else if memory || memory_vfs {
                 JournalMode::Memory
             } else {
                 JournalMode::Delete
@@ -560,7 +560,7 @@ impl PagerAccess {
         Ok(())
     }
 
-    pub(super) fn open_wal_if_present(&mut self) -> DbResult<()> {
+    pub(super) fn open_wal_if_present(&mut self, ops: &mut impl PagerAccessOps) -> DbResult<()> {
         let Some(name) = self.filenames.wal() else {
             return Ok(());
         };
@@ -569,7 +569,7 @@ impl PagerAccess {
                 let name = self.filenames.wal().expect("named WAL");
                 os_delete(self.vfs.as_ref(), path(&name.path), false)?;
             } else {
-                self.open_wal()?;
+                self.open_wal_with_mapping(ops)?;
             }
         } else if self.journal_mode == JournalMode::Wal {
             self.journal_mode = JournalMode::Delete;
@@ -635,9 +635,9 @@ impl PagerAccess {
     }
 
     pub(super) fn shared_lock(&mut self, ops: &mut impl PagerAccessOps) -> DbResult<()> {
-        self.shared_lock_with_wal(ops, |pager, _| {
+        self.shared_lock_with_wal(ops, |pager, ops| {
             if pager.state == PagerState::Open {
-                pager.open_wal_if_present()?;
+                pager.open_wal_if_present(ops)?;
             }
             Ok(())
         })
@@ -1328,6 +1328,7 @@ mod tests {
         Sync(Vec<u8>),
         SyncControl(Option<Box<[u8]>>),
         Playback(u64),
+        MmapLimit,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1352,6 +1353,8 @@ mod tests {
         fetch: bool,
         io_methods: Option<IoMethods>,
         device_characteristics: u32,
+        memory_db: bool,
+        fail_wal_open: bool,
         fail_shm_map: bool,
         entropy_calls: usize,
     }
@@ -1409,6 +1412,9 @@ mod tests {
                 .to_vec();
             let mut model = self.model.lock().unwrap();
             model.events.push(Event::Open(name.clone(), flags));
+            if name == WAL && model.fail_wal_open {
+                return Err(DbError::new(ResultCode::CANTOPEN, "test WAL open failure"));
+            }
             let actual = if name == JOURNAL && flags.contains(OpenFlags::READ_WRITE) {
                 match model.journal_reopen {
                     Some(ReopenFault::Open) => {
@@ -1420,6 +1426,8 @@ mod tests {
                     Some(ReopenFault::ReadOnly) => OpenFlags::READ_ONLY | OpenFlags::MAIN_JOURNAL,
                     _ => flags,
                 }
+            } else if name == DB && model.memory_db {
+                flags | OPEN_MEMORY
             } else {
                 flags
             };
@@ -1596,6 +1604,10 @@ mod tests {
         }
         fn file_control(&mut self, control: FileControl<'_>) -> DbResult<()> {
             match control {
+                FileControl::MmapSize(_) => {
+                    self.model.lock().unwrap().events.push(Event::MmapLimit);
+                    Ok(())
+                }
                 FileControl::Custom {
                     opcode: FCNTL_SYNC,
                     argument,
@@ -1676,6 +1688,10 @@ mod tests {
 
         fn stress(&mut self, _: &mut PagerAccess, _: Pgno) -> DbResult<()> {
             panic!("test cache unexpectedly needed to spill")
+        }
+
+        fn refresh_mmap_limit(&mut self, pager: &mut PagerAccess) {
+            JournalOps::default().refresh_mmap_limit(pager);
         }
     }
 
@@ -1983,6 +1999,62 @@ mod tests {
         let memory = open(vfs, Some(&filename(b":memory:")), 0, OpenFlags::READ_WRITE).unwrap();
         assert!(memory.memory && memory.file.is_none());
         assert_eq!(memory.journal_mode, JournalMode::Memory);
+    }
+
+    #[test]
+    fn immutable_device_keeps_memory_journal_but_immutable_uri_does_not() {
+        let (vfs, ops) = fixture(vec![0; PAGE], 512);
+        {
+            let mut model = ops.0.lock().unwrap();
+            model.memory_db = true;
+            model.device_characteristics = IOCAP_IMMUTABLE;
+        }
+
+        let mut name = filename(DB);
+        for uri_immutable in [false, true] {
+            if uri_immutable {
+                name.parameters
+                    .push((b"immutable".as_slice().into(), b"1".as_slice().into()));
+            }
+            let pager = open(vfs.clone(), Some(&name), 0, OpenFlags::READ_WRITE).unwrap();
+            assert!(pager.read_only && pager.temporary && pager.no_lock);
+            assert_eq!(pager.memory_vfs, !uri_immutable);
+            assert_eq!(
+                pager.journal_mode,
+                if uri_immutable {
+                    JournalMode::Delete
+                } else {
+                    JournalMode::Memory
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn existing_wal_open_refreshes_mapping_limit_on_success_and_failure() {
+        for fail in [false, true] {
+            let (vfs, mut ops) = fixture(vec![0; PAGE], 512);
+            {
+                let mut model = ops.0.lock().unwrap();
+                model.files.insert(WAL.to_vec(), Vec::new());
+                model.io_methods = Some(IoMethods {
+                    version: 3,
+                    shared_memory: true,
+                });
+                model.fail_wal_open = fail;
+            }
+            let mut pager = disk(vfs);
+            let result = pager.shared_lock(&mut ops);
+            if fail {
+                assert_eq!(result.unwrap_err().code, ResultCode::CANTOPEN);
+            } else {
+                result.unwrap();
+            }
+            let model = ops.0.lock().unwrap();
+            assert!(model.events.windows(2).any(|events| {
+                matches!(events, [Event::Open(name, _), Event::MmapLimit] if name == WAL)
+            }));
+        }
     }
 
     #[test]

@@ -45,7 +45,6 @@ pub(super) trait PagerCommitOps: PagerAccessOps {
     /// `None` reverts the entire transaction without ending it.
     fn playback_savepoint(&mut self, pager: &mut PagerAccess, index: Option<usize>)
         -> DbResult<()>;
-    fn refresh_mmap_limit(&mut self, pager: &mut PagerAccess);
 }
 
 /// The pager's journal slot, including an unopened rollback slot.
@@ -440,7 +439,7 @@ impl PagerAccess {
             })
     }
 
-    pub fn open_wal_with_mapping(&mut self, ops: &mut impl PagerCommitOps) -> DbResult<bool> {
+    pub(super) fn open_wal_with_mapping(&mut self, ops: &mut impl PagerAccessOps) -> DbResult<bool> {
         let attempted = !self.temporary && self.wal.is_none() && self.wal_supported();
         let result = self.open_wal();
         if attempted {
@@ -531,8 +530,9 @@ impl PagerAccess {
                 if self.wal.is_some() {
                     // Page one in the read snapshot may supersede the main-file header.
                     let _ = self
-                        .checkpoint_header()
-                        .and_then(|(_, page_size)| self.set_checkpoint_page_size(page_size));
+                        .checkpoint_page_size(true)
+                        .or_else(|_| self.checkpoint_page_size(false))
+                        .and_then(|page_size| self.set_checkpoint_page_size(page_size));
                 }
                 ops.unlock(self);
             }
@@ -552,28 +552,26 @@ impl PagerAccess {
     }
 
     fn prepare_checkpoint_wal(&mut self, ops: &mut impl PagerCommitOps) -> DbResult<()> {
-        self.open_wal_if_present()?;
-        if self.wal.is_some() {
-            ops.refresh_mmap_limit(self);
-        } else if self.db()?.file_size()? != 0 {
-            let (read_version, page_size) = self.checkpoint_header()?;
-            if read_version == 2 {
-                self.set_checkpoint_page_size(page_size)?;
+        self.open_wal_if_present(ops)?;
+        if self.wal.is_none() && self.db()?.file_size()? != 0 {
+            let header = self.read_checkpoint_header(false)?;
+            // SQLite opens the WAL before checking page geometry.
+            if header.starts_with(SQLITE_FILE_HEADER) && header[19] == 2 {
                 self.open_wal_with_mapping(ops)?;
             }
         }
         Ok(())
     }
 
-    fn checkpoint_header(&mut self) -> DbResult<(u8, u32)> {
+    fn read_checkpoint_header(&mut self, from_snapshot: bool) -> DbResult<[u8; 100]> {
         let mut header = [0; 100];
-        let from_wal = match &mut self.wal {
-            Some(wal) => wal
+        let from_wal = match (from_snapshot, &mut self.wal) {
+            (true, Some(wal)) => wal
                 .find_frame(1)?
                 .map(|frame| wal.read_frame(frame, &mut header))
                 .transpose()?
                 .is_some(),
-            None => false,
+            _ => false,
         };
         if !from_wal {
             match self.db()?.read(0, &mut header) {
@@ -581,6 +579,11 @@ impl PagerAccess {
                 result => result?,
             }
         }
+        Ok(header)
+    }
+
+    fn checkpoint_page_size(&mut self, from_snapshot: bool) -> DbResult<u32> {
+        let header = self.read_checkpoint_header(from_snapshot)?;
         let page_size = (u32::from(header[16]) << 8) | (u32::from(header[17]) << 16);
         if !header.starts_with(SQLITE_FILE_HEADER)
             || header[19] > 2
@@ -591,7 +594,7 @@ impl PagerAccess {
         {
             return Err(DbError::new(ResultCode::NOTADB, "invalid database header"));
         }
-        Ok((header[19], page_size))
+        Ok(page_size)
     }
 
     fn set_checkpoint_page_size(&mut self, page_size: u32) -> DbResult<()> {
@@ -646,13 +649,19 @@ impl PagerAccess {
     }
 
     pub fn with_page_data(&self, page: &DbPage, read: &mut dyn FnMut(&[u8])) -> DbResult<()> {
-        self.check_transaction_error()?;
-        page.try_with_bytes(|data, _| read(data))
+        self.with_page_snapshot(page, |data, _| read(data))
     }
 
     pub fn with_page_extra(&self, page: &DbPage, read: &mut dyn FnMut(&[u8])) -> DbResult<()> {
+        self.with_page_snapshot(page, |_, extra| read(extra))
+    }
+
+    fn with_page_snapshot(&self, page: &DbPage, read: impl FnOnce(&[u8], &[u8])) -> DbResult<()> {
         self.check_transaction_error()?;
-        page.try_with_bytes(|_, extra| read(extra))
+        if !self.cache.owns_pin(page) {
+            return Err(misuse("page pin belongs to another pager"));
+        }
+        page.try_with_bytes(read)
     }
 
     pub fn backups(&mut self) -> &mut Vec<Box<dyn BackupObserver + Send>> {
@@ -771,6 +780,10 @@ mod tests {
         fn stress(&mut self, _: &mut PagerAccess, _: Pgno) -> DbResult<()> {
             panic!("test unexpectedly spilled the cache");
         }
+
+        fn refresh_mmap_limit(&mut self, _: &mut PagerAccess) {
+            self.calls.push(Call::Mmap);
+        }
     }
 
     impl PagerCommitOps for Ops {
@@ -834,9 +847,6 @@ mod tests {
             self.playback_error.take().map_or(Ok(()), Err)
         }
 
-        fn refresh_mmap_limit(&mut self, _: &mut PagerAccess) {
-            self.calls.push(Call::Mmap);
-        }
     }
 
     fn name(bytes: &[u8]) -> FileName {
@@ -1106,6 +1116,30 @@ mod tests {
         assert_eq!(
             pager.get(1, 0, &mut ops).err().unwrap().code,
             ResultCode::ABORT
+        );
+        let mut reject_read = |_: &[u8]| panic!("invalid snapshot exposed page bytes");
+        assert_eq!(
+            pager
+                .with_page_data(&page, &mut reject_read)
+                .unwrap_err()
+                .code,
+            ResultCode::ABORT
+        );
+        let mut healthy_ops = Ops::default();
+        let healthy = open(&name(b":memory:"), PAGER_MEMORY, &mut healthy_ops);
+        assert_eq!(
+            healthy
+                .with_page_data(&page, &mut reject_read)
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(
+            healthy
+                .with_page_extra(&page, &mut reject_read)
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
         );
     }
 
@@ -1407,7 +1441,7 @@ mod tests {
         let interrupt = InterruptFlag::default();
         {
             let mut invalid = database_page(512, 2);
-            invalid[16..18].copy_from_slice(&513_u16.to_be_bytes());
+            invalid[0] = 0;
             for contents in [&[][..], invalid.as_slice()] {
                 fs::write(filename_path(&database), contents).unwrap();
                 pager.set_journal_mode(JournalMode::Wal, &mut ops);
@@ -1443,59 +1477,90 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_bootstrap_backfills_page_one_over_a_damaged_main_header() {
-        if !isolated_cache_test(
-            "checkpoint_bootstrap_backfills_page_one_over_a_damaged_main_header",
-        ) {
+    fn checkpoint_bootstrap_opens_wal_before_checking_page_geometry() {
+        if !isolated_cache_test("checkpoint_bootstrap_opens_wal_before_checking_page_geometry") {
             return;
         }
         let dir = TestDir::new();
         let database = dir.database();
-        let path = filename_path(&database);
-        let vfs: Arc<dyn Vfs> = Arc::new(UnixVfs::new(b"unix-dotfile", LockingStyle::DotFile));
-        let page_size = NonZeroU32::new(65_536).unwrap();
-        let committed = database_page(page_size.get() as usize, 2);
-        fs::write(path, &committed).unwrap();
-
+        let mut invalid = database_page(512, 2);
+        invalid[21] = 0;
+        fs::write(filename_path(&database), invalid).unwrap();
         let mut ops = Ops::default();
-        let mut writer = open_with_vfs(&database, 0, Arc::clone(&vfs));
-        writer.locking_mode(Some(LockingMode::Exclusive));
-        writer.shared_lock(&mut ops).unwrap();
-        writer.open_wal().unwrap();
-        let wal = writer.wal.as_mut().unwrap();
-        wal.begin_read().unwrap();
-        wal.begin_write().unwrap();
-        wal.write_frames(
-            page_size,
-            &mut std::iter::once(WalFrame {
-                page: 1,
-                data: &committed,
-            }),
-            1,
-            true,
+        let mut pager = open_with_vfs(
+            &database,
             0,
-        )
-        .unwrap();
-        drop(writer);
-
-        let mut damaged = committed.clone();
-        damaged[..18].fill(0);
-        fs::write(path, &damaged).unwrap();
-        let mut pager = open_with_vfs(&database, 0, vfs);
+            Arc::new(UnixVfs::new(b"unix-dotfile", LockingStyle::DotFile)),
+        );
         pager.locking_mode(Some(LockingMode::Exclusive));
-        assert_ne!(pager.page_size, page_size);
         pager.set_journal_mode(JournalMode::Wal, &mut ops);
         assert_eq!(
             pager
                 .checkpoint(CheckpointMode::Passive, &InterruptFlag::default(), &mut ops)
                 .unwrap(),
             CheckpointOutcome::Complete(Some(CheckpointFrames {
-                log: 1,
-                backfilled: 1,
+                log: 0,
+                backfilled: 0,
             }))
         );
-        assert_eq!(pager.page_size, page_size);
-        assert_eq!(fs::read(path).unwrap(), committed);
+        assert!(pager.wal.is_some());
+        assert_eq!(ops.calls, [Call::Mmap]);
+    }
+
+    #[test]
+    fn checkpoint_uses_valid_geometry_from_either_main_or_wal_page_one() {
+        if !isolated_cache_test("checkpoint_uses_valid_geometry_from_either_main_or_wal_page_one") {
+            return;
+        }
+        for damaged_main in [true, false] {
+            let dir = TestDir::new();
+            let database = dir.database();
+            let path = filename_path(&database);
+            let vfs: Arc<dyn Vfs> = Arc::new(UnixVfs::new(b"unix-dotfile", LockingStyle::DotFile));
+            let page_size = NonZeroU32::new(if damaged_main { 65_536 } else { 512 }).unwrap();
+            let valid = database_page(page_size.get() as usize, 2);
+            let mut damaged = valid.clone();
+            damaged[..18].fill(0);
+            let frame = if damaged_main { &valid } else { &damaged };
+            fs::write(path, &valid).unwrap();
+
+            let mut ops = Ops::default();
+            let mut writer = open_with_vfs(&database, 0, Arc::clone(&vfs));
+            writer.locking_mode(Some(LockingMode::Exclusive));
+            writer.shared_lock(&mut ops).unwrap();
+            writer.open_wal().unwrap();
+            let wal = writer.wal.as_mut().unwrap();
+            wal.begin_read().unwrap();
+            wal.begin_write().unwrap();
+            wal.write_frames(
+                page_size,
+                &mut std::iter::once(WalFrame { page: 1, data: frame }),
+                1,
+                true,
+                0,
+            )
+            .unwrap();
+            drop(writer);
+
+            if damaged_main {
+                fs::write(path, &damaged).unwrap();
+            }
+            let mut pager = open_with_vfs(&database, 0, vfs);
+            pager.locking_mode(Some(LockingMode::Exclusive));
+            assert_ne!(pager.page_size, page_size);
+            pager.set_journal_mode(JournalMode::Wal, &mut ops);
+            assert_eq!(
+                pager
+                    .checkpoint(CheckpointMode::Passive, &InterruptFlag::default(), &mut ops)
+                    .unwrap(),
+                CheckpointOutcome::Complete(Some(CheckpointFrames {
+                    log: 1,
+                    backfilled: 1,
+                }))
+            );
+            assert_eq!(pager.page_size, page_size);
+            assert_eq!(&fs::read(path).unwrap(), frame);
+        }
     }
 
     #[test]
@@ -1587,7 +1652,7 @@ mod tests {
         interrupt.store(false);
 
         let mut reader = open_with_vfs(&database, 0, vfs);
-        reader.shared_lock(&mut ops).unwrap();
+        reader.shared_lock(&mut Ops::default()).unwrap();
         let wal_path = filename_path(pager.filenames.wal().unwrap()).to_path_buf();
         let frames = fs::read(&wal_path).unwrap();
         assert_eq!(
