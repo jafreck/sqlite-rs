@@ -87,11 +87,11 @@ struct Binding {
 
 impl Binding {
     fn enter(self, locks: &BtreeLocks) -> DbResult<BtreeGuard<'_>> {
-        locks.enter_handle(self.connection, self.sharable.then_some(self.tree))
+        locks.enter_handle(self.connection, self.tree)
     }
 
     fn check(self, guard: &BtreeGuard<'_>) -> DbResult<()> {
-        guard.check(self.connection, self.sharable.then_some(self.tree))
+        guard.check(self.connection, self.tree)
     }
 
     fn detach(self, locks: &mut BtreeLocks) -> DbResult<()> {
@@ -101,10 +101,7 @@ impl Binding {
                 "B-tree belongs to another connection",
             ));
         }
-        if self.sharable {
-            locks.detach(self.tree)?;
-        }
-        Ok(())
+        locks.detach(self.tree)
     }
 }
 
@@ -130,14 +127,7 @@ impl Btree {
             tree: shared.id(),
             sharable: shared.sharable,
         };
-        if shared.sharable {
-            locks.attach(Arc::clone(&shared.gate))?;
-        } else if !shared.gate.bind_private(binding.connection) {
-            return Err(DbError::new(
-                ResultCode::CONSTRAINT,
-                "private B-tree is already attached",
-            ));
-        }
+        locks.attach(Arc::clone(&shared.gate), shared.sharable)?;
         Ok(Self {
             binding,
             shared,
@@ -145,7 +135,8 @@ impl Btree {
         })
     }
 
-    /// Unlink after the B-tree's close protocol; failure returns the handle.
+    /// Unlink after the B-tree's close protocol. An outstanding admission
+    /// prevents detaching; failure returns the handle.
     pub fn detach(self, locks: &mut BtreeLocks) -> Result<(), (DbError, Self)> {
         self.binding.detach(locks).map_err(|error| (error, self))
     }
@@ -156,6 +147,10 @@ impl Btree {
 
     pub fn id(&self) -> BtreeId {
         self.binding.tree
+    }
+
+    pub(super) fn connection_id(&self) -> ConnectionId {
+        self.binding.connection
     }
 
     /// Return the original pager filename data without copying it or borrowing
@@ -482,8 +477,8 @@ mod tests {
             tree: gate.id(),
             sharable: true,
         };
-        owner.attach(Arc::clone(&gate)).unwrap();
-        other.attach(Arc::clone(&gate)).unwrap();
+        owner.attach(Arc::clone(&gate), true).unwrap();
+        other.attach(Arc::clone(&gate), true).unwrap();
 
         assert_eq!(
             binding.detach(&mut other).unwrap_err().code,
@@ -492,7 +487,7 @@ mod tests {
         drop(binding.enter(&owner).unwrap());
         binding.detach(&mut owner).unwrap();
         assert!(binding.enter(&owner).is_err());
-        owner.attach(gate).unwrap();
+        owner.attach(gate, true).unwrap();
     }
 }
 pub mod balance;

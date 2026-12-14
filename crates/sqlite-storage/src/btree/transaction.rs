@@ -1866,6 +1866,86 @@ mod tests {
         .unwrap();
     }
 
+    fn admission_tree(locks: &mut BtreeLocks, vfs: &Arc<dyn Vfs>, name: Option<&[u8]>) -> Btree {
+        let flags = WRITE_FLAGS | OPEN_MEMORY | OPEN_SHARED_CACHE | OpenFlags::URI;
+        open(
+            locks,
+            Arc::clone(vfs),
+            name.map(filename).as_ref(),
+            0,
+            flags,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn all_admission_keeps_its_snapshot_across_attach_and_nested_admission() {
+        if !isolated("all_admission_keeps_its_snapshot_across_attach_and_nested_admission") {
+            return;
+        }
+        let vfs = vfs();
+        let mut locks = BtreeLocks::default();
+        let mut peer_locks = BtreeLocks::default();
+        let peer = admission_tree(&mut peer_locks, &vfs, Some(b"attached-later"));
+        let main = admission_tree(&mut locks, &vfs, Some(b"main"));
+        let admission = locks.admission_handle();
+        let outer = admission.enter_all().unwrap();
+        main.read_view(&outer).unwrap();
+
+        let temp = admission_tree(&mut locks, &vfs, None);
+        let late = admission_tree(&mut locks, &vfs, Some(b"attached-later"));
+        assert_eq!(late.id(), peer.id());
+        assert!(late.id() < main.id());
+        let nested = admission.enter_all().unwrap();
+        for tree in [&temp, &late] {
+            tree.read_view(&nested).unwrap();
+            assert_eq!(tree.read_view(&outer).unwrap_err().code, ResultCode::MISUSE);
+        }
+        let (error, main) = main.detach(&mut locks).unwrap_err();
+        assert_eq!(error.code, ResultCode::MISUSE);
+        main.read_view(&outer).unwrap();
+
+        drop(outer);
+        let (error, temp) = temp.detach(&mut locks).unwrap_err();
+        assert_eq!(error.code, ResultCode::MISUSE);
+        drop(nested);
+        for tree in [temp, late, main] {
+            close_tree(&mut locks, tree);
+        }
+        close_tree(&mut peer_locks, peer);
+    }
+
+    #[test]
+    fn selected_admission_rejects_foreign_trees_and_leaves_others_detachable() {
+        if !isolated("selected_admission_rejects_foreign_trees_and_leaves_others_detachable") {
+            return;
+        }
+        let vfs = vfs();
+        let mut locks = BtreeLocks::default();
+        let mut foreign_locks = BtreeLocks::default();
+        let main = admission_tree(&mut locks, &vfs, Some(b"main"));
+        let foreign = admission_tree(&mut foreign_locks, &vfs, Some(b"main"));
+        let temp = admission_tree(&mut locks, &vfs, None);
+        let unrelated = admission_tree(&mut locks, &vfs, Some(b"unrelated"));
+        let admission = locks.admission_handle();
+
+        assert!(matches!(admission.enter(&[&main, &foreign]), Err(error)
+            if error.code == ResultCode::MISUSE));
+        let guard = admission.enter(&[&temp, &main, &temp]).unwrap();
+        main.read_view(&guard).unwrap();
+        temp.read_view(&guard).unwrap();
+        assert_eq!(
+            unrelated.read_view(&guard).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        close_tree(&mut locks, unrelated);
+        drop(guard);
+        for tree in [temp, main] {
+            close_tree(&mut locks, tree);
+        }
+        close_tree(&mut foreign_locks, foreign);
+    }
+
     fn trailer_count(directory: &TestDb) -> usize {
         let name = directory.super_journal_name();
         fs::read(directory.0.join("test.db-journal"))
