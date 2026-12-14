@@ -513,6 +513,23 @@ pub fn set_spill_size(tree: &Btree, guard: &BtreeGuard<'_>, pages: i32) -> DbRes
     with_shared(tree, guard, |shared| Ok(shared.pager.set_spill_size(pages)))
 }
 
+/// Release cache pages that the pager no longer needs, without invalidating pins.
+pub fn shrink_cache(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<()> {
+    with_shared(tree, guard, |shared| {
+        shared.pager.shrink();
+        Ok(())
+    })
+}
+
+/// Spill unpinned dirty pages from this handle's write transaction without
+/// committing it. The connection owns the busy handler's retry count.
+pub fn flush_cache(tree: &Btree, guard: &BtreeGuard<'_>, busy: &mut BusyHandler) -> DbResult<()> {
+    if tree.state.transaction != TransactionState::Write {
+        return tree.binding.check(guard);
+    }
+    with_pager_busy(tree, guard, Some(busy), |shared| shared.pager.flush())
+}
+
 pub fn set_mmap_limit(tree: &Btree, guard: &BtreeGuard<'_>, bytes: i64) -> DbResult<()> {
     with_shared(tree, guard, |shared| {
         shared.pager.set_mmap_limit(bytes);
@@ -947,7 +964,7 @@ impl Drop for PagerBusy<'_> {
     }
 }
 
-fn with_pager_busy<T>(
+pub(super) fn with_pager_busy<T>(
     tree: &Btree,
     guard: &BtreeGuard<'_>,
     busy: Option<&mut BusyHandler>,
@@ -1733,8 +1750,11 @@ fn auto_vacuum_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::btree::{cursor, mutation, page, BtreePayload, BTREE_INTKEY, BTREE_WRCSR};
+    use crate::btree::{
+        checkpoint_with_busy, cursor, mutation, page, BtreePayload, BTREE_INTKEY, BTREE_WRCSR,
+    };
     use crate::pager::{LockingMode, PAGER_CACHESPILL, PAGER_SYNCHRONOUS_NORMAL};
+    use core::sqliteint::{CheckpointMode, CheckpointOutcome};
     use std::cmp::Ordering;
     use std::fs::{self, File};
     use std::path::PathBuf;
@@ -1742,7 +1762,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
     use std::sync::mpsc;
     use std::time::Duration;
-    use vfs::os::{IoMethods, LockLevel, ShmLock, ShmMapping};
+    use vfs::os::{os_open, IoMethods, LockLevel, ShmLock, ShmMapping};
     use vfs::os_unix::part_02::{LockingStyle, UnixLocking, UnixPlatform, UnixVfs};
 
     const SCHEMA_VERSION_SLOT: usize = 1;
@@ -2143,6 +2163,94 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_retries_wal_writer_but_not_checkpoint_lock() {
+        if !isolated("checkpoint_retries_wal_writer_but_not_checkpoint_lock") {
+            return;
+        }
+        let directory = TestDb::new();
+        let name = directory.name();
+        let vfs: Arc<dyn Vfs> = Arc::new(UnixVfs::new(b"btree-wal-busy", LockingStyle::Exclusive));
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(&mut locks, Arc::clone(&vfs), Some(&name), 0, WRITE_FLAGS).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        let interrupt = InterruptFlag::default();
+        let mode = CheckpointMode::Full;
+        let mut unexpected = BusyHandler::new(Some(Box::new(|_| panic!("unexpected busy retry"))));
+
+        mutation::set_version(&mut tree, &guard, 2, |tree, mode| {
+            begin_transaction(tree, &guard, mode, None, BeginOptions::default())
+        })
+        .unwrap();
+        assert_eq!(
+            set_journal_mode(&tree, &guard, JournalMode::Wal, None).unwrap(),
+            JournalMode::Wal
+        );
+        commit_all(&mut tree, &guard);
+        begin(&mut tree, &guard, TransactionRequest::Write);
+        mutation::update_meta(&tree, &guard, SCHEMA_VERSION_SLOT, 24).unwrap();
+        assert_eq!(
+            checkpoint_with_busy(&tree, &guard, mode, &interrupt, &mut unexpected)
+                .unwrap_err()
+                .code,
+            ResultCode::LOCKED
+        );
+        commit_all(&mut tree, &guard);
+
+        const WRITER: usize = 0;
+        const CHECKPOINT: usize = 1;
+        let (mut peer, _) = os_open(vfs.as_ref(), Some(&name), WRITE_FLAGS).unwrap();
+        peer.lock(LockLevel::Shared).unwrap();
+        assert!(matches!(
+            peer.shm_map(0, 32_768, false).unwrap(),
+            ShmMapping::ReadWrite(_)
+        ));
+        peer.shm_lock(CHECKPOINT, 1, ShmLock::LockExclusive)
+            .unwrap();
+        let mut checkpoint =
+            |mode| checkpoint_with_busy(&tree, &guard, mode, &interrupt, &mut unexpected).unwrap();
+        assert_eq!(
+            checkpoint(CheckpointMode::Full),
+            CheckpointOutcome::Busy(None)
+        );
+        peer.shm_lock(CHECKPOINT, 1, ShmLock::UnlockExclusive)
+            .unwrap();
+        peer.shm_lock(WRITER, 1, ShmLock::LockExclusive).unwrap();
+        let before = checkpoint(CheckpointMode::Noop).frames().unwrap();
+        assert!(before.log > before.backfilled);
+        let passive = checkpoint(CheckpointMode::Passive).frames().unwrap();
+        assert_eq!(passive.log, passive.backfilled);
+        assert_eq!(
+            mutation::checkpoint(&tree, &guard, CheckpointMode::Full, &interrupt).unwrap(),
+            CheckpointOutcome::Busy(Some(passive))
+        );
+
+        let cache = Arc::clone(&tree.shared);
+        let mut busy = BusyHandler::new(Some(Box::new(move |count| {
+            assert!(cache.state.checked_out_here());
+            assert_eq!(
+                peer.shm_lock(CHECKPOINT, 1, ShmLock::LockExclusive)
+                    .unwrap_err()
+                    .code,
+                ResultCode::BUSY
+            );
+            if count == 1 {
+                peer.shm_lock(WRITER, 1, ShmLock::UnlockExclusive).unwrap();
+            }
+            assert!(count <= 1);
+            true
+        })));
+        assert_eq!(
+            checkpoint_with_busy(&tree, &guard, CheckpointMode::Full, &interrupt, &mut busy)
+                .unwrap(),
+            CheckpointOutcome::Complete(Some(passive))
+        );
+        assert_eq!(busy.count, 2);
+        drop(busy);
+        drop(guard);
+        close_tree(&mut locks, tree);
+    }
+
+    #[test]
     fn rejects_corrupt_count_and_unknown_read_format_without_retaining_the_read_lock() {
         if !isolated(
             "rejects_corrupt_count_and_unknown_read_format_without_retaining_the_read_lock",
@@ -2506,6 +2614,109 @@ mod tests {
         fn shm_unmap(&mut self, _: bool) -> DbResult<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn cache_flush_skips_pins_and_retries_only_the_spill_lock() {
+        if !isolated("cache_flush_skips_pins_and_retries_only_the_spill_lock") {
+            return;
+        }
+        let directory = TestDb::new();
+        let path = directory.0.join("test.db");
+        let contention = Contention::new(LockLevel::Exclusive, true);
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(
+            &mut locks,
+            contention.vfs(),
+            Some(&directory.name()),
+            0,
+            WRITE_FLAGS,
+        )
+        .unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        set_pager_flags(&tree, &guard, PAGER_CACHESPILL | PAGER_SYNCHRONOUS_NORMAL).unwrap();
+        begin(&mut tree, &guard, TransactionRequest::Write);
+        let root = mutation::create_table(&tree, &guard, BTREE_INTKEY).unwrap();
+        let pin = with_shared(&tree, &guard, |shared| shared.pager.get(root, 0)).unwrap();
+        let mut busy = BusyHandler::new(Some(Box::new(|_| panic!("dirty pages are pinned"))));
+        flush_cache(&tree, &guard, &mut busy).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        with_shared(&tree, &guard, |shared| {
+            shared.pager.unref_not_null(pin);
+            Ok(())
+        })
+        .unwrap();
+
+        for retry in [false, true] {
+            let cache = Arc::clone(&tree.shared);
+            let contention = contention.clone();
+            let mut busy = BusyHandler::new(Some(Box::new(move |count| {
+                assert_eq!(count, 0);
+                assert!(cache.state.checked_out_here());
+                assert!(contention.pending.load(AtomicOrdering::Relaxed));
+                if retry {
+                    contention.blocked.store(false, AtomicOrdering::Relaxed);
+                }
+                retry
+            })));
+            let result = flush_cache(&tree, &guard, &mut busy);
+            if retry {
+                result.unwrap();
+                assert_eq!(busy.count, 1);
+            } else {
+                assert_eq!(result.unwrap_err().code, ResultCode::BUSY);
+                assert_eq!(busy.count, -1);
+                assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+            }
+        }
+
+        let bytes = fs::read(&path).unwrap();
+        let size = page_size(&tree) as usize;
+        assert_eq!(bytes.len(), root as usize * size);
+        assert_eq!(&bytes[..16], &[0; 16]);
+        assert_eq!(
+            tree.read_view(&guard).unwrap().transaction,
+            TransactionState::Write
+        );
+        rollback(&mut tree, &guard, ResultCode::OK, false, false).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        drop(guard);
+        close_tree(&mut locks, tree);
+    }
+
+    #[test]
+    fn cache_shrink_evicts_unused_clean_pages_without_invalidating_pins() {
+        if !isolated("cache_shrink_evicts_unused_clean_pages_without_invalidating_pins") {
+            return;
+        }
+        let directory = TestDb::new();
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(&mut locks, vfs(), Some(&directory.name()), 0, WRITE_FLAGS).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        begin(&mut tree, &guard, TransactionRequest::Write);
+        let root = mutation::create_table(&tree, &guard, BTREE_INTKEY).unwrap();
+        commit_all(&mut tree, &guard);
+        begin(&mut tree, &guard, TransactionRequest::Read);
+        with_shared(&tree, &guard, |shared| {
+            let pin = shared.pager.get(root, 0)?;
+            shared.pager.unref_not_null(pin);
+            Ok(())
+        })
+        .unwrap();
+        let diagnostics = || mutation::pager_diagnostics(&tree, &guard).unwrap();
+        let before = diagnostics().memory_used;
+        shrink_cache(&tree, &guard).unwrap();
+        assert!(diagnostics().memory_used < before);
+        assert_eq!(
+            tree.read_view(&guard).unwrap().transaction,
+            TransactionState::Read
+        );
+        assert_eq!(
+            mutation::get_meta(&tree, &guard, SCHEMA_VERSION_SLOT).unwrap(),
+            0
+        );
+        drop(guard);
+        close_tree(&mut locks, tree);
     }
 
     #[test]

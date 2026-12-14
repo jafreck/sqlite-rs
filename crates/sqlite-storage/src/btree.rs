@@ -486,8 +486,11 @@ mod tests {
         owner.attach(gate).unwrap();
     }
 }
-pub mod cursor;
-pub mod page;
 pub mod balance;
+pub mod cursor;
 pub mod mutation;
+pub mod page;
 pub mod transaction;
+
+pub use mutation::checkpoint_with_busy;
+pub use transaction::{flush_cache, shrink_cache};

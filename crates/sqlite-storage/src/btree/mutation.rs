@@ -13,6 +13,7 @@ use super::page::{
     release_page_not_null, save_all_cursors, save_cursor_key, set_shared_cache_table_lock,
     with_page_diagnostics, zero_page, AllocationMode, IndexRecordOps,
 };
+use super::transaction::with_pager_busy;
 use super::{
     BtCursor, Btree, BtreePayload, CursorPosition, TransactionRequest, BTREE_APPEND,
     BTREE_AUXDELETE, BTREE_DATA_VERSION, BTREE_INCR_VACUUM, BTREE_INTKEY, BTREE_LARGEST_ROOT_PAGE,
@@ -28,8 +29,8 @@ use crate::btreeint::{
 };
 use crate::pager::{DbPage, JournalMode, Pgno, PAGER_GET_READONLY};
 use core::sqliteint::{
-    CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName, InterruptFlag, KeyInfo,
-    ResultCode, Schema, UnpackedRecord, Value,
+    BusyHandler, CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName, InterruptFlag,
+    KeyInfo, ResultCode, Schema, UnpackedRecord, Value,
 };
 use core::util::put_varint;
 use std::cmp::{Ordering, Reverse};
@@ -599,7 +600,31 @@ pub fn checkpoint(
     mode: CheckpointMode,
     interrupt: &InterruptFlag,
 ) -> DbResult<CheckpointOutcome> {
-    with_tree(tree, guard, |shared| {
+    checkpoint_inner(tree, guard, mode, interrupt, None)
+}
+
+/// Checkpoint with the connection's busy handler in Full, Restart or Truncate
+/// mode. Passive and Noop never invoke it, and checkpoint-lock contention
+/// is reported without retrying.
+pub fn checkpoint_with_busy(
+    tree: &Btree,
+    guard: &BtreeGuard<'_>,
+    mode: CheckpointMode,
+    interrupt: &InterruptFlag,
+    busy: &mut BusyHandler,
+) -> DbResult<CheckpointOutcome> {
+    let busy = (!matches!(mode, CheckpointMode::Passive | CheckpointMode::Noop)).then_some(busy);
+    checkpoint_inner(tree, guard, mode, interrupt, busy)
+}
+
+fn checkpoint_inner(
+    tree: &Btree,
+    guard: &BtreeGuard<'_>,
+    mode: CheckpointMode,
+    interrupt: &InterruptFlag,
+    busy: Option<&mut BusyHandler>,
+) -> DbResult<CheckpointOutcome> {
+    with_pager_busy(tree, guard, busy, |shared| {
         if shared.transaction != TransactionState::None {
             return Err(DbError::new(
                 ResultCode::LOCKED,
