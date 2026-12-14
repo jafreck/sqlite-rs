@@ -1,0 +1,659 @@
+//! Owned native connection and statement admission for API adapters.
+
+mod catalog;
+mod execution;
+mod extensions;
+#[cfg(test)]
+mod tests;
+
+use super::{
+    sqlite3_close, sqlite3_close_v2, sqlite3_db_mutex, sqlite3_errstr,
+    sqlite3_leave_mutex_and_close_zombie, sqlite3_open, sqlite3_open16, sqlite3_open_v2,
+    Connection, OpenOutcome,
+};
+use crate::legacy::{copy_bytes, out_of_memory, sqlite3_exec, ExecCallback, ExecHost};
+use crate::prepare::{self, PrepareError, Prepared};
+use catalog::Catalog;
+use core::mutex::MutexHandle;
+use core::printf::ErrorOffset;
+use core::sqliteint::{
+    BlobId, BlobMode, ConnectionFlags, DbError, DbResult, Encoding, OpenState, PrepareFlags,
+    ResultCode, SqlHost, StatementId, StepOutcome, Value, VariableNumber,
+};
+use core::util;
+use core::vdbemem::{Mem, ValueSettings};
+use execution::{NativeVm, TreeScope};
+use extensions::Lifecycle;
+use vm::vdbeapi::Statement;
+use vm::vdbeaux::part_01::PreparedCode;
+use vm::vdbeaux::part_02::StatementExpiration;
+use vm::vdbeint::ColumnNameSlot;
+use vm::Step;
+
+/// Open may return a sick (but closeable) handle alongside a non-OK code.
+pub struct RuntimeOpenOutcome {
+    pub code: ResultCode,
+    pub connection: Option<ConnectionRuntime>,
+}
+
+pub struct RuntimePrepared {
+    pub statement: Option<StatementId>,
+    /// Byte offset in the supplied SQL, including for the UTF-16 variants.
+    pub tail: usize,
+}
+
+struct StatementSlot {
+    id: StatementId,
+    statement: Option<Statement>,
+    sql_row: Option<Vec<Value>>,
+}
+
+/// One connection and its native statement continuations. Keep the handle
+/// alive while `close_v2` is pending, and dispose of it once `is_closed()` is true.
+///
+/// The native host currently handles ordinary SQL and B-tree statements.
+/// Registering built-in modules during open does not connect virtual tables.
+pub struct ConnectionRuntime {
+    db: Connection,
+    lifecycle: Lifecycle,
+    catalog: Catalog,
+    statements: Vec<StatementSlot>,
+    next_statement: u32,
+    column_bytes: Vec<u8>,
+    reprepare: Option<(StatementId, Vec<Mem<'static>>)>,
+    execution_depth: u32,
+    prepare_admission_error: Option<DbError>,
+}
+
+impl ConnectionRuntime {
+    fn open_with(run: impl FnOnce(&mut Lifecycle) -> OpenOutcome) -> RuntimeOpenOutcome {
+        let mut lifecycle = Lifecycle::default();
+        let outcome = run(&mut lifecycle);
+        RuntimeOpenOutcome {
+            code: outcome.code,
+            connection: outcome.connection.map(|db| Self {
+                db,
+                lifecycle,
+                catalog: Catalog::default(),
+                statements: Vec::new(),
+                next_statement: 0,
+                column_bytes: Vec::new(),
+                reprepare: None,
+                execution_depth: 0,
+                prepare_admission_error: None,
+            }),
+        }
+    }
+
+    pub fn open(filename: Option<&[u8]>) -> RuntimeOpenOutcome {
+        Self::open_with(|host| sqlite3_open(filename, host))
+    }
+
+    pub fn open_v2(filename: Option<&[u8]>, flags: u32, vfs: Option<&[u8]>) -> RuntimeOpenOutcome {
+        Self::open_with(|host| sqlite3_open_v2(filename, flags, vfs, host))
+    }
+
+    pub fn open16(filename: Option<&[u8]>) -> RuntimeOpenOutcome {
+        Self::open_with(|host| sqlite3_open16(filename, host))
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.db
+    }
+
+    /// Access connection configuration, diagnostics and registrations through
+    /// the existing engine APIs. Close the runtime using its own close methods.
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.db.view().open_state == OpenState::Closed
+    }
+
+    pub fn close(&mut self) -> ResultCode {
+        let code = sqlite3_close(Some(&mut self.db), &mut self.lifecycle);
+        self.clear_closed_catalog();
+        code
+    }
+
+    pub fn close_v2(&mut self) -> ResultCode {
+        let code = sqlite3_close_v2(Some(&mut self.db), &mut self.lifecycle);
+        self.clear_closed_catalog();
+        code
+    }
+
+    fn clear_closed_catalog(&mut self) {
+        if self.is_closed() {
+            self.catalog = Catalog::default();
+        }
+    }
+
+    fn close_zombie(&mut self) {
+        sqlite3_leave_mutex_and_close_zombie(&mut self.db, &mut self.lifecycle);
+        self.clear_closed_catalog();
+    }
+
+    pub fn prepare(
+        &mut self,
+        sql: Option<&[u8]>,
+        n_bytes: i32,
+    ) -> Result<RuntimePrepared, PrepareError> {
+        self.prepare_with(|host| prepare::sqlite3_prepare(host, sql, n_bytes))
+    }
+
+    pub fn prepare_v2(
+        &mut self,
+        sql: Option<&[u8]>,
+        n_bytes: i32,
+    ) -> Result<RuntimePrepared, PrepareError> {
+        self.prepare_v3(sql, n_bytes, 0)
+    }
+
+    pub fn prepare_v3(
+        &mut self,
+        sql: Option<&[u8]>,
+        n_bytes: i32,
+        flags: u32,
+    ) -> Result<RuntimePrepared, PrepareError> {
+        self.prepare_with(|host| prepare::sqlite3_prepare_v3(host, sql, n_bytes, flags))
+    }
+
+    pub fn prepare16(
+        &mut self,
+        sql: Option<&[u8]>,
+        n_bytes: i32,
+    ) -> Result<RuntimePrepared, PrepareError> {
+        self.prepare_with(|host| prepare::sqlite3_prepare16(host, sql, n_bytes))
+    }
+
+    pub fn prepare16_v3(
+        &mut self,
+        sql: Option<&[u8]>,
+        n_bytes: i32,
+        flags: u32,
+    ) -> Result<RuntimePrepared, PrepareError> {
+        self.prepare_with(|host| prepare::sqlite3_prepare16_v3(host, sql, n_bytes, flags))
+    }
+
+    pub fn prepare16_v2(
+        &mut self,
+        sql: Option<&[u8]>,
+        n_bytes: i32,
+    ) -> Result<RuntimePrepared, PrepareError> {
+        self.prepare16_v3(sql, n_bytes, 0)
+    }
+
+    fn prepare_with(
+        &mut self,
+        compile: impl FnOnce(&mut Self) -> prepare::PrepareResult,
+    ) -> Result<RuntimePrepared, PrepareError> {
+        self.admit(|host| {
+            let Prepared { code, tail } = compile(host)?;
+            let statement = code.map(|code| host.register_statement(code)).transpose();
+            match statement {
+                Ok(statement) => Ok(RuntimePrepared { statement, tail }),
+                Err(mut error) => {
+                    error.code = host.publish_result(Some(&error), None);
+                    Err(PrepareError {
+                        error,
+                        tail: Some(tail),
+                        error_offset: None,
+                    })
+                }
+            }
+        })
+    }
+
+    fn new_statement(&mut self, code: PreparedCode) -> DbResult<Statement> {
+        let next = self
+            .next_statement
+            .checked_add(1)
+            .ok_or_else(|| DbError::new(ResultCode::FULL, "statement ID space exhausted"))?;
+        self.db.statements.try_reserve(1)?;
+        let id = StatementId(self.next_statement);
+        let connection = self.db.id;
+        let admission = self.db.locks.admission_handle();
+        let scope = TreeScope::enter(&admission)?;
+        let metadata = code.metadata;
+        let ready = code.into_ready(&NativeVm::new(
+            self, scope, id, false, false, false, metadata,
+        ))?;
+        self.next_statement = next;
+        self.db.statements.push(StatementExpiration::Current);
+        Ok(Statement::new(id, connection, ready))
+    }
+
+    fn register_statement(&mut self, code: PreparedCode) -> DbResult<StatementId> {
+        self.statements.try_reserve(1)?;
+        let statement = self.new_statement(code)?;
+        let id = statement.id;
+        self.statements.push(StatementSlot {
+            id,
+            statement: Some(statement),
+            sql_row: None,
+        });
+        Ok(id)
+    }
+
+    pub fn statement(&self, id: StatementId) -> DbResult<&Statement> {
+        self.slot(id)
+            .and_then(|i| self.statements[i].statement.as_ref())
+            .ok_or_else(invalid_stmt)
+    }
+
+    /// Access a native statement with its scoped VM host. Return an owned
+    /// result; the continuation is not borrowed while a callback runs.
+    pub fn with_statement<T>(
+        &mut self,
+        id: StatementId,
+        run: impl FnOnce(&mut Statement, &mut dyn vm::vdbeapi::StatementHost) -> DbResult<T>,
+    ) -> DbResult<T> {
+        self.operate(id, |mut statement, host| {
+            let result = run(&mut statement, host);
+            (Some(statement), result)
+        })
+    }
+
+    fn slot(&self, id: StatementId) -> Option<usize> {
+        self.statements
+            .binary_search_by_key(&id.0, |slot| slot.id.0)
+            .ok()
+    }
+
+    fn operate<T>(
+        &mut self,
+        id: StatementId,
+        run: impl FnOnce(Statement, &mut NativeVm<'_, '_>) -> (Option<Statement>, DbResult<T>),
+    ) -> DbResult<T> {
+        self.admit(|host| {
+            let admission = host.db.locks.admission_handle();
+            let scope = TreeScope::enter(&admission)?;
+            let i = host.slot(id).ok_or_else(invalid_stmt)?;
+            let mut statement = host.statements[i]
+                .statement
+                .take()
+                .ok_or_else(invalid_stmt)?;
+            merge_expiration(&mut statement.expiration, host.db.statements[i]);
+            let program = statement.code.vm.program();
+            let (journal, reader, writer, metadata) = (
+                statement.code.uses_statement_journal,
+                program.is_reader(),
+                !program.read_only(),
+                statement.code.metadata,
+            );
+            let was_active = statement.code.vm.is_active();
+            host.db.statements[i] = StatementExpiration::Current;
+            let mut context = NativeVm::new(host, scope, id, journal, reader, writer, metadata);
+            context.was_active = was_active;
+            let (restored, result) = run(statement, &mut context);
+            drop(context);
+            let is_active = restored.as_ref().is_some_and(|s| s.code.vm.is_active());
+            if was_active != is_active {
+                if is_active {
+                    host.db.active_statements += 1;
+                    host.db.read_statements += u32::from(reader);
+                } else {
+                    host.db.active_statements -= 1;
+                    host.db.read_statements -= u32::from(reader);
+                }
+            }
+            let i = host.slot(id).expect("active continuation retains its slot");
+            if let Some(mut statement) = restored {
+                merge_expiration(&mut statement.expiration, host.db.statements[i]);
+                host.statements[i].statement = Some(statement);
+            } else {
+                host.statements.remove(i);
+                host.db.statements.remove(i);
+                host.close_zombie();
+            }
+            result
+        })
+        .inspect_err(|error| {
+            if error.code == ResultCode::MISUSE {
+                super::report(error);
+            }
+        })
+    }
+
+    pub fn step(&mut self, id: StatementId) -> DbResult<StepOutcome> {
+        let result = self.with_statement(id, |statement, host| match statement.step(host)? {
+            Step::Row(_) => Ok(StepOutcome::Row),
+            Step::Done => Ok(StepOutcome::Done),
+            Step::Busy(error) | Step::Reprepare(error) => Err(error),
+        });
+        self.clear_sql_row(id);
+        self.mask_result(result)
+    }
+
+    pub fn reset(&mut self, id: StatementId) -> DbResult<()> {
+        let result = self.with_statement(id, |statement, host| statement.reset(host));
+        self.clear_sql_row(id);
+        self.mask_result(result)
+    }
+
+    pub fn finalize(&mut self, id: StatementId) -> DbResult<()> {
+        let result = self.operate(id, |statement, host| (None, statement.finalize(host)));
+        self.mask_result(result)
+    }
+
+    fn clear_sql_row(&mut self, id: StatementId) {
+        if let Some(i) = self.slot(id) {
+            self.statements[i].sql_row = None;
+        }
+    }
+
+    fn mask_result<T>(&self, result: DbResult<T>) -> DbResult<T> {
+        result.map_err(|mut error| {
+            if !self.db.extended_results {
+                error.code = error.code.primary();
+            }
+            error
+        })
+    }
+
+    pub fn exec(
+        &mut self,
+        sql: Option<&[u8]>,
+        callback: Option<&mut ExecCallback<'_, Self>>,
+    ) -> DbResult<()> {
+        sqlite3_exec(self, sql, callback)
+    }
+
+    fn admit<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let admission = sqlite3_db_mutex(&self.db).cloned();
+        let _admission = admission.as_ref().map(MutexHandle::lock);
+        run(self)
+    }
+
+    fn publish_result(&mut self, error: Option<&DbError>, offset: Option<usize>) -> ResultCode {
+        let code = error.map_or(ResultCode::OK, |error| error.code);
+        if let Some(error) = error {
+            self.db.set_error(code, Some(error.message_bytes()));
+        } else {
+            util::error_clear(&mut self.db.error);
+        }
+        self.db.error.byte_offset = offset.map_or(ErrorOffset::Unknown, ErrorOffset::Located);
+        self.db.api_exit(code)
+    }
+
+    fn column_bytes(
+        &mut self,
+        id: StatementId,
+        column: usize,
+        blob: bool,
+    ) -> DbResult<Option<&[u8]>> {
+        let column = i32::try_from(column).map_err(|_| invalid_column())?;
+        let result = self.with_statement(id, |stmt, host| {
+            let bytes = if blob {
+                stmt.column_blob(host, column)?
+            } else {
+                stmt.column_text(host, column, Encoding::Utf8)?
+            };
+            bytes.map(copy_bytes).transpose()
+        });
+        match result {
+            Ok(Some(bytes)) => {
+                self.column_bytes = bytes;
+                Ok(Some(&self.column_bytes))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for ConnectionRuntime {
+    fn drop(&mut self) {
+        while let Some(slot) = self.statements.last() {
+            let id = slot.id;
+            if let Err(error) = self.finalize(id) {
+                super::report(&error);
+            }
+            if self.slot(id).is_some() {
+                break;
+            }
+        }
+        if matches!(self.db.view().open_state, OpenState::Open | OpenState::Sick) {
+            let code = self.close_v2();
+            if code != ResultCode::OK {
+                super::report(&DbError::new(code, sqlite3_errstr(code)));
+            }
+        }
+    }
+}
+
+fn invalid_stmt() -> DbError {
+    DbError::new(ResultCode::MISUSE, "invalid or active prepared statement")
+}
+
+fn merge_expiration(state: &mut StatementExpiration, incoming: StatementExpiration) {
+    if incoming == StatementExpiration::Immediate
+        || (*state == StatementExpiration::Current
+            && incoming == StatementExpiration::BeforeRestart)
+    {
+        *state = incoming;
+    }
+}
+
+fn invalid_column() -> DbError {
+    DbError::new(ResultCode::RANGE, "column index out of range")
+}
+
+fn unsupported(effect: &'static str) -> DbError {
+    DbError::new(ResultCode::ERROR, effect)
+}
+
+impl ExecHost for ConnectionRuntime {
+    fn with_exec<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.admit(run)
+    }
+
+    fn check_exec_connection(&self) -> DbResult<()> {
+        if self.db.view().open_state == OpenState::Open {
+            Ok(())
+        } else {
+            let error = DbError::new(ResultCode::MISUSE, "connection is not open");
+            super::report(&error);
+            Err(error)
+        }
+    }
+
+    fn clear_exec_error(&mut self) {
+        util::error_clear(&mut self.db.error);
+    }
+
+    fn exec_api_exit(&mut self, error: Option<DbError>) -> DbResult<()> {
+        let offset = match self.db.error.byte_offset {
+            ErrorOffset::Located(n) => Some(n),
+            _ => None,
+        };
+        let code = self.publish_result(error.as_ref(), offset);
+        if code == ResultCode::NOMEM {
+            Err(out_of_memory())
+        } else {
+            error.map_or(Ok(()), |mut error| {
+                error.code = code;
+                Err(error)
+            })
+        }
+    }
+
+    fn set_exec_code(&mut self, code: ResultCode) {
+        self.db.error.code = code;
+    }
+
+    fn prepare_exec(&mut self, sql: &[u8]) -> DbResult<(Option<StatementId>, usize)> {
+        // Legacy exec uses saved SQL so the VM can reprepare a stale program.
+        self.prepare_v2(Some(sql), -1)
+            .map(|p| (p.statement, p.tail))
+            .map_err(|error| error.error)
+    }
+
+    fn step_exec(&mut self, statement: StatementId) -> DbResult<StepOutcome> {
+        self.step(statement)
+    }
+
+    fn finish_exec(&mut self, statement: StatementId) -> DbResult<()> {
+        self.finalize(statement)
+    }
+
+    fn exec_column_count(&self, statement: StatementId) -> usize {
+        self.statement(statement)
+            .map_or(0, |stmt| stmt.column_count() as usize)
+    }
+
+    fn exec_column_name(&self, statement: StatementId, column: usize) -> DbResult<&[u8]> {
+        self.statement(statement)?
+            .column_name(
+                i32::try_from(column).map_err(|_| invalid_column())?,
+                ColumnNameSlot::Name,
+            )
+            .ok_or_else(invalid_column)
+    }
+
+    fn exec_column_text(
+        &mut self,
+        statement: StatementId,
+        column: usize,
+    ) -> DbResult<Option<&[u8]>> {
+        self.column_bytes(statement, column, false)
+    }
+
+    fn empty_result_callbacks(&self) -> bool {
+        self.db.flags.contains(ConnectionFlags::NULL_CALLBACK)
+    }
+}
+
+impl SqlHost for ConnectionRuntime {
+    fn prepare(&mut self, sql: &[u8], flags: PrepareFlags) -> DbResult<Option<StatementId>> {
+        self.prepare_v3(Some(sql), -1, flags.0)
+            .map(|p| p.statement)
+            .map_err(|e| e.error)
+    }
+
+    fn bind(
+        &mut self,
+        statement: StatementId,
+        parameter: VariableNumber,
+        value: &Value,
+    ) -> DbResult<()> {
+        let value = Mem::from_value(value.clone(), self.value_settings());
+        self.with_statement(statement, |stmt, host| {
+            stmt.bind_value(host, i32::from(parameter), &value)
+        })
+    }
+
+    fn step(&mut self, id: StatementId) -> DbResult<StepOutcome> {
+        let mut row = Vec::new();
+        let result = self.with_statement(id, |statement, host| match statement.step(host)? {
+            Step::Row(cells) => {
+                row.try_reserve_exact(cells.len())?;
+                for cell in cells {
+                    row.push(cell.callback_value().copy_cell()?.into_value()?);
+                }
+                Ok(StepOutcome::Row)
+            }
+            Step::Done => Ok(StepOutcome::Done),
+            Step::Busy(error) | Step::Reprepare(error) => Err(error),
+        });
+        if let Some(slot) = self.slot(id) {
+            self.statements[slot].sql_row = matches!(result, Ok(StepOutcome::Row)).then_some(row);
+        }
+        // The scoped SQL host keeps extended result codes for shadow-table SQL.
+        result
+    }
+
+    fn column(&self, id: StatementId, column: usize) -> DbResult<&Value> {
+        self.slot(id)
+            .and_then(|i| self.statements[i].sql_row.as_ref())
+            .and_then(|row| row.get(column))
+            .ok_or_else(invalid_column)
+    }
+
+    fn column_blob(&mut self, id: StatementId, column: usize) -> DbResult<Option<&[u8]>> {
+        self.column_bytes(id, column, true)
+    }
+
+    fn column_text(&mut self, id: StatementId, column: usize) -> DbResult<Option<&[u8]>> {
+        self.column_bytes(id, column, false)
+    }
+
+    fn reset(&mut self, id: StatementId) -> DbResult<()> {
+        let result = self.with_statement(id, |statement, host| statement.reset(host));
+        self.clear_sql_row(id);
+        result
+    }
+
+    fn clear_bindings(&mut self, id: StatementId) -> DbResult<()> {
+        self.with_statement(id, |stmt, _| stmt.clear_bindings())
+    }
+
+    fn finalize(&mut self, id: StatementId) -> DbResult<()> {
+        self.operate(id, |statement, host| (None, statement.finalize(host)))
+    }
+
+    fn changes(&self) -> i64 {
+        self.db.changes
+    }
+    fn last_insert_rowid(&self) -> i64 {
+        self.db.last_rowid
+    }
+    fn set_last_insert_rowid(&mut self, rowid: i64) {
+        self.db.last_rowid = rowid;
+    }
+
+    fn blob_open(&mut self, _: &[u8], _: &[u8], _: &[u8], _: i64, _: BlobMode) -> DbResult<BlobId> {
+        Err(unsupported(
+            "incremental BLOBs require the engine BLOB host",
+        ))
+    }
+    fn blob_reopen(&mut self, _: BlobId, _: i64) -> DbResult<()> {
+        Err(invalid_blob())
+    }
+    fn blob_size(&self, _: BlobId) -> DbResult<usize> {
+        Err(invalid_blob())
+    }
+    fn blob_read(&mut self, _: BlobId, _: usize, _: &mut [u8]) -> DbResult<()> {
+        Err(invalid_blob())
+    }
+    fn blob_write(&mut self, _: BlobId, _: usize, _: &[u8]) -> DbResult<()> {
+        Err(invalid_blob())
+    }
+    fn blob_close(&mut self, _: BlobId) -> DbResult<()> {
+        Err(invalid_blob())
+    }
+}
+
+fn invalid_blob() -> DbError {
+    DbError::new(ResultCode::MISUSE, "invalid incremental BLOB handle")
+}
+
+impl ConnectionRuntime {
+    fn value_settings(&self) -> ValueSettings {
+        ValueSettings {
+            length_limit: self.db.limits[0] as usize,
+            ..ValueSettings::default()
+        }
+    }
+
+    fn reprepare_statement(
+        &mut self,
+        id: StatementId,
+        input: vm::vdbeaux::part_02::ReprepareInput<'_>,
+        bindings: &[Mem<'static>],
+        explain: Option<vm::vdbeint::ExplainMode>,
+    ) -> DbResult<PreparedCode> {
+        let mut retained = Vec::new();
+        retained.try_reserve_exact(bindings.len())?;
+        for binding in bindings {
+            let mut cell = Mem::default();
+            cell.copy_from(binding)?;
+            retained.push(cell);
+        }
+        let prior = self.reprepare.replace((id, retained));
+        let result = prepare::sqlite3_reprepare(self, id, input, explain);
+        self.reprepare = prior;
+        result
+    }
+}

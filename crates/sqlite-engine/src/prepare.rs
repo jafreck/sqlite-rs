@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use compiler::build::SchemaLoadRow;
@@ -751,10 +752,11 @@ pub fn sqlite3_init_callback(
     Ok(())
 }
 
-fn scan_schema(
+pub(crate) fn scan_schema(
     host: &mut impl SchemaLoadHost,
     data: &mut InitData,
     read_only: bool,
+    filter: Option<&[u8]>,
 ) -> DbResult<()> {
     let view = host.connection();
     let name = view.databases.get(data.db.index()).ok_or_else(|| {
@@ -764,16 +766,20 @@ fn scan_schema(
         )
     })?;
     let name = quote_sql(&name.schema_name, b'"')?;
+    let restricted = match (read_only, filter) {
+        (true, Some(filter)) => {
+            Cow::Owned(join_sql(&[b" WHERE type<>'trigger' AND (", filter, b")"])?)
+        }
+        (true, None) => Cow::Borrowed(b" WHERE type<>'trigger'".as_slice()),
+        (false, Some(filter)) => Cow::Owned(join_sql(&[b" WHERE ", filter])?),
+        (false, None) => Cow::Borrowed(b"".as_slice()),
+    };
     let sql = join_sql(&[
         b"SELECT*FROM",
         &name,
         b".",
         schema_table(data.db),
-        if read_only {
-            b" WHERE type<>'trigger'"
-        } else {
-            b""
-        },
+        &restricted,
         b" ORDER BY rowid",
     ])?;
     let mut callback_error = None;
@@ -864,7 +870,7 @@ fn initialize_file(host: &mut impl SchemaLoadHost, data: &mut InitData) -> DbRes
         host.set_legacy_file_format(false);
     }
     data.max_page = file.last_page;
-    let scanned = scan_schema(host, data, file.read_only);
+    let scanned = scan_schema(host, data, file.read_only, None);
     // SQLite ignores statistics load errors other than OOM.
     let analysis_oom = scanned.is_ok()
         && host

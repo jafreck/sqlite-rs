@@ -11,8 +11,8 @@ use core::global::SQLITE3_STR_BINARY;
 use core::malloc::DbMemory;
 use core::printf::{sqlite3_vmprintf_for_connection, PrintfArg, PrintfContext};
 use core::sqliteint::{
-    CollSeq, CollationLookup, CollationLookupMode, CollationRegistry, DbError, DbFlags, DbResult,
-    Encoding, FuncDef, FuncDefHash, FunctionRegistry, FunctionResolution, InterruptFlag, Parse,
+    CollSeq, CollationComparator, CollationLookup, CollationLookupMode, CollationRegistry, DbError,
+    DbFlags, DbResult, Encoding, FuncDef, FuncDefHash, FunctionRegistry, FunctionResolution, InterruptFlag, Parse,
     ResolvedCollation, ResultCode, Schema, SchemaFlags, SchemaLoadState, TriggerId,
     SQLITE_FUNC_BUILTIN,
 };
@@ -83,12 +83,52 @@ impl CollationContext<'_> {
 #[derive(Default)]
 pub struct ConnectionCollations {
     registry: CollationRegistry,
+    comparators: Vec<OwnedCollation>,
     pub needed: Arc<CollationNeeded>,
     encoding: Encoding,
     default_slot: Option<Encoding>,
 }
 
+#[derive(Clone)]
+pub(crate) struct OwnedCollation {
+    name: Arc<[u8]>,
+    encoding: Encoding,
+    aligned: bool,
+    compare: Arc<CollationComparator>,
+}
+
+impl OwnedCollation {
+    pub(crate) fn resolve(&self) -> ResolvedCollation<'_> {
+        ResolvedCollation {
+            name: &self.name,
+            encoding: self.encoding,
+            aligned: self.aligned,
+            compare: self.compare.as_ref(),
+        }
+    }
+
+    pub(crate) fn lookup<'a>(
+        collations: &'a [Self],
+        name: &[u8],
+        encoding: Encoding,
+    ) -> DbResult<ResolvedCollation<'a>> {
+        [encoding, Encoding::Utf16Be, Encoding::Utf16Le, Encoding::Utf8]
+            .into_iter()
+            .find_map(|encoding| {
+                collations.iter().find(|sequence| {
+                    sequence.encoding == encoding && sequence.name.eq_ignore_ascii_case(name)
+                })
+            })
+            .map(Self::resolve)
+            .ok_or_else(|| DbError::new(ResultCode::ERROR_MISSING_COLLSEQ, "no such collation sequence"))
+    }
+}
+
 impl ConnectionCollations {
+    pub(crate) fn comparators(&self) -> &[OwnedCollation] {
+        &self.comparators
+    }
+
     pub const fn encoding(&self) -> Encoding {
         self.encoding
     }
@@ -146,7 +186,7 @@ impl ConnectionCollations {
     pub fn sqlite3_create_collation(
         &mut self,
         context: &mut CollationContext<'_>,
-        sequence: CollSeq,
+        mut sequence: CollSeq,
     ) -> DbResult<()> {
         let existing = self.registry.find_coll_seq(
             sequence.encoding,
@@ -169,9 +209,47 @@ impl ConnectionCollations {
         } else if matches!(existing, CollationLookup::Absent) && context.memory.malloc_failed() {
             return Err(no_memory());
         }
+        let old = self.comparators.iter().position(|collation| {
+            collation.encoding == sequence.encoding
+                && collation.name.eq_ignore_ascii_case(&sequence.name)
+        });
+        let owned = if let Some(compare) = sequence.compare.take() {
+            if old.is_none() {
+                self.comparators
+                    .try_reserve(1)
+                    .map_err(DbError::from)
+                    .inspect_err(|error| note_oom(context.memory, error))?;
+            }
+            let compare: Arc<CollationComparator> = Arc::from(compare);
+            let call = Arc::clone(&compare);
+            sequence.compare = Some(Box::new(move |left, right| call(left, right)));
+            Some(OwnedCollation {
+                name: if let Some(i) = old {
+                    Arc::clone(&self.comparators[i].name)
+                } else {
+                    Arc::from(
+                        copy_bytes(&sequence.name)
+                            .inspect_err(|error| note_oom(context.memory, error))?,
+                    )
+                },
+                encoding: sequence.encoding,
+                aligned: sequence.aligned,
+                compare,
+            })
+        } else {
+            None
+        };
         self.registry
             .register(sequence)
             .inspect_err(|error| note_oom(context.memory, error))?;
+        match (old, owned) {
+            (Some(i), Some(sequence)) => self.comparators[i] = sequence,
+            (Some(i), None) => {
+                self.comparators.swap_remove(i);
+            }
+            (None, Some(sequence)) => self.comparators.push(sequence),
+            (None, None) => {}
+        }
         error(context.error, ResultCode::OK, || 0);
         Ok(())
     }

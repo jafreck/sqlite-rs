@@ -7,6 +7,10 @@
 mod backup;
 pub use backup::ConnectionBackup;
 
+#[path = "../runtime/mod.rs"]
+mod runtime;
+pub use runtime::{ConnectionRuntime, RuntimeOpenOutcome, RuntimePrepared};
+
 use super::part_02::{copy_bytes, ClientData, DatabaseLookup, FileControlHost};
 use crate::callback::{
     close_btree_with_schema, new_temp_schema, sqlite3_schema_clear, sqlite3_schema_get,

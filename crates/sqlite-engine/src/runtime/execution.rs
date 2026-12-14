@@ -1,0 +1,1024 @@
+use super::{copy_bytes, unsupported, ConnectionRuntime};
+use crate::callback::{ConnectionCollations, OwnedCollation};
+use crate::main::part_01::{report, run_wal_hook, sqlite3_rollback_all};
+use crate::prepare::{PrepareHost, SchemaLoadHost};
+use compiler::CompileHost;
+use core::malloc::ConnectionMemory;
+use core::sqliteint::*;
+use core::vdbemem::{FunctionHost, Mem};
+use std::cmp::Ordering;
+use std::num::{NonZeroU16, NonZeroU32};
+use std::sync::Arc;
+use storage::btmutex::{BtreeAdmission, BtreeGuard};
+use storage::btree::{mutation, transaction, BtCursor, Btree, TransactionRequest};
+use vm::exec::sorter_index_schema::{
+    DdlActivity, DeferredForeignKeys, IndexAccess, IndexFallback, IndexRecords, IndexSourceRun,
+    IntegrityAccess, SchemaObject, SorterIndexSchemaHost, SqlExecOptions,
+};
+use vm::exec::transaction_cursor::{
+    AdmittedTree, AutocommitChange, ChangeSite, PreUpdateInput, PreUpdateRecord,
+    TransactionCursorServices, TransactionState,
+};
+use vm::vdbe::VmFinalizationHost;
+use vm::vdbe::{
+    BtreeSource, FinalizationRun, FunctionServices, HaltContext, HaltOutcome, LockedRun,
+    ProgressHook, Trace, TransactionCursorHost, TriggerCounters, VirtualCursorId,
+    VirtualTransaction, VmHost, VmSite,
+};
+use vm::vdbeapi::StatementHost;
+use vm::vdbeaux::part_01::PreparedCode;
+use vm::vdbeaux::part_02::{
+    compare_collated_text, ReprepareInput, StatementExpiration, StatementMetadata,
+};
+use vm::vdbeint::{ExplainMode, IndexSorterCursor, SorterHost};
+use vm::P4;
+
+pub(super) struct NativeVm<'a, 'guard> {
+    runtime: &'a mut ConnectionRuntime,
+    scope: TreeScope<'guard>,
+    id: StatementId,
+    journal: bool,
+    reader: bool,
+    writer: bool,
+    metadata: StatementMetadata,
+    pub(super) was_active: bool,
+    entering: bool,
+    transaction: Option<TransactionState>,
+    auto_commit: Option<AutocommitChange>,
+    fk: DeferredForeignKeys,
+    clock: Option<Box<dyn FnMut() -> Option<i64>>>,
+    progress: Option<(NonZeroU32, Box<dyn FnMut() -> bool>)>,
+    journal_deferred: Option<(i64, i64)>,
+}
+
+pub(super) struct TreeScope<'a> {
+    admission: &'a BtreeAdmission,
+    guard: Option<BtreeGuard<'a>>,
+}
+
+impl<'a> TreeScope<'a> {
+    pub(super) fn enter(admission: &'a BtreeAdmission) -> DbResult<Self> {
+        Ok(Self {
+            admission,
+            guard: Some(admission.enter_all()?),
+        })
+    }
+
+    fn guard(&self) -> &BtreeGuard<'a> {
+        self.guard
+            .as_ref()
+            .expect("B-tree operations require native VM admission")
+    }
+}
+
+impl<'a, 'guard> NativeVm<'a, 'guard> {
+    pub(super) fn new(
+        runtime: &'a mut ConnectionRuntime,
+        scope: TreeScope<'guard>,
+        id: StatementId,
+        journal: bool,
+        reader: bool,
+        writer: bool,
+        metadata: StatementMetadata,
+    ) -> Self {
+        let clock = runtime.db.vfs.clone().map(|vfs| {
+            Box::new(move || vfs::os::os_current_time_int64(vfs.as_ref()).ok())
+                as Box<dyn FnMut() -> _>
+        });
+        let progress = runtime
+            .db
+            .hooks
+            .progress_interrupt
+            .as_ref()
+            .and_then(|(n, callback)| {
+                let callback = Arc::clone(callback);
+                Some((
+                    NonZeroU32::new(*n)?,
+                    Box::new(move || callback()) as Box<dyn FnMut() -> bool>,
+                ))
+            });
+        let fk = DeferredForeignKeys {
+            defer_immediate: runtime
+                .db
+                .flags
+                .contains(ConnectionFlags::DEFER_FOREIGN_KEYS),
+            deferred: runtime.db.deferred_constraints,
+            deferred_immediate: runtime.db.deferred_immediate_constraints,
+        };
+        Self {
+            runtime,
+            scope,
+            id,
+            journal,
+            reader,
+            writer,
+            metadata,
+            was_active: false,
+            entering: false,
+            transaction: None,
+            auto_commit: None,
+            fk,
+            clock,
+            progress,
+            journal_deferred: None,
+        }
+    }
+
+    fn sync_transaction(&mut self) {
+        let db = &mut self.runtime.db;
+        if let Some(state) = self.transaction.take() {
+            db.auto_commit = state.autocommit;
+            db.transaction_savepoint = state.transaction_savepoint;
+            db.savepoints = state.savepoints;
+            db.statement_savepoints = state.statements;
+            db.deferred_constraints = state.deferred.0;
+            db.deferred_immediate_constraints = state.deferred.1;
+            if state.schema_changed {
+                db.db_flags.insert(DbFlags::SCHEMA_CHANGE);
+            }
+        }
+    }
+
+    fn other_reader(&self) -> bool {
+        self.runtime.db.read_statements
+            > u32::from(self.reader && (self.was_active || self.entering))
+    }
+
+    fn close_journal(&mut self, token: NonZeroU32, rollback: bool) -> DbResult<()> {
+        self.sync_transaction();
+        let db = &mut self.runtime.db;
+        let index = i32::try_from(token.get() - 1)
+            .map_err(|_| unsupported("invalid statement savepoint"))?;
+        let mut result = Ok(());
+        for tree in db.trees.iter().flatten() {
+            if rollback {
+                let status =
+                    transaction::savepoint(tree, self.scope.guard(), SavepointOp::Rollback, index);
+                result = result.and(status);
+            }
+            let status =
+                transaction::savepoint(tree, self.scope.guard(), SavepointOp::Release, index);
+            result = result.and(status);
+        }
+        db.statement_savepoints = db.statement_savepoints.saturating_sub(1);
+        if let Some((deferred, immediate)) = self.journal_deferred.take().filter(|_| rollback) {
+            db.deferred_constraints = deferred;
+            db.deferred_immediate_constraints = immediate;
+        }
+        result
+    }
+
+    fn commit(&mut self, keep_read: bool) -> DbResult<()> {
+        let db = &mut self.runtime.db;
+        let has_write = db.trees.iter().flatten().any(|tree| {
+            mutation::transaction_state(Some(tree)) == storage::btree::TransactionState::Write
+        });
+        if has_write
+            && db
+                .hooks
+                .commit_veto
+                .as_ref()
+                .is_some_and(|callback| callback())
+        {
+            return Err(DbError::new(
+                ResultCode(ResultCode::CONSTRAINT.0 | (2 << 8)),
+                "constraint failed",
+            ));
+        }
+        let mut options = transaction::CommitOptions {
+            busy: Some(&mut db.busy),
+            keep_read,
+            ..Default::default()
+        };
+        for tree in db.trees.iter_mut().flatten() {
+            if mutation::transaction_state(Some(tree)) == storage::btree::TransactionState::Write {
+                transaction::commit_phase_one(tree, self.scope.guard(), None, &mut options)?;
+            }
+        }
+        for tree in db.trees.iter_mut().flatten() {
+            if mutation::transaction_state(Some(tree)) != storage::btree::TransactionState::None {
+                transaction::commit_phase_two(tree, self.scope.guard(), false, keep_read)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback(&mut self, code: ResultCode) {
+        self.sync_transaction();
+        let runtime = &mut *self.runtime;
+        let changed = runtime.db.db_flags.contains(DbFlags::SCHEMA_CHANGE);
+        sqlite3_rollback_all(&mut runtime.db, code, &mut runtime.lifecycle);
+        if changed {
+            if let Err(error) = runtime.reset_schema(None) {
+                report(&error);
+            }
+        }
+    }
+}
+
+impl Drop for NativeVm<'_, '_> {
+    fn drop(&mut self) {
+        self.sync_transaction();
+    }
+}
+
+impl VmHost for NativeVm<'_, '_> {
+    fn interrupt_flag(&self) -> &InterruptFlag {
+        &self.runtime.db.interrupt
+    }
+    fn connection_memory(&self) -> Option<ConnectionMemory> {
+        Some(self.runtime.db.memory.memory())
+    }
+    fn capture_system_error(&mut self, code: ResultCode) {
+        self.runtime.system_error(code);
+    }
+    fn make_cell(&self) -> Mem<'static> {
+        Mem::with_connection_encoding(self.runtime.value_settings(), self.register_encoding())
+            .with_memory(self.runtime.db.memory.memory())
+    }
+    fn register_encoding(&self) -> Encoding {
+        self.runtime.db.collations.encoding()
+    }
+    fn strict_table(&self, id: TableId) -> DbResult<&Table> {
+        self.runtime.table(id)
+    }
+    fn resolve_collation(
+        &mut self,
+        name: &[u8],
+        encoding: Encoding,
+    ) -> DbResult<ResolvedCollation<'_>> {
+        let (registry, mut context) = self.runtime.collation_context();
+        registry.sqlite3_get_coll_seq(&mut Parse::default(), &mut context, encoding, name)
+    }
+    fn reset_busy_count(&mut self) {
+        self.runtime.db.busy.count = 0;
+    }
+    fn progress_hook(&mut self) -> Option<ProgressHook<'_>> {
+        let (n, callback) = self.progress.as_mut()?;
+        Some((*n, callback.as_mut()))
+    }
+    fn with_btree_locks(&mut self, _: DbMask, run: &mut LockedRun<'_>) -> DbResult<()> {
+        run(self);
+        Ok(())
+    }
+    fn transaction_cursor_host(&mut self) -> DbResult<&mut dyn TransactionCursorHost> {
+        Ok(self)
+    }
+    fn sorter_index_schema_host(&mut self) -> DbResult<&mut dyn SorterIndexSchemaHost> {
+        Ok(self)
+    }
+    fn sorter_host(&mut self) -> DbResult<&mut dyn SorterHost> {
+        Ok(self)
+    }
+
+    fn btree(&mut self, source: BtreeSource) -> DbResult<(&mut Btree, &BtreeGuard<'_>)> {
+        let BtreeSource::Database(db) = source else {
+            return Err(unsupported("transient B-tree not installed"));
+        };
+        let tree = self
+            .runtime
+            .db
+            .tree_mut(db)
+            .ok_or_else(|| unsupported("database has no B-tree"))?;
+        Ok((tree, self.scope.guard()))
+    }
+    fn btree_with_busy(
+        &mut self,
+        source: BtreeSource,
+    ) -> DbResult<(&mut Btree, &BtreeGuard<'_>, Option<&mut BusyHandler>)> {
+        let BtreeSource::Database(db) = source else {
+            return Err(unsupported("transient B-tree not installed"));
+        };
+        let conn = &mut self.runtime.db;
+        let tree = conn
+            .trees
+            .get_mut(db.index())
+            .and_then(Option::as_mut)
+            .ok_or_else(|| unsupported("database has no B-tree"))?;
+        Ok((tree, self.scope.guard(), Some(&mut conn.busy)))
+    }
+
+    fn close_btree_cursor(&mut self, source: BtreeSource, cursor: BtCursor) -> DbResult<()> {
+        let (tree, guard) = self.btree(source)?;
+        storage::btree::cursor::close_cursor(tree, guard, cursor).map(drop)
+    }
+
+    fn read_uncommitted(&self) -> bool {
+        self.runtime
+            .db
+            .flags
+            .contains(ConnectionFlags::READ_UNCOMMITTED)
+    }
+
+    fn expire_statements(&mut self, current_only: bool, deferred: bool) -> DbResult<()> {
+        let i = self.runtime.slot(self.id);
+        let statements = &mut self.runtime.db.statements;
+        if current_only {
+            let i = i.ok_or_else(super::invalid_stmt)?;
+            StatementExpiration::expire_all(&mut statements[i..=i], deferred);
+        } else {
+            StatementExpiration::expire_all(statements, deferred);
+        }
+        Ok(())
+    }
+
+    fn trigger_counters(&self) -> TriggerCounters {
+        TriggerCounters {
+            last_rowid: self.runtime.db.last_rowid,
+            changes: self.runtime.db.changes,
+        }
+    }
+    fn publish_trigger_changes(&mut self, changes: i64) {
+        self.runtime.db.changes = changes;
+        self.runtime.db.total_changes = self.runtime.db.total_changes.wrapping_add(changes);
+    }
+    fn restore_trigger_counters(&mut self, counters: TriggerCounters) {
+        self.runtime.db.last_rowid = counters.last_rowid;
+        self.runtime.db.changes = counters.changes;
+    }
+
+    fn finish_statement(&mut self, halt: HaltContext<'_>) -> HaltOutcome {
+        self.sync_transaction();
+        let autocommit_change = self.auto_commit.take();
+        let rollback = halt.error.is_some() && halt.action != ConflictAction::Fail;
+        let keep_read = self.other_reader();
+        let schema_load = self.runtime.db.schema_load.busy != SchemaLoadState::Idle;
+        let result = if halt.error.is_some() && halt.action == ConflictAction::Rollback {
+            self.rollback(ResultCode::ABORT);
+            self.runtime.db.auto_commit = true;
+            Ok(())
+        } else if self.runtime.db.auto_commit
+            && !schema_load
+            && (!keep_read || self.writer || autocommit_change.is_some())
+        {
+            if rollback {
+                self.rollback(ResultCode::OK);
+                Ok(())
+            } else {
+                match self.commit(keep_read) {
+                    Err(error) if error.code == ResultCode::BUSY && halt.program.read_only() => {
+                        if autocommit_change.is_some() {
+                            self.runtime.db.auto_commit = false;
+                        }
+                        return HaltOutcome::Retry(error);
+                    }
+                    Err(error) => {
+                        self.rollback(ResultCode::OK);
+                        Err(error)
+                    }
+                    Ok(()) => {
+                        self.runtime.db.db_flags.remove(DbFlags::SCHEMA_CHANGE);
+                        Ok(())
+                    }
+                }
+            }
+        } else {
+            Ok(())
+        };
+        let journal = halt
+            .statement_journal
+            .map_or(Ok(()), |token| self.close_journal(token, rollback));
+        if let Some(change) = autocommit_change {
+            change.finish(
+                self.transaction_state(),
+                &HaltOutcome::Complete,
+                halt.error.is_some() || result.is_err(),
+            );
+            self.sync_transaction();
+        }
+        if let Some(changes) = self
+            .metadata
+            .changes_to_publish(&halt, rollback || result.is_err() || journal.is_err())
+        {
+            self.publish_trigger_changes(changes);
+        }
+        match (result, journal) {
+            (Err(error), _) => HaltOutcome::ReplaceError(error),
+            (Ok(()), Err(error)) => HaltOutcome::CleanupError(error),
+            (Ok(()), Ok(())) => HaltOutcome::Complete,
+        }
+    }
+    fn release_statement_journal(&mut self, token: NonZeroU32) -> DbResult<()> {
+        self.close_journal(token, false)
+    }
+
+    fn schema(&self, db: DbId) -> DbResult<&Schema> {
+        CompileHost::schema(self.runtime, db).map(|s| s.schema)
+    }
+    fn reset_schema(&mut self, db: DbId) -> DbResult<()> {
+        self.runtime.reset_schema(Some(db))
+    }
+    fn nested_sql(&mut self, _: DbId, sql: &[u8]) -> DbResult<()> {
+        self.runtime.exec(Some(sql), None)
+    }
+
+    fn function_services(
+        &mut self,
+        collation: Option<(&[u8], Encoding)>,
+    ) -> DbResult<FunctionServices<'_>> {
+        let db = &mut self.runtime.db;
+        let clock = self
+            .clock
+            .as_deref_mut()
+            .map(|clock| clock as &mut dyn FnMut() -> Option<i64>);
+        if let Some((name, encoding)) = collation {
+            let CollationContextParts {
+                registry,
+                mut context,
+            } = CollationContextParts::new(db);
+            let resolved = registry.sqlite3_get_coll_seq(
+                &mut Parse::default(),
+                &mut context,
+                encoding,
+                name,
+            )?;
+            return Ok((Some(resolved), None, clock));
+        }
+        Ok((None, Some(db as &mut dyn FunctionHost), clock))
+    }
+
+    fn virtual_transaction(&mut self, effect: VirtualTransaction) -> DbResult<()> {
+        if matches!(effect, VirtualTransaction::Begin(Some(_))) {
+            return Err(unsupported("virtual-table instance is not installed"));
+        }
+        // No instances have joined a virtual-table transaction.
+        Ok(())
+    }
+
+    fn trace(&mut self, trace: Trace<'_>) {
+        let db = &self.runtime.db;
+        let event = match trace {
+            Trace::Statement(text) => TraceEvent::Statement { id: self.id, text },
+            Trace::Row(_) => TraceEvent::Row(self.id),
+        };
+        db.emit_trace(event, None);
+    }
+    fn report_abort(&mut self, _: VmSite, error: &DbError) {
+        report(error);
+    }
+}
+
+struct CollationContextParts<'a> {
+    registry: &'a mut crate::callback::ConnectionCollations,
+    context: crate::callback::CollationContext<'a>,
+}
+
+impl<'a> CollationContextParts<'a> {
+    fn new(db: &'a mut super::Connection) -> Self {
+        Self {
+            registry: &mut db.collations,
+            context: crate::callback::CollationContext {
+                memory: &db.memory,
+                error: &mut db.error,
+                suppress_errors: false,
+                max_length: db.limits[0] as u32,
+                active_statements: db.active_statements != 0,
+                statements: &mut db.statements,
+            },
+        }
+    }
+}
+
+impl VmFinalizationHost for NativeVm<'_, '_> {
+    fn with_finalization_locks(&mut self, _: DbMask, run: &mut FinalizationRun<'_>) {
+        run(self);
+    }
+    fn dispose_virtual_cursor(&mut self, _: VirtualCursorId) {
+        report(&unsupported(
+            "cannot dispose of an unregistered virtual cursor",
+        ));
+    }
+    fn discard_statement(&mut self, halt: HaltContext<'_>) -> DbResult<()> {
+        if let Some(token) = halt.statement_journal {
+            self.close_journal(token, true)
+        } else if self.runtime.db.auto_commit && !self.other_reader() {
+            self.rollback(ResultCode::ABORT);
+            Ok(())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl StatementHost for NativeVm<'_, '_> {
+    fn set_api_result(&mut self, code: ResultCode, error: Option<&DbError>) {
+        if error.is_some() || code == ResultCode::OK {
+            self.runtime.publish_result(error, None);
+        } else {
+            self.runtime.db.set_error(code, None);
+            self.runtime.db.api_exit(code);
+        }
+    }
+    fn set_api_code(&mut self, code: ResultCode) {
+        self.runtime.db.error.code = code;
+    }
+    fn trigger_eqp(&self) -> bool {
+        self.runtime.db.flags.contains(ConnectionFlags::TRIGGER_EQP)
+    }
+    fn log_misuse(&mut self, error: &DbError, _: Option<&[u8]>) {
+        report(error);
+    }
+    fn active_statement_count(&self) -> usize {
+        self.runtime.db.active_statements as usize
+    }
+    fn enter_execution(&mut self) {
+        self.entering = true;
+        self.runtime.execution_depth += 1;
+        let db = &mut self.runtime.db;
+        db.memory.set_vm_depth(self.runtime.execution_depth);
+        if !self.was_active {
+            db.active_statements += 1;
+            db.read_statements += u32::from(self.reader);
+        }
+    }
+    fn leave_execution(&mut self) {
+        self.sync_transaction();
+        self.entering = false;
+        self.runtime.execution_depth -= 1;
+        let db = &mut self.runtime.db;
+        db.memory.set_vm_depth(self.runtime.execution_depth);
+        if !self.was_active {
+            db.active_statements -= 1;
+            db.read_statements -= u32::from(self.reader);
+        }
+    }
+    fn profile_enabled(&self) -> bool {
+        self.runtime.db.trace_mask & (super::super::TRACE_PROFILE | SQLITE_TRACE_XPROFILE) != 0
+    }
+    fn profile_clock(&mut self) -> Option<i64> {
+        self.clock.as_mut().and_then(|clock| clock())
+    }
+    fn legacy_profile(&mut self, sql: &[u8], elapsed_ns: i64) {
+        if let Some(callback) = self.runtime.db.profile.clone() {
+            callback(sql, elapsed_ns as u64);
+        }
+    }
+    fn trace_profile(&mut self, id: StatementId, elapsed_ns: i64) {
+        self.runtime.db.emit_trace(
+            TraceEvent::Profile {
+                id,
+                elapsed_ns: elapsed_ns as u64,
+            },
+            None,
+        );
+    }
+    fn autocommit(&self) -> bool {
+        self.runtime.db.auto_commit
+    }
+    fn wal_database_count(&self) -> usize {
+        self.runtime.db.databases.len()
+    }
+    fn take_wal_frames(&mut self, index: usize) -> u32 {
+        let Some(tree) = self.runtime.db.trees.get(index).and_then(Option::as_ref) else {
+            return 0;
+        };
+        transaction::take_wal_hook_frames(tree, self.scope.guard()).unwrap_or_else(|error| {
+            report(&error);
+            0
+        })
+    }
+    fn wal_callback(&mut self, index: usize, frames: u32) -> DbResult<()> {
+        let name = copy_bytes(&self.runtime.db.databases[index].schema_name)?;
+        drop(self.scope.guard.take());
+        let result = run_wal_hook(&mut self.runtime.db, &name, frames as i32);
+        // Connection admission is still held, so another thread cannot own
+        // this B-tree registry while the callback is running.
+        self.scope.guard = Some(
+            self.scope
+                .admission
+                .enter_all()
+                .expect("connection remains admitted after the WAL callback"),
+        );
+        result
+    }
+    fn reprepare(
+        &mut self,
+        input: ReprepareInput<'_>,
+        bindings: &[Mem<'static>],
+        explain: Option<ExplainMode>,
+    ) -> DbResult<PreparedCode> {
+        let compiled = self
+            .runtime
+            .reprepare_statement(self.id, input, bindings, explain)?;
+        if let Some(i) = self.runtime.slot(self.id) {
+            self.runtime.db.statements[i] = StatementExpiration::Current;
+        }
+        self.metadata = compiled.metadata;
+        self.journal = compiled.uses_statement_journal;
+        Ok(compiled)
+    }
+    fn display_p4(&mut self, operand: &P4) -> DbResult<Option<Vec<u8>>> {
+        match operand {
+            P4::Table(table) => copy_bytes(&self.runtime.table(*table)?.name).map(Some),
+            P4::Index(index) => copy_bytes(&self.runtime.index(*index)?.name).map(Some),
+            _ => Ok(None),
+        }
+    }
+    fn column_malloc_failure(&mut self) {
+        self.runtime.db.memory.memory().oom_fault();
+        self.runtime.db.api_exit(ResultCode::NOMEM);
+    }
+}
+
+impl TransactionCursorHost for NativeVm<'_, '_> {
+    fn transaction_cursor_services(&mut self) -> DbResult<&mut dyn TransactionCursorServices> {
+        Ok(self)
+    }
+}
+
+impl TransactionCursorServices for NativeVm<'_, '_> {
+    fn transaction_state(&mut self) -> &mut TransactionState {
+        let db = &mut self.runtime.db;
+        self.transaction.get_or_insert_with(|| {
+            let mut databases = DbMask::default();
+            for (index, tree) in db.trees.iter().enumerate() {
+                if tree.is_some() {
+                    databases
+                        .set(DbId::new(index as u8).expect("installed database has a valid slot"));
+                }
+            }
+            let busy = self
+                .runtime
+                .statements
+                .iter()
+                .filter_map(|slot| slot.statement.as_ref())
+                .filter(|stmt| stmt.busy());
+            TransactionState {
+                autocommit: db.auto_commit,
+                transaction_savepoint: db.transaction_savepoint,
+                savepoints: std::mem::take(&mut db.savepoints),
+                statements: db.statement_savepoints,
+                active_readers: db.read_statements,
+                active_writers: busy.filter(|s| !s.readonly()).count() as u32,
+                deferred: (db.deferred_constraints, db.deferred_immediate_constraints),
+                query_only: db.flags.contains(ConnectionFlags::QUERY_ONLY),
+                corrupt_readonly: db.flags.contains(ConnectionFlags::CORRUPT_READONLY),
+                schema_changed: db.db_flags.contains(DbFlags::SCHEMA_CHANGE),
+                databases,
+            }
+        })
+    }
+
+    fn check_deferred_foreign_keys(&mut self) -> DbResult<()> {
+        let state = self.transaction_state();
+        if state.deferred.0 > 0 || state.deferred.1 > 0 {
+            Err(DbError::new(
+                vm::vdbeaux::part_01::CONSTRAINT_FOREIGNKEY,
+                "FOREIGN KEY constraint failed",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    fn rollback_all(&mut self, reason: ResultCode) {
+        self.rollback(reason);
+    }
+    fn stage_autocommit(&mut self, change: AutocommitChange) {
+        change.stage(self.transaction_state());
+        self.auto_commit = Some(change);
+    }
+    fn begin_database(&mut self, db: DbId, mode: TransactionRequest) -> DbResult<Option<i32>> {
+        let state = self.transaction_state();
+        let savepoints = state.savepoints.len() - usize::from(state.transaction_savepoint);
+        let connection = &mut self.runtime.db;
+        let Some(tree) = connection
+            .trees
+            .get_mut(db.index())
+            .and_then(Option::as_mut)
+        else {
+            return if db == DbId::TEMP {
+                Ok(None)
+            } else {
+                Err(unsupported("database has no B-tree"))
+            };
+        };
+        let mut cookie = 0;
+        transaction::begin_transaction(
+            tree,
+            self.scope.guard(),
+            mode,
+            Some(&mut cookie),
+            transaction::BeginOptions {
+                savepoints,
+                reset_database: connection.flags.contains(ConnectionFlags::RESET_DATABASE),
+                writable_schema: connection.flags.contains(ConnectionFlags::WRITE_SCHEMA),
+                busy: Some(&mut connection.busy),
+                ..Default::default()
+            },
+        )?;
+        Ok(Some(cookie as i32))
+    }
+    fn uses_statement_journal(&self) -> bool {
+        self.journal
+    }
+    fn remember_statement_constraints(&mut self, _: NonZeroU32, deferred: (i64, i64)) {
+        self.journal_deferred = Some(deferred);
+    }
+    fn trip_savepoint_cursors(
+        &mut self,
+        db: DbId,
+        code: ResultCode,
+        write_only: bool,
+    ) -> DbResult<()> {
+        transaction::trip_all_cursors(self.runtime.tree(db)?, self.scope.guard(), code, write_only)
+    }
+    fn apply_savepoint(&mut self, db: DbId, op: SavepointOp, index: i32) -> DbResult<()> {
+        transaction::savepoint(self.runtime.tree(db)?, self.scope.guard(), op, index)
+    }
+    fn expire_and_reset_schemas(&mut self) -> DbResult<()> {
+        self.expire_statements(false, false)?;
+        self.runtime.reset_schema(None)
+    }
+    fn expired(&self) -> bool {
+        self.runtime
+            .slot(self.id)
+            .is_some_and(|i| self.runtime.db.statements[i] == StatementExpiration::Immediate)
+    }
+    fn expire_on_schema_mismatch(&mut self) {
+        if let Err(error) = self.expire_statements(true, false) {
+            report(&error);
+        }
+    }
+    fn schema_parse_active(&self) -> bool {
+        self.runtime.db.schema_load.busy != SchemaLoadState::Idle
+    }
+    fn schema_cookie_written(&mut self, db: DbId, cookie: i32) {
+        if let Err(error) = self.runtime.set_schema_cookie(db, cookie) {
+            report(&error);
+        }
+        if let Some(state) = &mut self.transaction {
+            state.schema_changed = true;
+        }
+    }
+    fn file_format_written(&mut self, db: DbId, format: u8) {
+        if let Err(error) = self.runtime.set_schema_format(db, format) {
+            report(&error);
+        }
+    }
+    fn expire_for_temp_cookie(&mut self) {
+        let current = self.runtime.slot(self.id);
+        for (i, state) in self.runtime.db.statements.iter_mut().enumerate() {
+            if Some(i) != current {
+                *state = StatementExpiration::Immediate;
+            }
+        }
+    }
+    fn btree_with_interrupt(
+        &mut self,
+        source: BtreeSource,
+    ) -> DbResult<(AdmittedTree<'_>, &InterruptFlag)> {
+        let BtreeSource::Database(db) = source else {
+            return Err(unsupported("transient B-tree not installed"));
+        };
+        Ok((
+            (self.runtime.tree(db)?, self.scope.guard()),
+            &self.runtime.db.interrupt,
+        ))
+    }
+    fn btree_pair(
+        &mut self,
+        dest: BtreeSource,
+        source: BtreeSource,
+    ) -> DbResult<(AdmittedTree<'_>, AdmittedTree<'_>)> {
+        let (BtreeSource::Database(dest), BtreeSource::Database(source)) = (dest, source) else {
+            return Err(unsupported("transient B-tree not installed"));
+        };
+        Ok((
+            (self.runtime.tree(dest)?, self.scope.guard()),
+            (self.runtime.tree(source)?, self.scope.guard()),
+        ))
+    }
+    fn has_pre_update_hook(&self) -> bool {
+        self.runtime.db.hooks.pre_update.is_some()
+    }
+    fn has_update_hook(&self) -> bool {
+        self.runtime.db.hooks.update.is_some()
+    }
+    fn trigger_depth(&self) -> usize {
+        0
+    }
+    fn pre_update(
+        &mut self,
+        _: &ChangeSite,
+        _: Option<PreUpdateRecord<'_>>,
+        _: Option<PreUpdateInput<'_>>,
+    ) -> DbResult<()> {
+        Err(unsupported(
+            "native runtime preupdate records are not wired",
+        ))
+    }
+    fn post_update(&mut self, site: &ChangeSite) {
+        if let (Some(hook), Ok(table), Some(rowid)) = (
+            self.runtime.db.hooks.update.clone(),
+            self.runtime.table(site.table),
+            site.new_rowid.or(site.old_rowid),
+        ) {
+            hook(UpdateEvent {
+                op: site.operation,
+                database: &self.runtime.db.databases[site.database.index()].schema_name,
+                table: &table.name,
+                rowid,
+            });
+        }
+    }
+    fn set_last_insert_rowid(&mut self, rowid: i64) {
+        self.runtime.db.last_rowid = rowid;
+    }
+}
+
+impl SorterHost for NativeVm<'_, '_> {
+    fn open_sorter(
+        &mut self,
+        key: Arc<KeyInfo>,
+        prefix: Option<NonZeroU16>,
+    ) -> DbResult<Box<dyn IndexSorterCursor>> {
+        let vfs = self
+            .runtime
+            .db
+            .vfs
+            .clone()
+            .ok_or_else(|| unsupported("connection has no VFS"))?;
+        let config = vm::vdbesort::SorterConfig {
+            worker_threads: self.runtime.db.limits[11] as u32,
+            ..Default::default()
+        };
+        let mut collations = Vec::new();
+        collations.try_reserve_exact(self.runtime.db.collations.comparators().len())?;
+        collations.extend_from_slice(self.runtime.db.collations.comparators());
+        let compare: Arc<vm::vdbesort::SorterCollation> =
+            Arc::new(move |name, encoding, left, right| {
+                compare_collated_text(
+                    left,
+                    right,
+                    OwnedCollation::lookup(&collations, name, encoding)?,
+                )
+            });
+        let sorter = vm::vdbesort::VdbeSorter::new(key, prefix, config, vfs, Some(compare))?;
+        Ok(Box::new(sorter))
+    }
+}
+
+impl IndexRecords for ConnectionCollations {
+    fn unpack(
+        &self,
+        key: &KeyInfo,
+        record: &[u8],
+        limit: usize,
+        out: &mut Vec<Value>,
+    ) -> DbResult<()> {
+        let mut fields = Vec::new();
+        vm::vdbeaux::part_02::record_unpack(key, record, &mut fields)?;
+        fields.truncate(limit);
+        out.try_reserve(fields.len())?;
+        out.extend(fields);
+        Ok(())
+    }
+
+    fn compare(&self, record: &[u8], key: &mut UnpackedRecord<'_>) -> DbResult<Ordering> {
+        vm::vdbeaux::part_02::record_compare(record, key, &mut |name, encoding, left, right| {
+            compare_collated_text(
+                left,
+                right,
+                OwnedCollation::lookup(self.comparators(), name, encoding)?,
+            )
+        })
+    }
+    fn equal_field(&self, key: &KeyInfo, field: usize, lhs: &Value, rhs: &Value) -> DbResult<bool> {
+        let KeyInfo::Index {
+            fields, encoding, ..
+        } = key
+        else {
+            return Err(DbError::new(
+                ResultCode::INTERNAL,
+                "index comparison needs index metadata",
+            ));
+        };
+        let field = fields.get(field).ok_or_else(super::invalid_column)?;
+        let collation = match &field.collation {
+            KeyCollation::IntrinsicBinary => None,
+            KeyCollation::Named(name) => {
+                Some(OwnedCollation::lookup(self.comparators(), name, *encoding)?)
+            }
+        };
+        vm::vdbeaux::part_02::value_compare(lhs, rhs, collation).map(|cmp| cmp == Ordering::Equal)
+    }
+}
+
+impl SorterIndexSchemaHost for NativeVm<'_, '_> {
+    fn with_index_source(&mut self, _: BtreeSource, run: &mut IndexSourceRun<'_>) -> DbResult<()> {
+        run(self);
+        Ok(())
+    }
+    fn index_access(&mut self, source: BtreeSource) -> DbResult<IndexAccess<'_>> {
+        let BtreeSource::Database(db) = source else {
+            return Err(unsupported("transient B-tree not installed"));
+        };
+        let conn = &mut self.runtime.db;
+        let tree = conn
+            .trees
+            .get_mut(db.index())
+            .and_then(Option::as_mut)
+            .ok_or_else(|| unsupported("database has no B-tree"))?;
+        Ok(IndexAccess {
+            tree,
+            guard: self.scope.guard(),
+            records: &conn.collations,
+        })
+    }
+    fn integrity_access(&mut self, db: DbId, max_errors: i32) -> DbResult<IntegrityAccess<'_>> {
+        Ok(IntegrityAccess {
+            tree: self.runtime.tree(db)?,
+            guard: self.scope.guard(),
+            options: mutation::IntegrityOptions::new(max_errors, &self.runtime.db.interrupt),
+        })
+    }
+    fn index_fallback(&self, id: IndexId) -> DbResult<IndexFallback> {
+        let index = self.runtime.index(id)?;
+        Ok(IndexFallback {
+            columns: index.columns.len(),
+            approximate: 0,
+        })
+    }
+    fn ddl_activity(&self) -> DdlActivity {
+        DdlActivity {
+            preparing: self.schema_parse_active(),
+            readers: self.runtime.db.read_statements as usize,
+            destroy_exemptions: 0,
+        }
+    }
+    fn other_writer(&self, db: DbId, root: u32) -> DbResult<bool> {
+        Ok(vm::vdbeaux::part_02::other_writer(
+            self.runtime
+                .statements
+                .iter()
+                .filter_map(|slot| slot.statement.as_ref().map(|stmt| (slot.id, &stmt.code.vm))),
+            Some(self.id),
+            db,
+            root,
+        ))
+    }
+    fn root_page_moved(&mut self, _: DbId, _: u32, _: u32) -> DbResult<()> {
+        Err(unsupported("auto-vacuum root-page relocation is not wired"))
+    }
+    fn sql_exec(&mut self, sql: &[u8], options: SqlExecOptions) -> DbResult<()> {
+        self.sync_transaction();
+        if options.analysis_limit.is_some() {
+            return Err(unsupported("scoped analysis limits are not wired"));
+        }
+        let authorizer = options
+            .suppress_authorizer_and_trace
+            .then(|| self.runtime.db.hooks.authorizer.take());
+        let trace_mask = self.runtime.db.trace_mask;
+        if options.suppress_authorizer_and_trace {
+            self.runtime.db.trace_mask = 0;
+        }
+        let result = self.runtime.exec(Some(sql), None);
+        self.runtime.db.trace_mask = trace_mask;
+        if let Some(authorizer) = authorizer {
+            self.runtime.db.hooks.authorizer = authorizer;
+        }
+        result
+    }
+    fn parse_schema(
+        &mut self,
+        db: DbId,
+        filter: Option<&[u8]>,
+        flags: u16,
+        max_page: Option<u32>,
+    ) -> DbResult<usize> {
+        self.sync_transaction();
+        self.runtime.parse_schema_rows(db, filter, flags, max_page)
+    }
+    fn reset_all_schemas_and_expire(&mut self) {
+        if let Err(error) = self.expire_and_reset_schemas() {
+            report(&error);
+        }
+    }
+    fn load_analysis(&mut self, db: DbId) -> DbResult<()> {
+        SchemaLoadHost::load_analysis(self.runtime, db)
+    }
+    fn unlink_schema_object(&mut self, db: DbId, _: SchemaObject, _: &[u8]) -> DbResult<()> {
+        self.runtime.reset_schema(Some(db))
+    }
+    fn statement_expired(&self) -> bool {
+        self.expired()
+    }
+    fn writable_schema(&self) -> bool {
+        self.runtime
+            .db
+            .flags
+            .contains(ConnectionFlags::WRITE_SCHEMA)
+    }
+    fn fk_counters(&mut self) -> &mut DeferredForeignKeys {
+        &mut self.fk
+    }
+    fn trigger_depth_limit(&self) -> usize {
+        self.runtime.db.limits[10] as usize
+    }
+    fn length_limit(&self) -> usize {
+        self.runtime.db.limits[0] as usize
+    }
+    fn result_encoding(&self) -> Encoding {
+        self.register_encoding()
+    }
+}

@@ -1,0 +1,387 @@
+use super::{copy_bytes, unsupported, ConnectionRuntime};
+use crate::callback::SchemaCleanup;
+use crate::legacy::ExecHost;
+use compiler::build::catalog::SchemaObjects;
+use core::sqliteint::*;
+use fts3_fts4::fts3::part_02::Fts3ModuleRegistry;
+use fts3_fts4::fts3_tokenize_vtab::Fts3TokenizeModule;
+use fts3_fts4::fts3_tokenizer::{Fts3Registry, TokenizerModuleRef, TokenizerSqlHost};
+use fts3_fts4::fts3int::{Fts3AuxRegistry, Fts3SharedRegistry};
+use fts5::table::callbacks::{Fts5ApiHandle, Fts5InitHost};
+use fts5::vocab::{Fts5VocabModule, Fts5VocabRegistry};
+use std::any::Any;
+use std::sync::Arc;
+use storage::btmutex::BtreeGuard;
+use storage::btree::Btree;
+use vm::vdbeaux::part_02::StatementExpiration;
+
+use super::super::{
+    sqlite3_create_func, sqlite3_overload_function, Connection, ConnectionLifecycle, OpenHost,
+};
+
+#[derive(Default)]
+pub(super) struct Lifecycle {
+    modules: Vec<ModuleRegistration>,
+    pub(super) schema_cleanup: super::catalog::Catalog,
+}
+
+struct ModuleRegistration {
+    name: Box<[u8]>,
+    _module: Box<dyn Any + Send + Sync>,
+}
+
+impl Lifecycle {
+    pub(super) fn module_names(&self) -> impl Iterator<Item = &[u8]> {
+        self.modules
+            .iter()
+            .map(|registration| registration.name.as_ref())
+    }
+}
+
+struct NativeTokenizer;
+
+impl TokenizerSqlHost for NativeTokenizer {
+    fn tokenizer_enabled(&self) -> bool {
+        false
+    }
+    fn pointer_blob_size(&self) -> usize {
+        std::mem::size_of::<usize>()
+    }
+    fn decode_pointer_blob(&self, _: &[u8]) -> DbResult<Option<TokenizerModuleRef>> {
+        Err(unsupported(
+            "tokenizer pointer blobs require a C-ABI adapter",
+        ))
+    }
+    fn encode_pointer_blob(&self, _: Option<&TokenizerModuleRef>) -> DbResult<Vec<u8>> {
+        Err(unsupported(
+            "tokenizer pointer blobs require a C-ABI adapter",
+        ))
+    }
+}
+
+pub(super) struct Registrations<'a> {
+    host: &'a mut Lifecycle,
+    db: &'a mut Connection,
+}
+
+impl Registrations<'_> {
+    fn install(&mut self, name: &[u8], module: impl Any + Send + Sync) -> DbResult<()> {
+        let name = copy_bytes(name)?.into_boxed_slice();
+        self.host.modules.try_reserve(1)?;
+        self.host.modules.push(ModuleRegistration {
+            name,
+            _module: Box::new(module),
+        });
+        Ok(())
+    }
+
+    fn scalar(&mut self, definition: FuncDef) -> DbResult<()> {
+        sqlite3_create_func(
+            self.db,
+            &definition.name,
+            i32::from(definition.arity),
+            definition.flags,
+            definition.implementation,
+            definition.destructor,
+        )
+    }
+
+    fn overload(&mut self, name: &[u8], arity: i16) -> DbResult<()> {
+        let code = sqlite3_overload_function(self.db, name, i32::from(arity));
+        if code == ResultCode::OK {
+            Ok(())
+        } else {
+            Err(DbError::new(code, super::sqlite3_errstr(code)))
+        }
+    }
+}
+
+impl OpenHost for Lifecycle {
+    type Extensions<'a> = Registrations<'a>;
+
+    fn tokenizer_host(&mut self, _: &Connection) -> Arc<dyn TokenizerSqlHost> {
+        Arc::new(NativeTokenizer)
+    }
+
+    fn extension_registrations<'a>(&'a mut self, db: &'a mut Connection) -> Self::Extensions<'a> {
+        Registrations { host: self, db }
+    }
+}
+
+impl SchemaObjects for Lifecycle {
+    fn release_table(&mut self, id: TableId) -> DbResult<Option<Table>> {
+        self.schema_cleanup.release_table(id)
+    }
+    fn table_mut(&mut self, id: TableId) -> DbResult<&mut Table> {
+        self.schema_cleanup.table_mut(id)
+    }
+    fn take_index(&mut self, id: IndexId) -> DbResult<Index> {
+        self.schema_cleanup.take_index(id)
+    }
+    fn unlink_foreign_keys(&mut self, schema: &mut Schema, table: TableId, keys: &[FKey]) {
+        self.schema_cleanup.unlink_foreign_keys(schema, table, keys);
+    }
+    fn clear_vtab(&mut self, table: TableId) {
+        self.schema_cleanup.clear_vtab(table);
+    }
+    fn reset_views(&mut self, schema: &mut Schema) {
+        self.schema_cleanup.reset_views(schema);
+    }
+}
+
+impl SchemaCleanup for Lifecycle {
+    fn release_trigger(&mut self, id: TriggerId) -> DbResult<()> {
+        self.schema_cleanup.release_trigger(id)
+    }
+}
+
+impl ConnectionLifecycle for Lifecycle {
+    // There are registrations but no connected virtual-table instances.
+    fn disconnect_all_vtabs(
+        &mut self,
+        _: &[Db],
+        _: &[Option<Btree>],
+        _: &BtreeGuard<'_>,
+        _: &mut Vec<StatementExpiration>,
+    ) {
+    }
+    fn rollback_vtabs(&mut self, _: &mut Vec<StatementExpiration>) {}
+    fn schema_reset_deferred(&self) -> bool {
+        false
+    }
+    fn unlock_pending_vtabs(&mut self) {}
+    fn connection_closed(&mut self, _: ConnectionId) {}
+    fn release_modules(&mut self) {
+        self.modules.clear();
+    }
+    fn close_extensions(&mut self) {
+        // Native and foreign loader handles live in Connection::extension_libraries.
+    }
+}
+
+impl Fts3Registry for Registrations<'_> {
+    fn register_scalar(&mut self, definition: FuncDef) -> DbResult<()> {
+        self.scalar(definition)
+    }
+    fn register_tokenize_module(&mut self, module: Fts3TokenizeModule) -> DbResult<()> {
+        self.install(b"fts3tokenize", module)
+    }
+}
+
+impl Fts3AuxRegistry for Registrations<'_> {
+    fn register_aux_module(&mut self, wrapper: Fts3SharedRegistry) -> DbResult<()> {
+        self.install(b"fts4aux", wrapper)
+    }
+}
+
+impl Fts3ModuleRegistry for Registrations<'_> {
+    fn overload_function(&mut self, name: &[u8], arity: i16) -> DbResult<()> {
+        self.overload(name, arity)
+    }
+    fn register_fts_module(&mut self, name: &[u8], wrapper: Fts3SharedRegistry) -> DbResult<()> {
+        self.install(name, wrapper)
+    }
+    fn unregister_module(&mut self, name: &[u8]) {
+        self.host
+            .modules
+            .retain(|module| module.name.as_ref() != name);
+    }
+    fn unregister_scalar(&mut self, name: &[u8], arity: i16) {
+        if let Err(error) = sqlite3_create_func(
+            self.db,
+            name,
+            i32::from(arity),
+            Encoding::Utf8 as u32,
+            FunctionImplementation::Disabled,
+            None,
+        ) {
+            super::super::report(&error);
+        }
+    }
+}
+
+impl Fts5VocabRegistry for Registrations<'_> {
+    fn register_vocab(&mut self, module: Fts5VocabModule) -> DbResult<()> {
+        self.install(b"fts5vocab", module)
+    }
+}
+
+impl Fts5InitHost for Registrations<'_> {
+    fn register_fts5_module(&mut self, version: i32, handle: Fts5ApiHandle) -> DbResult<()> {
+        self.install(b"fts5", (version, handle))
+    }
+    fn overload_function(&mut self, name: &[u8], arity: i16) -> DbResult<()> {
+        self.overload(name, arity)
+    }
+    fn register_scalar(&mut self, definition: FuncDef) -> DbResult<()> {
+        self.scalar(definition)
+    }
+}
+
+impl rtree::Registry for Registrations<'_> {
+    type Host = ConnectionRuntime;
+
+    fn register_scalar(
+        &mut self,
+        name: &[u8],
+        arity: i16,
+        encoding: FunctionEncoding,
+        scalar: rtree::RtreeScalar,
+        destructor: Option<Arc<FuncDestructor>>,
+    ) -> DbResult<()> {
+        let encoding = match encoding {
+            FunctionEncoding::Any => 5,
+            FunctionEncoding::One(enc) => enc as u32,
+        };
+        let step: FunctionStep = Arc::new(move |context, args| {
+            let result = match (&scalar, args) {
+                (rtree::RtreeScalar::Node, [dim, data]) => data
+                    .copy_cell()
+                    .and_then(|cell| cell.into_value())
+                    .and_then(|value| rtree::rtreenode(*dim, &value)),
+                (rtree::RtreeScalar::Depth, [data]) => data
+                    .copy_cell()
+                    .and_then(|cell| cell.into_value())
+                    .and_then(|value| rtree::rtreedepth(&value))
+                    .map(Value::Integer),
+                _ => Err(unsupported(
+                    "R-tree function requires the connection SQL callback",
+                )),
+            };
+            match result {
+                Ok(value) => context.set_result(value),
+                Err(error) if error.code == ResultCode::NOMEM => context.set_error_nomem(),
+                Err(error) => context.set_error(error),
+            }
+        });
+        sqlite3_create_func(
+            self.db,
+            name,
+            i32::from(arity),
+            encoding,
+            FunctionImplementation::Scalar(step),
+            destructor,
+        )
+    }
+
+    fn register_module(
+        &mut self,
+        name: &[u8],
+        module: rtree::RtreeModule<Self::Host>,
+    ) -> DbResult<()> {
+        self.install(name, module)
+    }
+}
+
+impl rtree::SqlHost for ConnectionRuntime {
+    type Statement = StatementId;
+    type Blob = BlobId;
+
+    fn token_length(&self, sql: &[u8]) -> usize {
+        syntax::tokenize::sqlite3_get_token(sql).1
+    }
+    fn declare_rtree(&mut self, _: &[u8]) -> DbResult<()> {
+        Err(unsupported(
+            "R-tree declaration requires a virtual-table constructor",
+        ))
+    }
+    fn execute_batch(&mut self, sql: &[u8]) -> DbResult<()> {
+        self.exec(Some(sql), None)
+    }
+    fn prepare(&mut self, sql: &[u8], mode: rtree::Prepare) -> DbResult<StatementId> {
+        let flags = match mode {
+            rtree::Prepare::Normal => PrepareFlags::default(),
+            rtree::Prepare::PersistentNoVtab => {
+                PrepareFlags(PrepareFlags::PERSISTENT.0 | PrepareFlags::NO_VTAB.0)
+            }
+        };
+        SqlHost::prepare(self, sql, flags)?.ok_or_else(|| unsupported("empty R-tree SQL statement"))
+    }
+    fn step(
+        &mut self,
+        stmt: &mut StatementId,
+        params: &[rtree::SqlParam<'_>],
+    ) -> DbResult<Option<Vec<Value>>> {
+        for (index, param) in params.iter().enumerate() {
+            let value = match param {
+                rtree::SqlParam::Null => Value::Null,
+                rtree::SqlParam::Integer(n) => Value::Integer(*n),
+                rtree::SqlParam::Text(s) => Value::Text {
+                    bytes: copy_bytes(s)?,
+                    encoding: Encoding::Utf8,
+                },
+                rtree::SqlParam::Value(value) => (*value).clone(),
+                rtree::SqlParam::Cell(cell) => cell.copy_cell()?.into_value()?,
+                rtree::SqlParam::Blob(bytes) => Value::Blob(copy_bytes(bytes)?),
+            };
+            SqlHost::bind(self, *stmt, (index + 1) as VariableNumber, &value)?;
+        }
+        match SqlHost::step(self, *stmt)? {
+            StepOutcome::Done => Ok(None),
+            StepOutcome::Row => {
+                let i = self.slot(*stmt).ok_or_else(super::invalid_stmt)?;
+                Ok(self.statements[i].sql_row.take())
+            }
+        }
+    }
+    fn reset(&mut self, stmt: &mut StatementId) -> DbResult<()> {
+        SqlHost::reset(self, *stmt)
+    }
+    fn finalize(&mut self, stmt: StatementId) -> DbResult<()> {
+        self.finalize(stmt)
+    }
+    fn mask_statement_code(&self, code: ResultCode) -> ResultCode {
+        if self.db.extended_results {
+            code
+        } else {
+            code.primary()
+        }
+    }
+    fn database_encoding(&self) -> Encoding {
+        self.db.collations.encoding()
+    }
+    fn column_count(&self, stmt: &StatementId) -> usize {
+        self.exec_column_count(*stmt)
+    }
+    fn column_name<'a>(
+        &'a self,
+        stmt: &'a StatementId,
+        column: usize,
+    ) -> DbResult<Option<&'a [u8]>> {
+        self.exec_column_name(*stmt, column).map(Some)
+    }
+    fn last_insert_rowid(&self) -> i64 {
+        self.db.last_rowid
+    }
+    fn has_table(&mut self, schema: &[u8], table: &[u8]) -> DbResult<bool> {
+        let db = self
+            .db
+            .find_db_name(schema)
+            .ok_or_else(|| unsupported("unknown R-tree database"))?;
+        Ok(compiler::CompileHost::schema(self, db)?
+            .schema
+            .tables
+            .find(table)
+            .is_some())
+    }
+    fn open_node_blob(&mut self, schema: &[u8], table: &[u8], id: i64) -> DbResult<BlobId> {
+        self.blob_open(schema, table, b"data", id, BlobMode::ReadOnly)
+    }
+    fn reopen_node_blob(&mut self, blob: &mut BlobId, id: i64) -> DbResult<()> {
+        self.blob_reopen(*blob, id)
+    }
+    fn blob_len(&self, blob: &BlobId) -> usize {
+        self.blob_size(*blob).unwrap_or_else(|error| {
+            super::super::report(&error);
+            0
+        })
+    }
+    fn read_blob(&mut self, blob: &mut BlobId, out: &mut [u8]) -> DbResult<()> {
+        self.blob_read(*blob, 0, out)
+    }
+    fn close_blob(&mut self, blob: BlobId) {
+        if let Err(error) = self.blob_close(blob) {
+            super::super::report(&error);
+        }
+    }
+}
