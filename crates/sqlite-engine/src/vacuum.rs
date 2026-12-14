@@ -707,7 +707,7 @@ mod tests {
         fn exec_column_count(&self, statement: StatementId) -> usize {
             self.exec.exec_column_count(statement)
         }
-        fn exec_column_name(&self, statement: StatementId, column: usize) -> DbResult<&[u8]> {
+        fn exec_column_name(&mut self, statement: StatementId, column: usize) -> DbResult<&[u8]> {
             self.exec.exec_column_name(statement, column)
         }
         fn exec_column_text(

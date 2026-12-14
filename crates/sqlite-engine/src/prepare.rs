@@ -1295,9 +1295,9 @@ pub(crate) mod tests {
         fn exec_column_count(&self, statement: StatementId) -> usize {
             self.exec.as_ref().unwrap().exec_column_count(statement)
         }
-        fn exec_column_name(&self, statement: StatementId, column: usize) -> DbResult<&[u8]> {
+        fn exec_column_name(&mut self, statement: StatementId, column: usize) -> DbResult<&[u8]> {
             self.exec
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .exec_column_name(statement, column)
         }

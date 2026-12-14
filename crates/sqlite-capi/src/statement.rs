@@ -1,17 +1,22 @@
 //! C statement handles retain their native connection through finalization.
 
 use super::connection::Handle;
-use super::library::{c_bytes, code, misuse};
-use super::sqlite3::{sqlite3, sqlite3_stmt, SQLITE_DONE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW};
-use core::sqliteint::{Encoding, ResultCode, StatementId, StepOutcome};
+use super::library::{c_bytes, code, misuse, CallbackArg};
+use super::sqlite3::{
+    sqlite3, sqlite3_destructor_type, sqlite3_stmt, Destructor, SQLITE_DONE, SQLITE_NULL,
+    SQLITE_OK, SQLITE_ROW, SQLITE_UTF16, SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_UTF8,
+    SQLITE_UTF8_ZT,
+};
+use core::sqliteint::{DbError, Encoding, FuncDestructor, ResultCode, StatementId, StepOutcome};
+use core::vdbemem::{ByteLength, ByteSource};
 use engine::main::part_01::sqlite3_set_errmsg;
 use engine::ConnectionRuntime;
 use std::collections::HashMap;
-use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void};
+use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void, CStr};
 use std::ptr;
 use std::slice;
 use std::sync::{Arc, Mutex};
-use vm::vdbeapi::Statement;
+use vm::vdbeapi::{InputBytes, Statement, TextEncoding};
 use vm::vdbeint::ColumnNameSlot;
 
 struct HandleStmt {
@@ -222,6 +227,155 @@ bind_value!(sqlite3_bind_int64, bind_int64, value: i64);
 bind_value!(sqlite3_bind_double, bind_double, value: c_double);
 bind_value!(sqlite3_bind_zeroblob, bind_zeroblob, size: c_int);
 bind_value!(sqlite3_bind_zeroblob64, bind_zeroblob64, size: u64);
+
+unsafe fn bind_data(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    data: *const c_void,
+    length: ByteLength,
+    text: Option<TextEncoding>,
+    destroy: sqlite3_destructor_type,
+) -> c_int {
+    let destroy = unsafe { destroy.decode() };
+    let destructor = if let (false, Destructor::Callback(destroy)) = (data.is_null(), destroy) {
+        let data = CallbackArg(data.cast_mut());
+        Some(FuncDestructor::new(move || unsafe { destroy(data.get()) }))
+    } else {
+        None
+    };
+    let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+        return misuse("bind requires a prepared statement");
+    };
+    code(
+        stmt.db
+            .lock()
+            .runtime
+            .with_statement(stmt.id, |statement, host| {
+                statement.bind_byte_input(host, index, length, text, move |limit| {
+                    if data.is_null() {
+                        return Ok(None);
+                    }
+                    let bytes = match length {
+                        ByteLength::Exact(n) => {
+                            if n > limit {
+                                return Err(DbError::new(
+                                    ResultCode::TOOBIG,
+                                    "string or blob too big",
+                                ));
+                            }
+                            let n =
+                                n + usize::from(matches!(text, Some(TextEncoding::Utf8Terminated)));
+                            unsafe { slice::from_raw_parts(data.cast::<u8>(), n) }
+                        }
+                        ByteLength::NulTerminated => {
+                            let bytes = unsafe { CStr::from_ptr(data.cast()) }.to_bytes_with_nul();
+                            if bytes.len() - 1 > limit {
+                                return Err(DbError::new(
+                                    ResultCode::TOOBIG,
+                                    "string or blob too big",
+                                ));
+                            }
+                            bytes
+                        }
+                    };
+                    // C lifetime promises cannot be represented by a Rust 'static
+                    // borrow. Copy the bytes but keep any release callback with the cell.
+                    let mut owned = Vec::new();
+                    owned.try_reserve_exact(bytes.len())?;
+                    owned.extend_from_slice(bytes);
+                    Ok(Some(match destructor {
+                        Some(destroy) => InputBytes::Managed(owned, destroy),
+                        None if matches!(destroy, Destructor::Transient) => {
+                            InputBytes::Bytes(ByteSource::TransientOwned(owned))
+                        }
+                        None => InputBytes::Bytes(ByteSource::Owned(owned)),
+                    }))
+                })
+            }),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_bind_blob64(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    data: *const c_void,
+    length: u64,
+    destroy: sqlite3_destructor_type,
+) -> c_int {
+    let length = ByteLength::Exact(usize::try_from(length).unwrap_or(usize::MAX));
+    unsafe { bind_data(stmt, index, data, length, None, destroy) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_bind_blob(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    data: *const c_void,
+    length: c_int,
+    destroy: sqlite3_destructor_type,
+) -> c_int {
+    if length < 0 && !data.is_null() {
+        return misuse("blob length cannot be negative");
+    }
+    unsafe { sqlite3_bind_blob64(stmt, index, data, length as u64, destroy) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_bind_text(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    text: *const c_char,
+    length: c_int,
+    destroy: sqlite3_destructor_type,
+) -> c_int {
+    let length = usize::try_from(length).map_or(ByteLength::NulTerminated, ByteLength::Exact);
+    unsafe {
+        bind_data(
+            stmt,
+            index,
+            text.cast(),
+            length,
+            Some(TextEncoding::Utf8),
+            destroy,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_bind_text64(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    text: *const c_char,
+    length: u64,
+    destroy: sqlite3_destructor_type,
+    encoding: c_uchar,
+) -> c_int {
+    let mut length = usize::try_from(length).unwrap_or(usize::MAX);
+    let encoding = match c_int::from(encoding) {
+        SQLITE_UTF8 => TextEncoding::Utf8,
+        SQLITE_UTF8_ZT => TextEncoding::Utf8Terminated,
+        SQLITE_UTF16 | SQLITE_UTF16LE | SQLITE_UTF16BE => {
+            length &= !1;
+            match c_int::from(encoding) {
+                SQLITE_UTF16LE => TextEncoding::Utf16Le,
+                SQLITE_UTF16BE => TextEncoding::Utf16Be,
+                _ => TextEncoding::Utf16Native,
+            }
+        }
+        _ => return misuse("invalid bind text encoding"),
+    };
+    unsafe {
+        bind_data(
+            stmt,
+            index,
+            text.cast(),
+            ByteLength::Exact(length),
+            Some(encoding),
+            destroy,
+        )
+    }
+}
 
 fn inspect(stmt: &HandleStmt, read: impl FnOnce(&Statement) -> c_int) -> c_int {
     stmt.db.lock().runtime.statement(stmt.id).map_or(0, read)

@@ -174,6 +174,8 @@ pub trait PayloadReader {
 
 pub enum ByteSource<'a> {
     Transient(&'a [u8]),
+    /// Adapter-owned staging bytes that still require a transient cell allocation.
+    TransientOwned(Vec<u8>),
     Static(&'static [u8]),
     Owned(Vec<u8>),
     External {
@@ -198,7 +200,8 @@ impl ByteInput<'_> {
                 bytes
             }
             Self::Standard(ByteSource::Static(bytes)) => bytes,
-            Self::Standard(ByteSource::Owned(bytes)) | Self::OwnedExternal { bytes, .. } => bytes,
+            Self::Standard(ByteSource::Owned(bytes) | ByteSource::TransientOwned(bytes))
+            | Self::OwnedExternal { bytes, .. } => bytes,
         }
     }
 }
@@ -1248,7 +1251,7 @@ impl<'a> Mem<'a> {
             ));
         }
         match source {
-            ByteInput::Standard(ByteSource::Transient(bytes)) => {
+            ByteInput::Standard(ByteSource::Transient(_) | ByteSource::TransientOwned(_)) => {
                 let padding = if terminated || text_fast_path {
                     terminator_len(enc, len)
                 } else {
@@ -2355,6 +2358,22 @@ impl<Args: ArgumentSubtypes> FunctionContext for CallbackContext<'_, '_, '_, Arg
 
     fn set_result_transient(&mut self, bytes: &[u8], encoding: Option<Encoding>) {
         if let Err(error) = self.write_transient_result(bytes, encoding) {
+            self.result_setter_failed(error);
+        }
+    }
+
+    fn set_result_managed(
+        &mut self,
+        bytes: Vec<u8>,
+        encoding: Option<Encoding>,
+        destructor: FuncDestructor,
+    ) {
+        let length = ByteLength::Exact(bytes.len());
+        let result = self
+            .out
+            .set_owned_bytes_with_destructor(bytes, length, encoding, false, destructor)
+            .and_then(|()| self.normalize_result());
+        if let Err(error) = result {
             self.result_setter_failed(error);
         }
     }

@@ -583,15 +583,8 @@ impl CompileHost for ConnectionRuntime {
             .find_function(super::super::builtins(), name, arity, encoding, prefer)
     }
 
-    fn retain_function(&self, function: &FuncDef) -> Option<Arc<FuncDef>> {
-        Some(Arc::new(FuncDef {
-            name: Arc::clone(&function.name),
-            arity: function.arity,
-            encoding: function.encoding,
-            flags: function.flags,
-            implementation: function.implementation.clone(),
-            destructor: function.destructor.clone(),
-        }))
+    fn function_id(&self, function: &FuncDef) -> DbResult<FunctionId> {
+        self.db.functions.function_id(super::super::builtins(), function)
     }
 
     fn collations(&mut self) -> &mut dyn CollationHost {

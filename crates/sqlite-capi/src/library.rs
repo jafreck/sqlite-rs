@@ -20,7 +20,7 @@ pub(super) fn misuse(message: &'static str) -> c_int {
     ResultCode::MISUSE.0
 }
 
-fn log(code: ResultCode, message: &[u8]) {
+pub(super) fn log(code: ResultCode, message: &[u8]) {
     sqlite3_log(
         code,
         b"%s",
@@ -36,6 +36,40 @@ pub(super) unsafe fn c_bytes<'a>(text: *const c_char) -> Option<&'a [u8]> {
         None
     } else {
         Some(unsafe { CStr::from_ptr(text) }.to_bytes())
+    }
+}
+
+pub(super) fn terminated(bytes: &[u8]) -> DbResult<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(bytes.len() + 1)?;
+    buffer.extend_from_slice(bytes);
+    buffer.push(0);
+    Ok(buffer)
+}
+
+pub(super) fn alloc_string(bytes: &[u8]) -> *mut c_char {
+    let text = sqlite3_malloc64(bytes.len() as u64 + 1).cast::<c_char>();
+    if !text.is_null() {
+        // The SQLite allocation is writable for the requested size.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), text.cast(), bytes.len());
+            text.add(bytes.len()).write(0);
+        }
+    }
+    text
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CallbackArg(pub(super) *mut c_void);
+
+// SQLite does not dereference this pointer. The caller is responsible for
+// keeping the opaque argument valid for callbacks on the connection's thread.
+unsafe impl Send for CallbackArg {}
+unsafe impl Sync for CallbackArg {}
+
+impl CallbackArg {
+    pub(super) fn get(self) -> *mut c_void {
+        self.0
     }
 }
 

@@ -478,7 +478,7 @@ impl rtree::SqlHost for ConnectionRuntime {
         stmt: &'a StatementId,
         column: usize,
     ) -> DbResult<Option<&'a [u8]>> {
-        self.exec_column_name(*stmt, column).map(Some)
+        self.statement_column_name(*stmt, column).map(Some)
     }
     fn last_insert_rowid(&self) -> i64 {
         self.db.last_rowid

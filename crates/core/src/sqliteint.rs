@@ -1266,6 +1266,16 @@ pub trait FunctionContext {
     /// Copy the bytes into the output cell, using its allocation budget.
     /// Pass an encoding for text or `None` for a blob.
     fn set_result_transient(&mut self, bytes: &[u8], encoding: Option<Encoding>);
+    /// Publish bytes with a release callback owned by the resulting cell.
+    fn set_result_managed(
+        &mut self,
+        bytes: Vec<u8>,
+        encoding: Option<Encoding>,
+        destructor: FuncDestructor,
+    ) {
+        self.set_result_transient(&bytes, encoding);
+        drop(destructor);
+    }
     fn set_result_pointer(
         &mut self,
         value: Box<dyn std::any::Any + Send + Sync>,
@@ -1555,6 +1565,30 @@ pub struct FunctionRegistry {
 impl FunctionRegistry {
     pub fn application_functions(&self) -> impl Iterator<Item = &FuncDef> {
         self.definitions.iter().filter(|def| def.is_callable())
+    }
+
+    /// Identify an exact registry entry. Replacing or disabling an overload
+    /// leaves its slot in place, so later overloads keep their IDs.
+    pub fn function_id(
+        &self,
+        builtins: &FuncDefHash,
+        definition: &FuncDef,
+    ) -> DbResult<FunctionId> {
+        let index = builtins
+            .buckets
+            .iter()
+            .flatten()
+            .chain(&self.definitions)
+            .position(|entry| std::ptr::eq(entry, definition))
+            .ok_or_else(|| {
+                DbError::new(
+                    ResultCode::INTERNAL,
+                    "function definition is not registered",
+                )
+            })?;
+        u32::try_from(index)
+            .map(FunctionId)
+            .map_err(|_| DbError::new(ResultCode::FULL, "function ID space exhausted"))
     }
 
     /// Return the exact application overload, including disabled ones, or insert a

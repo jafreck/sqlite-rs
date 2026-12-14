@@ -15,7 +15,7 @@ pub trait ExecHost {
     fn step_exec(&mut self, statement: StatementId) -> DbResult<StepOutcome>;
     fn finish_exec(&mut self, statement: StatementId) -> DbResult<()>;
     fn exec_column_count(&self, statement: StatementId) -> usize;
-    fn exec_column_name(&self, statement: StatementId, column: usize) -> DbResult<&[u8]>;
+    fn exec_column_name(&mut self, statement: StatementId, column: usize) -> DbResult<&[u8]>;
     fn exec_column_text(
         &mut self,
         statement: StatementId,
@@ -26,6 +26,8 @@ pub trait ExecHost {
 
 pub type ExecValues = [Option<Vec<u8>>];
 pub type ExecCallback<'a, H> = dyn FnMut(&mut H, &[Vec<u8>], Option<&ExecValues>) -> bool + 'a;
+pub type FallibleExecCallback<'a, H> =
+    dyn FnMut(&mut H, &[Vec<u8>], Option<&ExecValues>) -> DbResult<bool> + 'a;
 
 pub(crate) fn c_string(bytes: &[u8]) -> &[u8] {
     bytes.split(|byte| *byte == 0).next().unwrap_or(bytes)
@@ -79,10 +81,25 @@ pub(crate) fn quote_sql(text: &[u8], quote: u8) -> DbResult<Vec<u8>> {
 pub fn sqlite3_exec<H: ExecHost>(
     host: &mut H,
     sql: Option<&[u8]>,
-    mut callback: Option<&mut ExecCallback<'_, H>>,
+    callback: Option<&mut ExecCallback<'_, H>>,
 ) -> DbResult<()> {
-    host.check_exec_connection()?;
+    match callback {
+        Some(callback) => sqlite3_exec_fallible(
+            host,
+            sql,
+            Some(&mut |host, names, values| Ok(callback(host, names, values))),
+        ),
+        None => sqlite3_exec_fallible(host, sql, None),
+    }
+}
+
+pub fn sqlite3_exec_fallible<H: ExecHost>(
+    host: &mut H,
+    sql: Option<&[u8]>,
+    mut callback: Option<&mut FallibleExecCallback<'_, H>>,
+) -> DbResult<()> {
     host.with_exec(|host| {
+        host.check_exec_connection()?;
         host.clear_exec_error();
         let result = execute(host, c_string(sql.unwrap_or_default()), &mut callback);
         host.exec_api_exit(result.err())
@@ -92,7 +109,7 @@ pub fn sqlite3_exec<H: ExecHost>(
 fn execute<H: ExecHost>(
     host: &mut H,
     mut sql: &[u8],
-    callback: &mut Option<&mut ExecCallback<'_, H>>,
+    callback: &mut Option<&mut FallibleExecCallback<'_, H>>,
 ) -> DbResult<()> {
     while !sql.is_empty() {
         let (statement, tail) = host.prepare_exec(sql)?;
@@ -132,7 +149,7 @@ fn execute<H: ExecHost>(
 fn run_statement<H: ExecHost>(
     host: &mut H,
     statement: StatementId,
-    callback: &mut Option<&mut ExecCallback<'_, H>>,
+    callback: &mut Option<&mut FallibleExecCallback<'_, H>>,
 ) -> Result<(), (DbError, bool)> {
     let mut names = None;
     let mut values = Vec::new();
@@ -162,7 +179,7 @@ fn run_statement<H: ExecHost>(
                 } else {
                     None
                 };
-                if callback(host, columns, row) {
+                if callback(host, columns, row).map_err(|error| (error, false))? {
                     return Err((DbError::new(ResultCode::ABORT, "query aborted"), false));
                 }
             }
@@ -173,7 +190,7 @@ fn run_statement<H: ExecHost>(
     }
 }
 
-fn column_names(host: &impl ExecHost, statement: StatementId) -> DbResult<Vec<Vec<u8>>> {
+fn column_names(host: &mut impl ExecHost, statement: StatementId) -> DbResult<Vec<Vec<u8>>> {
     let count = host.exec_column_count(statement);
     let mut names = Vec::new();
     names.try_reserve_exact(count)?;
@@ -300,7 +317,7 @@ pub(crate) mod tests {
             self.active[&statement].0.columns.len()
         }
 
-        fn exec_column_name(&self, statement: StatementId, column: usize) -> DbResult<&[u8]> {
+        fn exec_column_name(&mut self, statement: StatementId, column: usize) -> DbResult<&[u8]> {
             Ok(self.active[&statement].0.columns[column])
         }
 

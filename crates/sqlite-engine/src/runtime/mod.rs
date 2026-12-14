@@ -12,7 +12,7 @@ use super::{
     auto_extension_error, begin_open_database, close_after_trace, finish_open, finish_open16,
     open16_filename, sqlite3_builtin_extensions, sqlite3_db_mutex, sqlite3_errstr,
     sqlite3_leave_mutex_and_close_zombie, sqlite3_open, sqlite3_open16, sqlite3_open_v2,
-    Connection, OpenDefaults, OpenOutcome,
+    Connection, ConnectionBackup, OpenDefaults, OpenOutcome,
 };
 use crate::legacy::{copy_bytes, out_of_memory, sqlite3_exec, ExecCallback, ExecHost};
 use crate::prepare::{self, PrepareError, Prepared};
@@ -20,8 +20,8 @@ use catalog::Catalog;
 use core::mutex::MutexHandle;
 use core::printf::ErrorOffset;
 use core::sqliteint::{
-    BlobId, BlobMode, ConnectionFlags, DbError, DbResult, Encoding, OpenState, PrepareFlags,
-    ResultCode, SqlHost, StatementId, StepOutcome, TraceEvent, Value, VariableNumber,
+    Authorizer, BlobId, BlobMode, ConnectionFlags, DbError, DbResult, Encoding, OpenState,
+    PrepareFlags, ResultCode, SqlHost, StatementId, StepOutcome, TraceEvent, Value, VariableNumber,
 };
 use core::util;
 use core::vdbemem::{Mem, ValueSettings};
@@ -236,6 +236,17 @@ impl ConnectionRuntime {
         &mut self.db
     }
 
+    pub fn set_authorizer(&mut self, callback: Option<Authorizer>) -> DbResult<()> {
+        self.admit(|runtime| {
+            runtime.check_exec_connection()?;
+            let db = &mut runtime.db;
+            compiler::auth::set_authorizer(&mut db.hooks, callback, |deferred| {
+                StatementExpiration::expire_all(&mut db.statements, deferred);
+            });
+            Ok(())
+        })
+    }
+
     /// The caller must retain logical connection admission across all three
     /// stages, without retaining its runtime data guard during `initialize`.
     pub fn begin_extension_load(
@@ -263,6 +274,29 @@ impl ConnectionRuntime {
 
     pub fn close_v2(&mut self) -> ResultCode {
         self.close_runtime(true)
+    }
+
+    pub fn backup_step(
+        &mut self,
+        source: &mut Self,
+        backup: &mut ConnectionBackup,
+        pages: i32,
+    ) -> DbResult<storage::backup::BackupStep> {
+        backup.step(&mut self.db, &mut source.db, pages, &mut self.lifecycle)
+    }
+
+    pub fn backup_finish(
+        &mut self,
+        source: &mut Self,
+        backup: &mut Option<ConnectionBackup>,
+    ) -> DbResult<()> {
+        let live = backup.is_some();
+        let result = ConnectionBackup::release(backup, &mut self.db, &mut source.db);
+        if live && backup.is_none() {
+            self.close_zombie();
+            source.close_zombie();
+        }
+        result
     }
 
     fn close_runtime(&mut self, deferred: bool) -> ResultCode {
@@ -541,6 +575,15 @@ impl ConnectionRuntime {
         sqlite3_exec(self, sql, callback)
     }
 
+    fn statement_column_name(&self, statement: StatementId, column: usize) -> DbResult<&[u8]> {
+        self.statement(statement)?
+            .column_name(
+                i32::try_from(column).map_err(|_| invalid_column())?,
+                ColumnNameSlot::Name,
+            )
+            .ok_or_else(invalid_column)
+    }
+
     fn admit<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
         let admission = sqlite3_db_mutex(&self.db).cloned();
         let _admission = admission.as_ref().map(MutexHandle::lock);
@@ -684,13 +727,8 @@ impl ExecHost for ConnectionRuntime {
             .map_or(0, |stmt| stmt.column_count() as usize)
     }
 
-    fn exec_column_name(&self, statement: StatementId, column: usize) -> DbResult<&[u8]> {
-        self.statement(statement)?
-            .column_name(
-                i32::try_from(column).map_err(|_| invalid_column())?,
-                ColumnNameSlot::Name,
-            )
-            .ok_or_else(invalid_column)
+    fn exec_column_name(&mut self, statement: StatementId, column: usize) -> DbResult<&[u8]> {
+        self.statement_column_name(statement, column)
     }
 
     fn exec_column_text(

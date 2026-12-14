@@ -1,22 +1,51 @@
 //! C connection ownership and connection-level entry points.
 
-use crate::library::{c_bytes, misuse, sqlite3_errstr};
-use crate::sqlite3::sqlite3;
+use crate::library::{c_bytes, code, misuse, sqlite3_errstr};
+use crate::sqlite3::{
+    sqlite3, SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE,
+    SQLITE_FCNTL_MMAP_SIZE, SQLITE_FCNTL_RESERVE_BYTES, SQLITE_FCNTL_RESET_CACHE,
+    SQLITE_FCNTL_SIZE_LIMIT,
+};
+use core::mutex::{MutexGuard as AdmissionGuard, MutexHandle};
 use core::sqliteint::{InterruptFlag, ResultCode};
 use engine::main::part_01 as main;
+use engine::main::part_02::{self, FileControlRequest};
 use engine::{ConnectionRuntime, RuntimeOpenOutcome};
-use std::ffi::{c_char, c_int};
+use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::{Arc, Mutex, MutexGuard};
+use vfs::os::{FileControl, LockLevel};
 
 pub(super) struct Handle {
     state: Mutex<State>,
+    admission: Option<MutexHandle>,
     interrupt: Arc<InterruptFlag>,
 }
 
 pub(super) struct State {
     pub(super) runtime: ConnectionRuntime,
+    pub(super) hooks: crate::hooks::HookArgs,
     error_message: Vec<u8>,
+}
+
+pub(super) struct LockedState<'a> {
+    state: MutexGuard<'a, State>,
+    _admission: Option<AdmissionGuard<'a>>,
+}
+
+impl Deref for LockedState<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl DerefMut for LockedState<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
 }
 
 impl Handle {
@@ -25,11 +54,19 @@ impl Handle {
         unsafe { db.cast::<Self>().as_ref() }
     }
 
-    pub(super) fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().expect("C connection admission")
+    pub(super) fn admit(&self) -> Option<AdmissionGuard<'_>> {
+        self.admission.as_ref().map(MutexHandle::lock)
     }
 
-    /// Give a prepared statement its own reference to the database allocation.
+    pub(super) fn lock(&self) -> LockedState<'_> {
+        let admission = self.admit();
+        LockedState {
+            state: self.state.lock().expect("C connection state"),
+            _admission: admission,
+        }
+    }
+
+    /// Retain the connection allocation independently of the original C owner.
     /// `db` must still have a live owner and have come from Arc::into_raw.
     pub(super) unsafe fn retain(db: *mut sqlite3) -> Arc<Self> {
         let ptr = db.cast::<Self>();
@@ -43,11 +80,14 @@ impl Handle {
 fn opened(out: RuntimeOpenOutcome) -> (c_int, *mut sqlite3) {
     let db = out.connection.map_or(ptr::null_mut(), |runtime| {
         let interrupt = Arc::clone(&runtime.connection().interrupt);
+        let admission = main::sqlite3_db_mutex(runtime.connection()).cloned();
         Arc::into_raw(Arc::new(Handle {
             state: Mutex::new(State {
                 runtime,
+                hooks: Default::default(),
                 error_message: Vec::new(),
             }),
+            admission,
             interrupt,
         }))
         .cast_mut()
@@ -139,6 +179,7 @@ pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
     let State {
         runtime,
         error_message,
+        ..
     } = &mut *state;
     let connection = runtime.connection();
     let rc = main::sqlite3_extended_errcode(Some(connection));
@@ -191,6 +232,74 @@ pub unsafe extern "C" fn sqlite3_interrupt(db: *mut sqlite3) {
     if let Some(handle) = unsafe { Handle::get(db) } {
         main::sqlite3_interrupt(&handle.interrupt);
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_enable_load_extension(db: *mut sqlite3, enabled: c_int) -> c_int {
+    let Some(db) = (unsafe { Handle::get(db) }) else {
+        return misuse("enable_load_extension requires a connection");
+    };
+    engine::loadext::sqlite3_enable_load_extension(db.lock().runtime.connection_mut(), enabled != 0)
+        .0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_file_control(
+    db: *mut sqlite3,
+    schema: *const c_char,
+    op: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(db) = (unsafe { Handle::get(db) }) else {
+        return misuse("file_control requires a connection");
+    };
+    let mut state = db.lock();
+    let connection = state.runtime.connection_mut();
+    let schema = unsafe { c_bytes(schema) };
+    if matches!(
+        op,
+        SQLITE_FCNTL_LOCKSTATE
+            | SQLITE_FCNTL_LAST_ERRNO
+            | SQLITE_FCNTL_MMAP_SIZE
+            | SQLITE_FCNTL_DATA_VERSION
+            | SQLITE_FCNTL_SIZE_LIMIT
+            | SQLITE_FCNTL_RESERVE_BYTES
+    ) && arg.is_null()
+    {
+        return misuse("file_control requires an argument for this operation");
+    }
+    let mut lock = LockLevel::None;
+    let mut version = 0;
+    let mut errno = 0;
+    let request = match op {
+        SQLITE_FCNTL_LOCKSTATE => FileControlRequest::Vfs(FileControl::LockState(&mut lock)),
+        SQLITE_FCNTL_LAST_ERRNO => FileControlRequest::Vfs(FileControl::LastErrno(&mut errno)),
+        SQLITE_FCNTL_MMAP_SIZE => {
+            FileControlRequest::Vfs(FileControl::MmapSize(unsafe { &mut *arg.cast::<i64>() }))
+        }
+        SQLITE_FCNTL_DATA_VERSION => FileControlRequest::DataVersion(&mut version),
+        SQLITE_FCNTL_SIZE_LIMIT => FileControlRequest::Vfs(FileControl::Custom {
+            opcode: op,
+            argument: unsafe { &mut *arg.cast::<i64>() },
+        }),
+        SQLITE_FCNTL_RESERVE_BYTES => {
+            FileControlRequest::ReserveBytes(unsafe { &mut *arg.cast::<c_int>() })
+        }
+        SQLITE_FCNTL_RESET_CACHE => FileControlRequest::ResetCache,
+        _ => return ResultCode::NOTFOUND.0,
+    };
+    let result = part_02::sqlite3_file_control(connection, schema, request);
+    if result.is_ok() {
+        unsafe {
+            match op {
+                SQLITE_FCNTL_LOCKSTATE => arg.cast::<c_int>().write(lock as c_int),
+                SQLITE_FCNTL_LAST_ERRNO => arg.cast::<c_int>().write(errno),
+                SQLITE_FCNTL_DATA_VERSION => arg.cast::<c_uint>().write(version),
+                _ => {}
+            }
+        }
+    }
+    code(result)
 }
 
 const _: fn() = || {

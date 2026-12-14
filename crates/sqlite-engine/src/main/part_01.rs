@@ -2441,8 +2441,13 @@ impl FunctionRegistrations<'_> {
 
 pub enum FunctionCallbacks {
     Scalar(FunctionStep),
+    ScalarMut(core::sqliteint::MutableFunctionStep),
     Aggregate {
         step: FunctionStep,
+        finalize: FunctionFinal,
+    },
+    AggregateMut {
+        step: core::sqliteint::MutableFunctionStep,
         finalize: FunctionFinal,
     },
     Remove,
@@ -2452,11 +2457,15 @@ impl From<FunctionCallbacks> for FunctionImplementation {
     fn from(callbacks: FunctionCallbacks) -> Self {
         match callbacks {
             FunctionCallbacks::Scalar(step) => Self::Scalar(step),
+            FunctionCallbacks::ScalarMut(step) => Self::scalar_mut(step),
             FunctionCallbacks::Aggregate { step, finalize } => Self::Aggregate {
                 step,
                 finalize,
                 window: None,
             },
+            FunctionCallbacks::AggregateMut { step, finalize } => {
+                Self::aggregate_mut(step, finalize, None)
+            }
             FunctionCallbacks::Remove => Self::Disabled,
         }
     }

@@ -260,63 +260,69 @@ impl ConnectionBackup {
         destination_host: &mut impl ConnectionLifecycle,
         source_host: &mut impl ConnectionLifecycle,
     ) -> DbResult<()> {
-        if handle.is_none() {
-            return Ok(());
-        }
-        let (result, finished) = with_pair(destination, source, |destination, source| {
-            let result = (|| {
-                let backup = handle.as_ref().expect("backup is still live");
-                let src_index = backup.check_pair(destination, source)?;
-                let src = source.trees[src_index]
-                    .as_mut()
-                    .expect("pinned backup source");
-                drop(src.enter(&source.locks)?);
-                let dst = backup
-                    .destination_tree
-                    .map(|id| {
-                        tree_index(destination, id)
-                            .ok_or_else(|| misuse("locked backup destination is missing"))
-                    })
-                    .transpose()?;
-                let dst = dst
-                    .map(|index| {
-                        let tree = destination.trees[index]
-                            .as_mut()
-                            .expect("locked backup destination");
-                        drop(tree.enter(&destination.locks)?);
-                        Ok::<_, DbError>(BackupEndpoint {
-                            tree,
-                            locks: &destination.locks,
-                        })
-                    })
-                    .transpose()?;
-                let backup = handle.take().expect("backup is still live");
-                let result = backup.backup.finish_with_read_retention(
-                    BackupEndpoint {
-                        tree: src,
-                        locks: &source.locks,
-                    },
-                    dst,
-                    destination.read_statements > 1,
-                );
-                source.extra_backup_pins -= 1;
-                destination.extra_backup_pins -= 1;
-                destination.set_error(
-                    result
-                        .as_ref()
-                        .err()
-                        .map_or(ResultCode::OK, |error| error.code),
-                    None,
-                );
-                result
-            })();
-            (result, handle.is_none())
-        });
-        if finished {
+        let live = handle.is_some();
+        let result = Self::release(handle, destination, source);
+        if live && handle.is_none() {
             sqlite3_leave_mutex_and_close_zombie(destination, destination_host);
             sqlite3_leave_mutex_and_close_zombie(source, source_host);
         }
         result
+    }
+
+    pub(crate) fn release(
+        handle: &mut Option<Self>,
+        destination: &mut Connection,
+        source: &mut Connection,
+    ) -> DbResult<()> {
+        if handle.is_none() {
+            return Ok(());
+        }
+        with_pair(destination, source, |destination, source| {
+            let backup = handle.as_ref().expect("backup is still live");
+            let src_index = backup.check_pair(destination, source)?;
+            let src = source.trees[src_index]
+                .as_mut()
+                .expect("pinned backup source");
+            drop(src.enter(&source.locks)?);
+            let dst = backup
+                .destination_tree
+                .map(|id| {
+                    tree_index(destination, id)
+                        .ok_or_else(|| misuse("locked backup destination is missing"))
+                })
+                .transpose()?;
+            let dst = dst
+                .map(|index| {
+                    let tree = destination.trees[index]
+                        .as_mut()
+                        .expect("locked backup destination");
+                    drop(tree.enter(&destination.locks)?);
+                    Ok::<_, DbError>(BackupEndpoint {
+                        tree,
+                        locks: &destination.locks,
+                    })
+                })
+                .transpose()?;
+            let backup = handle.take().expect("backup is still live");
+            let result = backup.backup.finish_with_read_retention(
+                BackupEndpoint {
+                    tree: src,
+                    locks: &source.locks,
+                },
+                dst,
+                destination.read_statements > 1,
+            );
+            source.extra_backup_pins -= 1;
+            destination.extra_backup_pins -= 1;
+            destination.set_error(
+                result
+                    .as_ref()
+                    .err()
+                    .map_or(ResultCode::OK, |error| error.code),
+                None,
+            );
+            result
+        })
     }
 }
 

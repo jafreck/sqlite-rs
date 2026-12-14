@@ -2,7 +2,11 @@
 
 #![deny(dead_code)]
 
+mod backup;
 mod connection;
+mod exec;
+mod functions;
+mod hooks;
 mod library;
 mod statement;
 

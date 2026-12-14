@@ -1002,7 +1002,7 @@ impl Statement {
         &mut self,
         host: &mut dyn StatementHost,
         index: i32,
-        input: impl FnOnce() -> DbResult<Option<InputBytes<'static>>>,
+        input: impl FnOnce(usize) -> DbResult<Option<InputBytes<'static>>>,
         length: ByteLength,
         text: Option<TextEncoding>,
         keep_bom: bool,
@@ -1011,7 +1011,8 @@ impl Statement {
         let mut cell = host.make_cell();
         let encoding = text.map(TextEncoding::encoding);
         let result = (|| {
-            set_bytes(&mut cell, input()?, length, encoding, keep_bom)?;
+            let input = input(cell.length_limit())?;
+            set_bytes(&mut cell, input, length, encoding, keep_bom)?;
             if matches!(text, Some(TextEncoding::Utf8Terminated)) {
                 cell.zero_terminate_if_able();
             }
@@ -1030,6 +1031,20 @@ impl Statement {
         result
     }
 
+    /// Read adapter-owned bytes only after unbinding succeeds. The adapter may
+    /// reject a declared length before accessing the caller's buffer.
+    pub fn bind_byte_input(
+        &mut self,
+        host: &mut dyn StatementHost,
+        index: i32,
+        length: ByteLength,
+        text: Option<TextEncoding>,
+        input: impl FnOnce(usize) -> DbResult<Option<InputBytes<'static>>>,
+    ) -> DbResult<()> {
+        let length = text.map_or(length, |text| text_length(length, text.encoding()));
+        self.bind_bytes(host, index, input, length, text, false)
+    }
+
     /// Blob32/64 share explicit-length semantics. SQLite length limits are
     /// bounded by INT_MAX, so an unrepresentable size is still too large.
     pub fn bind_blob(
@@ -1039,13 +1054,12 @@ impl Statement {
         input: Option<InputBytes<'static>>,
         length: u64,
     ) -> DbResult<()> {
-        self.bind_bytes(
+        self.bind_byte_input(
             host,
             index,
-            || Ok(input),
             ByteLength::Exact(saturating_size(length)),
             None,
-            false,
+            |_| Ok(input),
         )
     }
 
@@ -1057,14 +1071,7 @@ impl Statement {
         length: ByteLength,
         encoding: TextEncoding,
     ) -> DbResult<()> {
-        self.bind_bytes(
-            host,
-            index,
-            || Ok(input),
-            text_length(length, encoding.encoding()),
-            Some(encoding),
-            false,
-        )
+        self.bind_byte_input(host, index, length, Some(encoding), |_| Ok(input))
     }
 
     pub fn bind_text64(
@@ -1139,7 +1146,7 @@ impl Statement {
             ValueRef::Blob { prefix, .. } => self.bind_bytes(
                 host,
                 index,
-                || copy(prefix),
+                |_| copy(prefix),
                 ByteLength::Exact(prefix.len()),
                 None,
                 false,
@@ -1153,7 +1160,7 @@ impl Statement {
                 self.bind_bytes(
                     host,
                     index,
-                    || copy(bytes),
+                    |_| copy(bytes),
                     ByteLength::Exact(bytes.len()),
                     Some(encoding),
                     true,
