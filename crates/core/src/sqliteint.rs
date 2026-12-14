@@ -1548,12 +1548,67 @@ pub enum FunctionEncoding {
 
 #[derive(Default)]
 pub struct FunctionRegistry {
+    // Lookups scan in reverse so newly appended overloads are tried first.
     definitions: Vec<FuncDef>,
 }
 
 impl FunctionRegistry {
     pub fn application_functions(&self) -> impl Iterator<Item = &FuncDef> {
         self.definitions.iter().filter(|def| def.is_callable())
+    }
+
+    /// Return the exact application overload, including disabled ones, or insert a
+    /// blank disabled overload without consulting built-ins or fallback matches.
+    /// The caller handles statement invalidation and must leave the overload's key unchanged.
+    pub fn find_or_create_exact(
+        &mut self,
+        name: &[u8],
+        arity: i16,
+        encoding: Encoding,
+    ) -> DbResult<&mut FuncDef> {
+        if !Self::valid_signature(name, arity) {
+            return Err(DbError::new(
+                ResultCode::MISUSE,
+                "invalid function registration",
+            ));
+        }
+        if let Some(index) = self.definitions.iter().rposition(|entry| {
+            entry.arity == arity
+                && entry.encoding == encoding
+                && entry.name.eq_ignore_ascii_case(name)
+        }) {
+            return Ok(&mut self.definitions[index]);
+        }
+
+        let name = match self.canonical_name(name) {
+            Some(name) => name,
+            None => Self::fold_name(name)?,
+        };
+        self.definitions.try_reserve(1)?;
+        let index = self.definitions.len();
+        self.definitions
+            .push(FuncDef::disabled(name, arity, encoding));
+        Ok(&mut self.definitions[index])
+    }
+
+    fn valid_signature(name: &[u8], arity: i16) -> bool {
+        name.len() <= u8::MAX as usize
+            && !name.contains(&0)
+            && (-1..=SQLITE_MAX_FUNCTION_ARG).contains(&arity)
+    }
+
+    fn canonical_name(&self, name: &[u8]) -> Option<Arc<[u8]>> {
+        self.definitions
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(name))
+            .map(|entry| Arc::clone(&entry.name))
+    }
+
+    fn fold_name(name: &[u8]) -> DbResult<Arc<[u8]>> {
+        let mut folded = Vec::new();
+        folded.try_reserve_exact(name.len())?;
+        folded.extend(name.iter().map(u8::to_ascii_lowercase));
+        Ok(Arc::from(folded))
     }
 
     pub fn find_function<'a>(
@@ -1648,9 +1703,7 @@ impl FunctionRegistry {
         prefer_builtin: bool,
         mut expire_statements: impl FnMut(),
     ) -> DbResult<()> {
-        if definition.name.len() > u8::MAX as usize
-            || definition.name.contains(&0)
-            || !(-1..=SQLITE_MAX_FUNCTION_ARG).contains(&definition.arity)
+        if !Self::valid_signature(&definition.name, definition.arity)
             || matches!(definition.implementation, FunctionImplementation::Inline(_))
         {
             return Err(DbError::new(
@@ -1660,11 +1713,7 @@ impl FunctionRegistry {
         }
         let EncodingList { values, count } = EncodingList::new(encodings);
         let extra_flags = definition.flags & !SQLITE_FUNC_ENCMASK;
-        let mut canonical_name = self
-            .definitions
-            .iter()
-            .find(|entry| entry.name.eq_ignore_ascii_case(&definition.name))
-            .map(|entry| Arc::clone(&entry.name));
+        let mut canonical_name = self.canonical_name(&definition.name);
         for encoding in values.into_iter().take(count) {
             let existing = self.find_function(
                 builtins,
@@ -1689,10 +1738,7 @@ impl FunctionRegistry {
             }
             if canonical_name.is_none() {
                 let name = if definition.name.iter().any(u8::is_ascii_uppercase) {
-                    let mut folded = Vec::new();
-                    folded.try_reserve_exact(definition.name.len())?;
-                    folded.extend(definition.name.iter().map(u8::to_ascii_lowercase));
-                    Arc::from(folded)
+                    Self::fold_name(&definition.name)?
                 } else {
                     Arc::clone(&definition.name)
                 };
@@ -6499,6 +6545,104 @@ mod tests {
         assert!(registry
             .application_functions()
             .all(|def| Arc::ptr_eq(&name, &def.name)));
+    }
+
+    #[test]
+    fn exact_application_overload_reuses_disabled_entry_without_touching_builtin() {
+        let mut builtins = FuncDefHash::default();
+        let mut builtin = scalar(b"mixed\xff", 1, None);
+        let encoding = builtin.encoding;
+        builtin.flags = encoding as u32 | SQLITE_FUNC_BUILTIN;
+        builtins.insert(builtin).unwrap();
+
+        let mut registry = FunctionRegistry::default();
+        let entry = registry
+            .find_or_create_exact(b"MiXeD\xff", 1, encoding)
+            .unwrap();
+        assert_eq!(&*entry.name, b"mixed\xff");
+        assert_eq!((entry.arity, entry.encoding), (1, encoding));
+        assert_eq!(entry.flags, encoding as u32);
+        assert!(!entry.is_callable());
+        assert!(entry.destructor.is_none());
+        entry.flags |= SQLITE_FUNC_CONSTANT;
+
+        assert!(matches!(
+            registry.find_function(&builtins, b"MIXED\xff", 1, encoding, false),
+            FunctionResolution::Disabled(_)
+        ));
+        let entry = registry
+            .find_or_create_exact(b"MIXED\xff", 1, encoding)
+            .unwrap();
+        assert!(!entry.is_callable());
+        assert_eq!(entry.flags, encoding as u32 | SQLITE_FUNC_CONSTANT);
+        entry.implementation = scalar(b"", 0, None).implementation;
+
+        let definition = |prefer_builtin| {
+            registry
+                .find_function(&builtins, b"mixed\xff", 1, encoding, prefer_builtin)
+                .callable()
+                .unwrap()
+        };
+        assert_eq!(
+            definition(false).flags,
+            encoding as u32 | SQLITE_FUNC_CONSTANT
+        );
+        assert_eq!(
+            definition(true).flags,
+            encoding as u32 | SQLITE_FUNC_BUILTIN
+        );
+    }
+
+    #[test]
+    fn exact_application_overload_is_inserted_ahead_of_arity_and_encoding_fallbacks() {
+        let builtins = FuncDefHash::default();
+        let mut registry = FunctionRegistry::default();
+        let name = b"fn";
+        for (arity, encoding) in [(-1, Encoding::Utf16Be), (1, Encoding::Utf16Le)] {
+            registry
+                .create_func(
+                    &builtins,
+                    scalar(name, arity, None),
+                    FunctionEncoding::One(encoding),
+                    false,
+                    false,
+                    || panic!("a new overload cannot expire statements"),
+                )
+                .unwrap();
+        }
+
+        let entry = registry
+            .find_or_create_exact(name, 1, Encoding::Utf16Be)
+            .unwrap();
+        assert!(!entry.is_callable());
+        entry.implementation = scalar(name, 1, None).implementation;
+        let name_only = registry
+            .find_function(&builtins, name, -2, Encoding::Utf8, false)
+            .callable()
+            .unwrap();
+        assert_eq!(
+            (name_only.arity, name_only.encoding),
+            (1, Encoding::Utf16Be)
+        );
+        assert_eq!(registry.application_functions().count(), 3);
+    }
+
+    #[test]
+    fn exact_application_overload_rejects_invalid_signatures() {
+        let mut registry = FunctionRegistry::default();
+        let long_name = [b'a'; 256];
+        for (name, arity) in [
+            (&b"fn"[..], -2),
+            (&b"fn"[..], SQLITE_MAX_FUNCTION_ARG + 1),
+            (&b"fn\0"[..], 1),
+            (long_name.as_slice(), 1),
+        ] {
+            assert!(matches!(
+                registry.find_or_create_exact(name, arity, Encoding::Utf8),
+                Err(error) if error.code == ResultCode::MISUSE
+            ));
+        }
+        assert!(registry.definitions.is_empty());
     }
 
     #[test]
