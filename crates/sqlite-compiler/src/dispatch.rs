@@ -2,14 +2,18 @@ use std::ops::Range;
 
 use core::malloc::ConnectionMemory;
 use core::sqliteint::{
-    DbError, DbId, DbResult, Parse, ParseTail, ResultCode, SchemaFlags, SchemaLoadState, StatementId,
+    DbError, DbId, DbResult, Index, Parse, ParseMode, ParseTail, ResultCode, SchemaFlags,
+    SchemaLoadState, StatementId, Table,
 };
 use core::sqlitelimit::SQLITE_MAX_VDBE_OP;
 use core::util::fault_sim;
 use syntax::parse::part_01::{
     GrammarActions, Minor, ParseError, ParserTrace, Reduction, ReductionDiagnostic, StackEntry,
 };
-use syntax::tokenize::{sqlite3_run_parser, ParseOptions, ParseOutput, StatementStatus};
+use syntax::parse::TokenKind;
+use syntax::tokenize::{
+    sqlite3_get_token, sqlite3_run_parser, ParseOptions, ParseOutput, StatementStatus,
+};
 use vm::vdbeaux::part_01::PreparedCode;
 use vm::vdbeint::ExplainMode;
 
@@ -68,6 +72,70 @@ pub fn prepare_first<'sql>(
     options: CompileOptions<'_>,
 ) -> CompileOutput<'sql> {
     compile_first(sql, host, options, &mut CompilerActions::default())
+}
+
+/// Parse the first `CREATE TABLE` for a virtual-table module without installing
+/// schema objects or generating VM code. Only the parser options apply.
+///
+/// The returned table is an ordinary, transient descriptor. Its primary-key
+/// index, if any, is returned separately with a statement-local table ID;
+/// the caller must rebind the index before installing it.
+pub fn parse_vtab_declaration(
+    sql: &[u8],
+    host: &mut dyn CompileHost,
+    options: CompileOptions<'_>,
+) -> DbResult<(Table, Option<Index>)> {
+    let mut prefix = sql;
+    for expected in [TokenKind::Create, TokenKind::Table] {
+        loop {
+            let (kind, len) = sqlite3_get_token(prefix);
+            prefix = &prefix[len..];
+            match kind {
+                TokenKind::Space | TokenKind::Comment => {}
+                _ if kind == expected => break,
+                _ => return Err(DbError::new(ResultCode::ERROR, "syntax error")),
+            }
+        }
+    }
+
+    let mut parse = Parse {
+        prep_flags: options.parser.prep_flags,
+        query_loop_estimate: 1,
+        disable_triggers: true,
+        ..Parse::default()
+    };
+    let result = (|| {
+        let mut state = CompileState::new(host, &mut parse, 0);
+        let mut context = CompileContext::new(
+            &mut state,
+            ParseOptions {
+                nested: false,
+                ..options.parser
+            },
+            ParseTail {
+                mode: ParseMode::DeclareVtab,
+                ..ParseTail::default()
+            },
+            0,
+        );
+        run_reductions(sql, &mut context, &mut CompilerActions::default())
+            .result
+            .map_err(|error| error.error)?;
+        context.validate_planning_catalog()?;
+        let tail = context.into_tail();
+        state.check_error()?;
+        let table = tail.new_table.ok_or_else(|| {
+            DbError::new(
+                ResultCode::ERROR,
+                "expected a virtual-table column declaration",
+            )
+        })?;
+        Ok((table, tail.new_index))
+    })();
+    for cleanup in parse.cleanup.drain(..).rev() {
+        cleanup.run();
+    }
+    result
 }
 
 /// Semantic reduction backend. Lowering state lives in the context, and values

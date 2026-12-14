@@ -275,7 +275,7 @@ impl CompileActions for CompilerActions {
         let rule = reduction.rule.number();
         let look = reduction.lookahead.token;
         if reduction.rule == Rule::FINISH_STATEMENT {
-            if !ctx.tail().mode.in_rename_object() {
+            if !ctx.tail().mode.is_special() {
                 catalog::finish_coding(ctx, self)?;
             }
             return Ok(Minor::Empty);

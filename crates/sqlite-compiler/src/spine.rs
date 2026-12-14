@@ -4,7 +4,7 @@ use std::{
     mem,
     num::{NonZeroU16, NonZeroU32},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 use core::malloc::ConnectionMemory;
@@ -42,6 +42,7 @@ const LENGTH_LIMIT: usize = 0;
 const EXPR_DEPTH_LIMIT: usize = 3;
 const TRIGGER_DEPTH_LIMIT: usize = 10;
 const TRANSIENT_TABLE_BIT: u32 = 1 << 31;
+static DECLARATION_SCHEMA_LOAD: LazyLock<SchemaInitInfo> = LazyLock::new(SchemaInitInfo::default);
 
 enum Draft<'a> {
     Pending(&'a mut Parse<'static>),
@@ -423,6 +424,9 @@ impl<'scope, 'sql, 'draft> CompileContext<'scope, 'sql, 'draft> {
         }
         if let Some(rename) = &self.rename_capture {
             view.schema_load = &rename.schema;
+        } else if self.tail.mode.in_declare_vtab() {
+            // A declaration is not the CREATE statement of a stored schema row.
+            view.schema_load = &DECLARATION_SCHEMA_LOAD;
         }
         view
     }
@@ -1543,6 +1547,12 @@ impl<'scope, 'sql, 'draft> CompileContext<'scope, 'sql, 'draft> {
         &mut self,
         edit: impl FnOnce(&mut VdbeBuilder<'_, 'static>, &mut dyn CompileHost) -> DbResult<T>,
     ) -> DbResult<T> {
+        if self.tail.mode.in_declare_vtab() {
+            return Err(DbError::new(
+                ResultCode::INTERNAL,
+                "virtual-table declarations cannot emit VM bytecode",
+            ));
+        }
         if self.rename_capture.is_some() {
             return Err(DbError::new(
                 ResultCode::INTERNAL,

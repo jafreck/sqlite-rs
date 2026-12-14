@@ -1748,6 +1748,9 @@ where
         (load.busy != SchemaLoadState::Idle, load.new_root_page)
     };
     let as_select = matches!(&end, TableEnd::AsSelect(_));
+    if as_select && context.tail().mode.in_declare_vtab() {
+        return Err(sql_error("virtual-table declarations require explicit columns"));
+    }
     if !as_select {
         let name = copy_bytes(&context.transient_table(id)?.name)?;
         if shadow_table_name(context, &name, Some(db))? {
@@ -1816,6 +1819,21 @@ where
         }
     }
 
+    if context.tail().mode.in_declare_vtab() {
+        let primary_key = draft.indexes.indexes.pop();
+        if !draft.indexes.indexes.is_empty()
+            || primary_key
+                .as_ref()
+                .is_some_and(|index| !index.is_primary_key())
+        {
+            return Err(internal("unexpected indexes in virtual-table declaration"));
+        }
+        let table = context.take_transient_table(id)?;
+        let tail = context.tail();
+        tail.new_table = Some(table);
+        tail.new_index = primary_key;
+        return Ok(None);
+    }
     if loading {
         let table = context.take_transient_table(id)?;
         let indexes = std::mem::take(&mut draft.indexes.indexes);

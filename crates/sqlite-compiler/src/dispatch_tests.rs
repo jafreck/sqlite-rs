@@ -36,9 +36,9 @@ use crate::build::{
 use crate::spine::{CompileState, RenameObject};
 use crate::whereint::{ComparisonCollation, VtabPlanAttempt};
 use crate::{
-    compile_first, prepare_first, CatalogSchema, CompileActions, CompileContext, CompileHost, CompileOptions,
-    CompileOutput, CompileStatement, SchemaObject, VtabConstraint, VtabConstraintUse, VtabDistinct,
-    VtabPlan, VtabPlanRequest, ReprepareMode,
+    compile_first, parse_vtab_declaration, prepare_first, CatalogSchema, CompileActions,
+    CompileContext, CompileHost, CompileOptions, CompileOutput, CompileStatement, ReprepareMode,
+    SchemaObject, VtabConstraint, VtabConstraintUse, VtabDistinct, VtabPlan, VtabPlanRequest,
 };
 
 #[path = "select/audit_tests.rs"]
@@ -1714,6 +1714,123 @@ fn prepare_installs_stored_schema_and_rejects_duplicate_columns() {
     let Err(error) = error else { panic!("duplicate column compiled") };
     assert_eq!(error.error.code, ResultCode::ERROR);
     assert!(error.error.message_bytes().windows(b"duplicate column".len()).any(|part| part == b"duplicate column"));
+}
+
+#[test]
+fn vtab_declaration_returns_transient_descriptors_without_schema_writes() {
+    let mut host = with_attached_schemas(Host {
+        table: Some(ordinary_table()),
+        init: SchemaInitInfo {
+            db: Some(DbId::MAIN),
+            new_root_page: 5,
+            busy: SchemaLoadState::Loading,
+            ..SchemaInitInfo::default()
+        },
+        schema_table_install: Some(|_, _, _, _, _| panic!("declaration installed a table")),
+        limits: core::sqlitelimit::HARD_LIMITS,
+        ddl_collations: Some(Box::new(crate::delete::tests::Host::new())),
+        ..Host::default()
+    });
+    host.schema
+        .tables
+        .insert(b"t".as_slice().into(), Some(TABLE))
+        .unwrap();
+    let sql = b"/* module schema */ cReAtE -- comment\n TABLE main.t(\
+                a TEXT, b INT, payload BLOB UNIQUE CHECK (missing_column), \
+                PRIMARY KEY (b,a)) WITHOUT ROWID; DROP TABLE t;";
+    let (table, index) = parse_vtab_declaration(sql, &mut host, options()).unwrap();
+
+    assert!(table.is_ordinary());
+    assert_eq!(table.name.as_ref(), b"t");
+    assert_eq!(table.root, SchemaRoot::Unassigned);
+    assert_eq!(table.columns[0].affinity, Affinity::Text);
+    assert_eq!(table.columns[1].affinity, Affinity::Integer);
+    assert!(!table.has_rowid());
+    assert!(!table.visible_rowid());
+    assert!(table.checks_or_view_column_names.0.is_empty());
+    assert!(table.indexes.is_empty());
+    let index = index.expect("PRIMARY KEY descriptor");
+    assert!(index.is_primary_key());
+    assert!(CompileContext::is_transient_table_id(index.table));
+    assert_eq!(index.root, SchemaRoot::Unassigned);
+    assert_eq!(index.key_columns, 2);
+    assert_eq!(
+        index.columns,
+        [
+            IndexedColumn::Column(1),
+            IndexedColumn::Column(0),
+            IndexedColumn::Column(2),
+        ]
+    );
+    assert_eq!(host.init.busy, SchemaLoadState::Loading);
+    assert_eq!(host.schema.tables.find(b"t"), Some(&TABLE));
+    assert_eq!(host.schema.indexes.count(), 0);
+}
+
+#[test]
+fn vtab_declaration_converts_an_integer_rowid_alias_only_for_without_rowid() {
+    let mut host = with_attached_schemas(Host {
+        limits: core::sqlitelimit::HARD_LIMITS,
+        ddl_collations: Some(Box::new(crate::delete::tests::Host::new())),
+        ..Host::default()
+    });
+    let (table, index) = parse_vtab_declaration(
+        b"CREATE TABLE t(id INTEGER PRIMARY KEY)",
+        &mut host,
+        options(),
+    )
+    .unwrap();
+    assert_eq!(table.integer_primary_key_column, Some(0));
+    assert!(index.is_none());
+
+    let (table, index) = parse_vtab_declaration(
+        b"CREATE TABLE t(id INTEGER PRIMARY KEY) WITHOUT ROWID",
+        &mut host,
+        options(),
+    )
+    .unwrap();
+    assert_eq!(table.integer_primary_key_column, None);
+    let index = index.expect("converted INTEGER PRIMARY KEY");
+    assert!(index.is_primary_key());
+    assert_eq!(index.key_columns, 1);
+    assert_eq!(index.columns, [IndexedColumn::Column(0)]);
+}
+
+#[test]
+fn vtab_declaration_rejects_non_declarations_and_preserves_parse_errors() {
+    let mut host = with_attached_schemas(Host {
+        limits: core::sqlitelimit::HARD_LIMITS,
+        ..Host::default()
+    });
+    for sql in [
+        b"CREATE TEMP TABLE t(a)".as_slice(),
+        b"CREATE VIRTUAL TABLE t USING module",
+        b";CREATE TABLE t(a)",
+    ] {
+        let error = parse_vtab_declaration(sql, &mut host, options()).unwrap_err();
+        assert_eq!(error.code, ResultCode::ERROR);
+        assert_eq!(error.message_bytes(), b"syntax error");
+    }
+    assert_eq!(host.schema_reads, 0);
+
+    for (sql, message) in [
+        (
+            b"CREATE TABLE t AS SELECT 1".as_slice(),
+            b"virtual-table declarations require explicit columns".as_slice(),
+        ),
+        (
+            b"CREATE TABLE t(a, b AS (a + 1))",
+            b"virtual tables cannot use computed columns",
+        ),
+        (
+            b"CREATE TABLE t(a) WITHOUT ROWID",
+            b"PRIMARY KEY missing on table t",
+        ),
+    ] {
+        let error = parse_vtab_declaration(sql, &mut host, options()).unwrap_err();
+        assert_eq!(error.code, ResultCode::ERROR);
+        assert_eq!(error.message_bytes(), message);
+    }
 }
 
 fn schema_replay_host(kind: &'static [u8], name: &'static [u8], root: u32) -> Host {

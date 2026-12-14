@@ -8,8 +8,8 @@ mod host;
 pub(crate) mod spine;
 
 pub use dispatch::{
-    compile_first, prepare_first, CompileActions, CompileOptions, CompileOutput, CompileStatement,
-    ReprepareMode,
+    compile_first, parse_vtab_declaration, prepare_first, CompileActions, CompileOptions,
+    CompileOutput, CompileStatement, ReprepareMode,
 };
 pub use host::{
     CatalogSchema, CompileHost, SchemaObject, VtabConstraint, VtabConstraintUse, VtabDistinct,
