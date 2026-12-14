@@ -812,9 +812,7 @@ fn fts3_checksum_entry(
         checksum = checksum.wrapping_mul(9).wrapping_add(value as u64);
     }
     for &byte in term {
-        checksum = checksum
-            .wrapping_mul(9)
-            .wrapping_add((byte as std::ffi::c_char) as u64);
+        checksum = checksum.wrapping_mul(9).wrapping_add(byte as i8 as u64);
     }
     checksum
 }
@@ -2264,6 +2262,11 @@ mod tests {
             assert!(host.script.is_empty());
             assert!(host.shadow.blocks.is_empty());
         }
+    }
+
+    #[test]
+    fn checksum_sign_extends_high_term_bytes() {
+        assert_eq!(fts3_checksum_entry(b"\xffa", 0, 0, 0, 0, 0), 88);
     }
 
     #[test]

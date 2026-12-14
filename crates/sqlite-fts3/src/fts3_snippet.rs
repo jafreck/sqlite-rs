@@ -969,7 +969,7 @@ impl MatchinfoFlag {
                 let len = sqlite3_snprintf(
                     &mut buf,
                     b"unrecognized matchinfo request: %c",
-                    &[PrintfArg::Integer(i64::from(byte as std::ffi::c_char))],
+                    &[PrintfArg::Integer(i64::from(byte as i8))],
                     &mut PrintfContext::default(),
                 )?;
                 let mut message = Vec::new();
@@ -2276,6 +2276,11 @@ mod tests {
                 b'z',
                 ResultCode::ERROR,
                 b"unrecognized matchinfo request: z".as_slice(),
+            ),
+            (
+                0xff,
+                ResultCode::ERROR,
+                b"unrecognized matchinfo request: \xf7\xbf\xbf\xbf".as_slice(),
             ),
         ] {
             let arg = Mem::from_value(Value::Blob(vec![format]), Default::default());

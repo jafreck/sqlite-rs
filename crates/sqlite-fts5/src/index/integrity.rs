@@ -26,7 +26,6 @@ use core::sqliteint::{
     DbError, DbResult, Encoding, FuncDef, FunctionContext, FunctionImplementation, FunctionValue,
     ResultCode, SqlHost, StatementId, StepOutcome, Value,
 };
-use std::ffi::c_char;
 use std::sync::Arc;
 
 const LEAF_HEADER: usize = 4;
@@ -47,7 +46,7 @@ pub fn sqlite3_fts5_index_entry_cksum(
         sum = add(sum, i64::from(FTS5_MAIN_PREFIX) + i64::from(index));
     }
     for &byte in term {
-        sum = add(sum, i64::from(byte as c_char));
+        sum = add(sum, i64::from(byte as i8));
     }
     sum
 }
@@ -1492,14 +1491,9 @@ mod tests {
 
     #[test]
     fn checksum_uses_wrapping_c_arithmetic_and_an_optional_prefix() {
-        let expected = if c_char::MIN == 0 {
-            -5874_i64
-        } else {
-            -6130_i64
-        };
         assert_eq!(
             sqlite3_fts5_index_entry_cksum(-1, 0, 0, 0, &[0xff]),
-            expected as u64
+            -6130_i64 as u64
         );
         assert_eq!(sqlite3_fts5_index_entry_cksum(1, 0, 0, -1, b"0a"), 7090);
         assert_eq!(sqlite3_fts5_index_entry_cksum(1, 0, 0, 0, b"a"), 7090);

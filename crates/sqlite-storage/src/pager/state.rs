@@ -11,7 +11,7 @@ use core::sqliteint::{
     BackupObserver, Bitvec as _, BusyHandler, DbError, DbResult, FileName, ResultCode,
 };
 use core::sqlitelimit::SQLITE_MAX_PAGE_SIZE;
-use std::ffi::{c_char, OsStr};
+use std::ffi::OsStr;
 use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -442,7 +442,7 @@ impl PagerAccess {
             .map_err(|_| DbError::new(ResultCode::MISUSE, "super-journal filename is too long"))?;
         let checksum = name
             .iter()
-            .fold(0u32, |sum, &b| sum.wrapping_add(b as c_char as u32));
+            .fold(0u32, |sum, &b| sum.wrapping_add(b as i8 as u32));
         self.super_journal_written = true;
         if self.full_sync {
             self.journal_offset = header_offset(self)
@@ -784,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn super_journal_uses_native_checksum_and_accepts_either_byte_sign() {
+    fn super_journal_writes_signed_checksum_and_accepts_either_byte_sign() {
         let dir = TestDir::new();
         let mut pager = dir.pager();
         let (file, _) = os_open(
@@ -813,14 +813,9 @@ mod tests {
             pending
         );
         let ascii_sum: u32 = b"-mj0123459ab".iter().map(|&b| u32::from(b)).sum();
-        let native = if c_char::MIN < 0 {
-            ascii_sum - 1
-        } else {
-            ascii_sum + 255
-        };
         assert_eq!(
             read_u32(|at, out| journal.read(at, out), end - 12).unwrap(),
-            native
+            ascii_sum - 1
         );
         for checksum in [ascii_sum - 1, ascii_sum + 255, ascii_sum] {
             write_u32(journal, end - 12, checksum).unwrap();

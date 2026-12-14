@@ -272,9 +272,9 @@ impl<'key, T> Fts3Hash<'key, T> {
 }
 
 fn hash(key: &[u8]) -> usize {
-    let raw = key.iter().fold(0u32, |hash, &byte| {
-        (hash << 3) ^ hash ^ (byte as std::ffi::c_char as i32 as u32)
-    });
+    let raw = key
+        .iter()
+        .fold(0u32, |hash, &byte| (hash << 3) ^ hash ^ (byte as i8 as u32));
     (raw & 0x7fff_ffff) as usize
 }
 
@@ -303,6 +303,11 @@ fn string_keys_equal(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_sign_extends_high_bytes() {
+        assert_eq!(hash(b"\xffa"), 0x66);
+    }
 
     #[test]
     fn preserves_bucket_chain_order_through_growth_and_removal() {
