@@ -1073,7 +1073,10 @@ impl PagerAccess {
         });
         match result {
             Err(error) if error.code == ResultCode::NOTFOUND => Ok(()),
-            Ok(()) if moved != 0 => Err(DbError::new(READONLY_DBMOVED, "database file has moved")),
+            Ok(()) if moved != 0 => Err(DbError::new(
+                READONLY_DBMOVED,
+                "attempt to write a readonly database",
+            )),
             result => result,
         }
     }
@@ -1335,6 +1338,7 @@ mod tests {
     };
 
     const DB: &[u8] = b"/pager-test";
+    const RETARGETED: &[u8] = b"/retargeted";
     const JOURNAL: &[u8] = b"/pager-test-journal";
     const WAL: &[u8] = b"/pager-test-wal";
     const PAGE: usize = SQLITE_DEFAULT_PAGE_SIZE as usize;
@@ -1367,6 +1371,7 @@ mod tests {
     #[derive(Default)]
     struct Model {
         files: BTreeMap<Vec<u8>, Vec<u8>>,
+        alias_targets: VecDeque<&'static [u8]>,
         events: Vec<Event>,
         blocked: VecDeque<LockLevel>,
         actual_db_lock: Option<LockLevel>,
@@ -1487,10 +1492,19 @@ mod tests {
             }
             Ok(model.files.contains_key(name))
         }
-        fn full_pathname(&self, _: &Path, _: usize) -> DbResult<FullPath> {
+        fn full_pathname(&self, name: &Path, _: usize) -> DbResult<FullPath> {
+            let name = name.as_os_str().as_bytes();
+            let (path, resolved_symlink) = match name {
+                b"/alias" => (
+                    self.model.lock().unwrap().alias_targets.pop_front().unwrap(),
+                    true,
+                ),
+                RETARGETED => (name, false),
+                _ => (DB, self.symlink),
+            };
             Ok(FullPath {
-                path: PathBuf::from(OsStr::from_bytes(DB)),
-                resolved_symlink: self.symlink,
+                path: PathBuf::from(OsStr::from_bytes(path)),
+                resolved_symlink,
             })
         }
         fn randomness(&self, output: &mut [u8]) -> DbResult<usize> {
@@ -1646,7 +1660,7 @@ mod tests {
                     opcode: FCNTL_PDB,
                     argument,
                 } => {
-                    assert_eq!(self.name, DB);
+                    assert!(self.name == DB || self.name == RETARGETED);
                     let connection = *argument.downcast_ref::<ConnectionId>().unwrap();
                     self.model
                         .lock()
@@ -1794,6 +1808,46 @@ mod tests {
 
     fn disk(vfs: Arc<dyn Vfs>) -> PagerAccess {
         open(vfs, Some(&filename(DB)), 0, OpenFlags::READ_WRITE).unwrap()
+    }
+
+    #[test]
+    fn shared_cache_uses_the_opened_path_when_a_symlink_is_retargeted() {
+        if !isolated("shared_cache_uses_the_opened_path_when_a_symlink_is_retargeted") {
+            return;
+        }
+        let (vfs, ops) = fixture(Vec::new(), 512);
+        ops.0.lock().unwrap().alias_targets.extend([DB, RETARGETED]);
+        let open = |locks: &mut BtreeLocks, path: &[u8]| {
+            transaction::open(
+                locks,
+                vfs.clone(),
+                Some(&filename(path)),
+                0,
+                OpenFlags::READ_WRITE
+                    | OpenFlags::MAIN_DB
+                    | OpenFlags::CREATE
+                    | OpenFlags::from_bits(0x0002_0000),
+            )
+            .unwrap()
+        };
+        let mut alias_locks = BtreeLocks::default();
+        let mut old_locks = BtreeLocks::default();
+        let mut new_locks = BtreeLocks::default();
+        let alias = open(&mut alias_locks, b"/alias");
+        let old = open(&mut old_locks, DB);
+        let new = open(&mut new_locks, RETARGETED);
+        assert_eq!(mutation::filename(&alias).unwrap().path.as_ref(), RETARGETED);
+        assert_ne!(alias.id(), old.id());
+        assert_eq!(alias.id(), new.id());
+        for (tree, mut locks) in [(alias, alias_locks), (old, old_locks), (new, new_locks)] {
+            transaction::close(
+                &mut locks,
+                tree,
+                ClosePolicy::Checkpoint,
+                &InterruptFlag::default(),
+            )
+            .unwrap();
+        }
     }
 
     #[test]

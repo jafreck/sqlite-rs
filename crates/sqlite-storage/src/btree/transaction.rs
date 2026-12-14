@@ -298,28 +298,49 @@ pub fn open_with_options(
     let path = full
         .as_ref()
         .map_or(name.path.as_ref(), |full| full.path.as_os_str().as_bytes());
-    match find_or_reserve_cache(locks, &vfs, path)? {
-        SharedOpen::Attached(tree) => {
-            let guard = tree.enter(locks)?;
-            with_shared(&tree, &guard, |shared| {
-                if shared.schema.is_none() {
-                    shared.pager.set_cache_size(SQLITE_DEFAULT_CACHE_SIZE);
-                }
-                Ok(())
-            })?;
-            notify_database_open(&tree, &guard);
-            Ok(tree)
-        }
+    let (tree, reused) = match find_or_reserve_cache(locks, &vfs, path)? {
+        SharedOpen::Attached(tree) => (tree, true),
         SharedOpen::Reserved(opening) => {
             let cache = Arc::new(open_shared(
-                vfs, filename, flags, vfs_flags, mmap_limit, true,
+                Arc::clone(&vfs),
+                filename,
+                flags,
+                vfs_flags,
+                mmap_limit,
+                true,
             )?);
-            let tree = Btree::attach(locks, Arc::clone(&cache))?;
-            opening.publish(&cache);
-            notify_database_open(&tree, &tree.enter(locks)?);
-            Ok(tree)
+            let reservation = {
+                let shared = cache.state.lock()?;
+                let opened = shared.pager.filename(false).expect("named shared pager");
+                if opened.path.as_ref() == path {
+                    SharedOpen::Reserved(opening)
+                } else {
+                    // xFullPathname may have resolved a different target at pager open.
+                    drop(opening);
+                    find_or_reserve_cache(locks, &vfs, &opened.path)?
+                }
+            };
+            match reservation {
+                SharedOpen::Attached(tree) => (tree, true),
+                SharedOpen::Reserved(opening) => {
+                    let tree = Btree::attach(locks, Arc::clone(&cache))?;
+                    opening.publish(&cache);
+                    (tree, false)
+                }
+            }
         }
+    };
+    let guard = tree.enter(locks)?;
+    if reused {
+        with_shared(&tree, &guard, |shared| {
+            if shared.schema.is_none() {
+                shared.pager.set_cache_size(SQLITE_DEFAULT_CACHE_SIZE);
+            }
+            Ok(())
+        })?;
     }
+    notify_database_open(&tree, &guard);
+    Ok(tree)
 }
 
 fn notify_database_open(tree: &Btree, guard: &BtreeGuard<'_>) {

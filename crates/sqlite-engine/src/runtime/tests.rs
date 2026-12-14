@@ -1,5 +1,5 @@
 use super::*;
-use crate::main::part_01::{sqlite3_errcode, sqlite3_errmsg};
+use crate::main::part_01::{sqlite3_errcode, sqlite3_errmsg, sqlite3_extended_errcode};
 use core::sqliteint::{
     AuthorizerDecision, AuthorizerRequest, ChangeOp, DbId, FunctionContext, FunctionValue,
     PreUpdate,
@@ -1014,6 +1014,73 @@ fn deleting_from_a_read_only_database_reports_the_standard_diagnostic() {
     )
     .unwrap();
     assert_eq!(values, [b"123".to_vec()]);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn writing_a_moved_database_reports_readonly_without_losing_the_extended_code() {
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    struct MovedFile(PathBuf);
+    impl Drop for MovedFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_file(self.0.with_extension("moved"));
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("engine-moved-{}.db", std::process::id()));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let file = MovedFile(path);
+    let opened = ConnectionRuntime::open(Some(file.0.as_os_str().as_bytes()));
+    assert_eq!(opened.code, ResultCode::OK);
+    let mut db = opened.connection.unwrap();
+    db.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(1)"), None)
+        .unwrap();
+    let moved = file.0.with_extension("moved");
+    fs::rename(&file.0, &moved).unwrap();
+    let error = db.exec(Some(b"UPDATE t SET x=2"), None).unwrap_err();
+    assert_eq!(error.code, ResultCode::READONLY);
+    assert_eq!(error.message_bytes(), b"attempt to write a readonly database");
+    assert_eq!(
+        sqlite3_extended_errcode(Some(db.connection())),
+        ResultCode(ResultCode::READONLY.0 | (4 << 8))
+    );
+    fs::rename(moved, &file.0).unwrap();
+    db.exec(Some(b"UPDATE t SET x=2"), None).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn mixed_numeric_index_sorts_large_values_without_rounding_integers() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(a INTEGER PRIMARY KEY, b); CREATE INDEX t_b ON t(b);
+              WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4)
+              INSERT INTO t SELECT i, 100000000000000005.0 FROM n
+              WHERE i NOT IN (2,6,8) AND i NOT IN (4,10);
+              INSERT INTO t VALUES (2, 100000000000000001), (4, 100000000000000005);",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"SELECT a FROM t ORDER BY b"),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"1", b"3", b"2", b"4"]);
     assert_eq!(db.close(), ResultCode::OK);
 }
 

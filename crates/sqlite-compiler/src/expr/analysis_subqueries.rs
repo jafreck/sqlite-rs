@@ -22,7 +22,9 @@ use syntax::parse::{
 use vm::{Instruction, Label, Opcode, Operand, ProgramBuilder, SubroutineSignature, P4};
 use Operand::{Address, Cursor, Int, Label as Jump, Register as Reg};
 
-use super::ast_affinity::{compare_affinity, vector_field_subexpr, with_binary_comparison_collation};
+use super::ast_affinity::{
+    compare_affinity, vector_field_subexpr, with_binary_comparison_collation, with_expr_collation,
+};
 use super::emit::{ExprCodeState, ExprEmitServices, ExprEmitter};
 use super::matching_aggregates::{
     clear_temp_reg_cache, expr_compare, get_temp_reg, release_temp_reg, ExprComparison,
@@ -1477,8 +1479,8 @@ pub(crate) fn code_rhs_of_in(
             });
         }
     } else {
-        fields.push(context.with_collations(|parse, host| {
-            let collation = match host.expr_coll_seq(parse, left)? {
+        fields.push(with_expr_collation(context, left, |seq| {
+            let collation = match seq {
                 Some(collation) => KeyCollation::Named(copy_bytes(collation.name)?),
                 None => KeyCollation::IntrinsicBinary,
             };
@@ -1949,8 +1951,8 @@ fn emit_lhs(
 }
 
 fn list_comparison_collation(context: &mut Context<'_, '_, '_>, left: &Expr) -> DbResult<P4> {
-    context.with_collations(|parse, host| {
-        Ok(match host.expr_coll_seq(parse, left)? {
+    with_expr_collation(context, left, |seq| {
+        Ok(match seq {
             Some(collation) => P4::Collation {
                 name: Arc::from(copy_bytes(collation.name)?),
                 encoding: collation.encoding,

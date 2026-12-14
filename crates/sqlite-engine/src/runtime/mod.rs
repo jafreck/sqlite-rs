@@ -555,8 +555,12 @@ impl ConnectionRuntime {
     }
 
     pub fn finalize(&mut self, id: StatementId) -> DbResult<()> {
-        let result = self.operate(id, true, |statement, host| (None, statement.finalize(host)));
+        let result = self.finalize_statement(id);
         self.mask_result(result)
+    }
+
+    fn finalize_statement(&mut self, id: StatementId) -> DbResult<()> {
+        self.operate(id, true, |statement, host| (None, statement.finalize(host)))
     }
 
     fn retire_statement(&mut self, slot: usize) {
@@ -732,7 +736,8 @@ impl ExecHost for ConnectionRuntime {
     }
 
     fn finish_exec(&mut self, statement: StatementId) -> DbResult<()> {
-        self.finalize(statement)
+        // exec applies the public error mask after publishing the detailed result.
+        self.finalize_statement(statement)
     }
 
     fn exec_column_count(&self, statement: StatementId) -> usize {
