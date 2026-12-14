@@ -578,6 +578,11 @@ pub fn wal_supported(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<bool> {
     })
 }
 
+/// Consume the pending WAL hook frame count, or return zero if none is pending.
+pub fn take_wal_hook_frames(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<u32> {
+    with_shared(tree, guard, |shared| Ok(shared.pager.wal_callback()))
+}
+
 /// Set the pager's mode and return the effective mode. The caller checks
 /// eligibility before the transition and coordinates WAL close and file-header
 /// version updates; this operation alone does not change the file format.
@@ -1207,6 +1212,19 @@ fn end_transaction(
     unlock_btree_if_unused(shared);
 }
 
+/// Acquire the pager's exclusive database lock before the commit hook, without
+/// starting commit. Requires this handle's write transaction; a no-op in WAL mode.
+pub fn exclusive_lock(
+    tree: &Btree,
+    guard: &BtreeGuard<'_>,
+    busy: Option<&mut BusyHandler>,
+) -> DbResult<()> {
+    with_pager_busy(tree, guard, busy, |shared| {
+        require_write(tree, shared)?;
+        shared.pager.exclusive_lock()
+    })
+}
+
 pub fn commit_phase_one(
     tree: &Btree,
     guard: &BtreeGuard<'_>,
@@ -1771,7 +1789,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
     use std::sync::mpsc;
     use std::time::Duration;
-    use vfs::os::{os_open, IoMethods, LockLevel, ShmLock, ShmMapping};
+    use vfs::os::{os_open, FileControl, IoMethods, LockLevel, ShmLock, ShmMapping, IOERR_LOCK};
     use vfs::os_unix::part_02::{LockingStyle, UnixLocking, UnixPlatform, UnixVfs};
 
     const SCHEMA_VERSION_SLOT: usize = 1;
@@ -2292,6 +2310,61 @@ mod tests {
     }
 
     #[test]
+    fn wal_commit_hook_lock_is_a_noop_and_frames_are_consumed_once() {
+        if !isolated("wal_commit_hook_lock_is_a_noop_and_frames_are_consumed_once") {
+            return;
+        }
+        let directory = TestDb::new();
+        let name = directory.name();
+        let vfs: Arc<dyn Vfs> = Arc::new(UnixVfs::new(b"btree-wal-hook", LockingStyle::Exclusive));
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(&mut locks, Arc::clone(&vfs), Some(&name), 0, WRITE_FLAGS).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        mutation::set_version(&mut tree, &guard, 2, |tree, mode| {
+            begin_transaction(tree, &guard, mode, None, BeginOptions::default())
+        })
+        .unwrap();
+        assert_eq!(
+            set_journal_mode(&tree, &guard, JournalMode::Wal, None).unwrap(),
+            JournalMode::Wal
+        );
+        commit_all(&mut tree, &guard);
+
+        let (mut reader, _) = os_open(vfs.as_ref(), Some(&name), WRITE_FLAGS).unwrap();
+        reader.lock(LockLevel::Shared).unwrap();
+        begin(&mut tree, &guard, TransactionRequest::Write);
+        mutation::update_meta(&tree, &guard, SCHEMA_VERSION_SLOT, 24).unwrap();
+        let mut busy =
+            BusyHandler::new(Some(Box::new(|_| panic!("WAL must not upgrade the lock"))));
+        exclusive_lock(&tree, &guard, Some(&mut busy)).unwrap();
+        assert_eq!(take_wal_hook_frames(&tree, &guard).unwrap(), 0);
+        commit_all(&mut tree, &guard);
+
+        let outcome = mutation::checkpoint(
+            &tree,
+            &guard,
+            CheckpointMode::Noop,
+            &InterruptFlag::default(),
+        )
+        .unwrap();
+        let frames = u32::try_from(outcome.frames().unwrap().log).unwrap();
+        assert!(frames > 0);
+        let foreign = BtreeLocks::default();
+        assert_eq!(
+            take_wal_hook_frames(&tree, &foreign.enter_all())
+                .unwrap_err()
+                .code,
+            ResultCode::MISUSE
+        );
+        assert_eq!(take_wal_hook_frames(&tree, &guard).unwrap(), frames);
+        assert_eq!(take_wal_hook_frames(&tree, &guard).unwrap(), 0);
+
+        drop(reader);
+        drop(guard);
+        close_tree(&mut locks, tree);
+    }
+
+    #[test]
     fn checkpoint_retries_wal_writer_but_not_checkpoint_lock() {
         if !isolated("checkpoint_retries_wal_writer_but_not_checkpoint_lock") {
             return;
@@ -2657,6 +2730,7 @@ mod tests {
     #[derive(Clone)]
     struct Contention {
         target: LockLevel,
+        error: ResultCode,
         blocked: Arc<AtomicBool>,
         pending: Arc<AtomicBool>,
     }
@@ -2665,6 +2739,7 @@ mod tests {
         fn new(target: LockLevel, blocked: bool) -> Self {
             Self {
                 target,
+                error: ResultCode::BUSY,
                 blocked: Arc::new(AtomicBool::new(blocked)),
                 pending: Arc::new(AtomicBool::new(false)),
             }
@@ -2713,11 +2788,14 @@ mod tests {
             if level == self.contention.target
                 && self.contention.blocked.load(AtomicOrdering::Relaxed)
             {
-                if level == LockLevel::Exclusive {
+                if level == LockLevel::Exclusive && self.contention.error == ResultCode::BUSY {
                     self.level = LockLevel::Pending;
                     self.contention.pending.store(true, AtomicOrdering::Relaxed);
                 }
-                return Err(DbError::new(ResultCode::BUSY, "injected lock contention"));
+                return Err(DbError::new(
+                    self.contention.error,
+                    "injected lock attempt failure",
+                ));
             }
             self.level = self.level.max(level);
             Ok(())
@@ -2743,6 +2821,85 @@ mod tests {
         fn shm_unmap(&mut self, _: bool) -> DbResult<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn exclusive_lock_retries_without_starting_commit() {
+        if !isolated("exclusive_lock_retries_without_starting_commit") {
+            return;
+        }
+        let directory = TestDb::new();
+        let name = directory.name();
+        let contention = Contention::new(LockLevel::Exclusive, true);
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(&mut locks, contention.vfs(), Some(&name), 0, WRITE_FLAGS).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        begin(&mut tree, &guard, TransactionRequest::Read);
+        assert_eq!(
+            exclusive_lock(&tree, &guard, None).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        begin(&mut tree, &guard, TransactionRequest::Write);
+        mutation::update_meta(&tree, &guard, SCHEMA_VERSION_SLOT, 42).unwrap();
+        assert_eq!(
+            exclusive_lock(&tree, &guard, None).unwrap_err().code,
+            ResultCode::BUSY
+        );
+
+        let cache = Arc::clone(&tree.shared);
+        let mut busy = BusyHandler::new(Some(Box::new(move |count| {
+            assert_eq!(count, 0);
+            assert!(cache.state.checked_out_here());
+            assert!(contention.pending.load(AtomicOrdering::Relaxed));
+            contention.blocked.store(false, AtomicOrdering::Relaxed);
+            true
+        })));
+        exclusive_lock(&tree, &guard, Some(&mut busy)).unwrap();
+        assert_eq!(busy.count, 1);
+        let mut level = LockLevel::None;
+        tree.file_control(&guard, FileControl::LockState(&mut level))
+            .unwrap();
+        assert_eq!(level, LockLevel::Exclusive);
+        assert_eq!(tree.database_file_size(&guard).unwrap(), Some(0));
+        assert_eq!(take_wal_hook_frames(&tree, &guard).unwrap(), 0);
+        rollback(&mut tree, &guard, ResultCode::OK, false, false).unwrap();
+        drop(guard);
+        close_tree(&mut locks, tree);
+    }
+
+    #[test]
+    fn exclusive_lock_preserves_extended_io_errors_without_retrying() {
+        if !isolated("exclusive_lock_preserves_extended_io_errors_without_retrying") {
+            return;
+        }
+        let directory = TestDb::new();
+        let contention = Contention {
+            error: IOERR_LOCK,
+            ..Contention::new(LockLevel::Exclusive, true)
+        };
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(
+            &mut locks,
+            contention.vfs(),
+            Some(&directory.name()),
+            0,
+            WRITE_FLAGS,
+        )
+        .unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        begin(&mut tree, &guard, TransactionRequest::Write);
+
+        let mut busy = BusyHandler::new(Some(Box::new(|_| panic!("I/O error is not contention"))));
+        assert_eq!(
+            exclusive_lock(&tree, &guard, Some(&mut busy))
+                .unwrap_err()
+                .code,
+            IOERR_LOCK
+        );
+        contention.blocked.store(false, AtomicOrdering::Relaxed);
+        rollback(&mut tree, &guard, ResultCode::OK, false, false).unwrap();
+        drop(guard);
+        close_tree(&mut locks, tree);
     }
 
     #[test]
