@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+syntax = { path = "../sqlite-syntax" }
 core = { path = "../core" }
 vfs = { path = "../sqlite-vfs" }
 storage = { path = "../sqlite-storage" }
