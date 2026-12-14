@@ -420,7 +420,12 @@ impl CompilerActions {
                 } else {
                     None
                 };
-                let row_scan_limit = ctx.edit_parse(|_, host| host.analysis_limit(None))? as i32;
+                let (row_scan_limit, internal_sql) = ctx.edit_parse(|_, host| {
+                    Ok((
+                        host.analysis_limit(None)? as i32,
+                        host.in_internal_sql_exec(),
+                    ))
+                })?;
                 crate::analyze::sqlite3_analyze(
                     ctx,
                     self,
@@ -428,7 +433,7 @@ impl CompilerActions {
                     database,
                     crate::analyze::AnalyzeOptions {
                         row_scan_limit,
-                        expire_statements: !ctx.is_nested(),
+                        expire_statements: !ctx.is_nested() && !internal_sql,
                     },
                 )?;
                 Minor::Empty

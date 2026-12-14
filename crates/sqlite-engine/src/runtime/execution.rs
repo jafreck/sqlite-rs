@@ -1194,8 +1194,10 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
     }
     fn sql_exec(&mut self, sql: &[u8], options: SqlExecOptions) -> DbResult<()> {
         self.sync_transaction();
-        if options.analysis_limit.is_some() {
-            return Err(unsupported("scoped analysis limits are not wired"));
+        let analysis_limit = self.runtime.db.analysis_limit;
+        if let Some(limit) = options.analysis_limit {
+            self.runtime.db.analysis_limit = u32::try_from(limit)
+                .map_err(|_| DbError::new(ResultCode::INTERNAL, "negative analysis limit"))?;
         }
         let authorizer = options
             .suppress_authorizer_and_trace
@@ -1204,7 +1206,10 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
         if options.suppress_authorizer_and_trace {
             self.runtime.db.trace_mask = 0;
         }
+        let internal_sql_exec = std::mem::replace(&mut self.runtime.internal_sql_exec, true);
         let result = self.runtime.exec(Some(sql), None);
+        self.runtime.internal_sql_exec = internal_sql_exec;
+        self.runtime.db.analysis_limit = analysis_limit;
         self.runtime.db.trace_mask = trace_mask;
         if let Some(authorizer) = authorizer {
             self.runtime.db.hooks.authorizer = authorizer;

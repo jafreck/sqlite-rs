@@ -1016,8 +1016,9 @@ fn open_special(
             let columns = unsigned(op.p2.as_i32()?)?;
             let stable_prefix = u16::try_from(unsigned(op.p3.as_i32()?)?)
                 .map_err(|_| invalid("sorter prefix exceeds its column count"))?;
+            // P2 sizes the cursor; the sort key can have fields even when P2 is zero.
             let key_width = index_fields(key)?.len();
-            if u32::from(stable_prefix) > columns || usize::from(stable_prefix) > key_width {
+            if usize::from(stable_prefix) > key_width {
                 return Err(invalid("sorter prefix exceeds its column count"));
             }
             let slot = allocate_cursor(frame, id, columns, host, |host| {

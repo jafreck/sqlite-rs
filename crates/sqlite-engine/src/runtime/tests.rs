@@ -1,6 +1,6 @@
 use super::*;
 use crate::main::part_01::{sqlite3_errcode, sqlite3_errmsg};
-use core::sqliteint::{ChangeOp, FunctionContext, FunctionValue, PreUpdate};
+use core::sqliteint::{ChangeOp, DbId, FunctionContext, FunctionValue, PreUpdate};
 use fts3_fts4::fts3_tokenizer::TokenizerModuleRef;
 use fts5::types::{Fts5Context, Fts5Registration};
 use std::sync::Mutex;
@@ -167,6 +167,127 @@ fn exec_reads_and_writes_the_native_btree() {
             Some(b"z".to_vec()),
             Some(b"b".to_vec()),
             Some(b"A".to_vec())
+        ]
+    );
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
+fn analyze_reports_missing_targets_from_the_live_catalog() {
+    let mut runtime = memory();
+    for (sql, message) in [
+        (
+            b"ANALYZE no_such_table".as_slice(),
+            "no such table: no_such_table",
+        ),
+        (b"ANALYZE no_such_db.t", "unknown database no_such_db"),
+    ] {
+        let error = runtime.exec(Some(sql), None).unwrap_err();
+        assert_eq!(error, DbError::new(ResultCode::ERROR, message));
+    }
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
+fn analyze_populates_stat1_and_reloads_planner_estimates() {
+    use compiler::CompileHost;
+    use storage::memdb::{DeserializeFlags, MemImage, SerializeMode, SerializedBytes};
+
+    let assert_estimates = |runtime: &ConnectionRuntime, rows| {
+        let schema = runtime.schema(DbId::MAIN).unwrap().schema;
+        let index = runtime
+            .index(*schema.indexes.find(b"by_x").unwrap())
+            .unwrap();
+        assert!(index.has_stat1);
+        assert_eq!(
+            &index.row_estimates[..2],
+            &[util::log_est(rows), util::log_est(2)]
+        );
+    };
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(
+                b"CREATE TABLE t(x);
+                   INSERT INTO t VALUES (2), (1), (1);
+                   CREATE INDEX by_x ON t(x);
+                   ANALYZE main.t;",
+            ),
+            None,
+        )
+        .unwrap();
+    let stat = runtime
+        .prepare_v2(Some(b"SELECT tbl, idx, stat FROM sqlite_stat1"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    assert_eq!(runtime.step(stat).unwrap(), StepOutcome::Row);
+    for (col, value) in [b"t".as_slice(), b"by_x", b"3 2"].into_iter().enumerate() {
+        assert_eq!(runtime.column_text(stat, col).unwrap(), Some(value));
+    }
+    assert_eq!(runtime.step(stat).unwrap(), StepOutcome::Done);
+    runtime.finalize(stat).unwrap();
+    assert_estimates(&runtime, 3);
+
+    runtime
+        .exec(
+            Some(b"INSERT INTO t VALUES (2), (3); ANALYZE main.t;"),
+            None,
+        )
+        .unwrap();
+    assert_estimates(&runtime, 5);
+
+    let mut size = 0;
+    let Some(SerializedBytes::Owned(bytes)) = runtime
+        .serialize(None, SerializeMode::Copy, &mut size)
+        .unwrap()
+    else {
+        panic!("serialization should return the database image");
+    };
+    assert_eq!(runtime.close(), ResultCode::OK);
+    let mut reopened = memory();
+    reopened
+        .deserialize(
+            None,
+            MemImage::new(bytes, size, DeserializeFlags::READ_ONLY).unwrap(),
+        )
+        .unwrap();
+    reopened.exec(Some(b"SELECT * FROM t"), None).unwrap();
+    assert_estimates(&reopened, 5);
+    assert_eq!(reopened.close(), ResultCode::OK);
+}
+
+#[test]
+fn optimize_restores_the_connections_analysis_limit_after_nested_analysis() {
+    let mut runtime = memory();
+    let mut results = Vec::new();
+    runtime
+        .exec(
+            Some(
+                b"CREATE TABLE t(x);
+                   CREATE INDEX by_x ON t(x);
+                   INSERT INTO t VALUES (1), (2);
+                   CREATE TABLE u(y);
+                   CREATE INDEX by_y ON u(y);
+                   INSERT INTO u VALUES (3), (3), (3);
+                   PRAGMA analysis_limit = 100000;
+                   PRAGMA optimize;
+                   SELECT stat FROM sqlite_stat1 ORDER BY idx;
+                   PRAGMA analysis_limit;",
+            ),
+            Some(&mut |_, _, row| {
+                results.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        results,
+        [
+            b"100000".to_vec(),
+            b"2 1".to_vec(),
+            b"3 3".to_vec(),
+            b"100000".to_vec(),
         ]
     );
     assert_eq!(runtime.close(), ResultCode::OK);

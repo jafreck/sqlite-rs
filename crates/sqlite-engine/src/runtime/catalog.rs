@@ -3,6 +3,7 @@ use crate::callback::{sqlite3_schema_clear, CollationContext, SchemaCleanup};
 use crate::prepare::{self, PrepareHost, SchemaFile, SchemaLoadHost};
 use crate::vtab::{self, VtabHost};
 use compiler::alter::RenameDqsGuard;
+use compiler::analyze::{sqlite3_analysis_load, AnalysisHost};
 use compiler::build::{
     catalog::{rebind_table_expressions, unlink_and_delete_table, SchemaObjects},
     SchemaLoadRow,
@@ -63,6 +64,13 @@ fn append<T>(entries: &mut Vec<Option<T>>, entry: T) -> DbResult<u32> {
 }
 
 impl Catalog {
+    pub(super) fn with_memory(memory: ConnectionMemory) -> Self {
+        Self {
+            memory: Some(memory),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn table(&self, id: TableId) -> DbResult<&Table> {
         self.tables.get(id.0 as usize).and_then(Option::as_ref).ok_or_else(stale)
     }
@@ -923,6 +931,17 @@ impl CompileHost for ConnectionRuntime {
         self.tree(db).map(transaction::page_size)
     }
 
+    fn analysis_limit(&mut self, limit: Option<u32>) -> DbResult<u32> {
+        if let Some(limit) = limit {
+            self.db.analysis_limit = limit;
+        }
+        Ok(self.db.analysis_limit)
+    }
+
+    fn in_internal_sql_exec(&self) -> bool {
+        self.internal_sql_exec
+    }
+
     fn pragma_file_control(
         &mut self, db: DbId, name: &[u8], argument: Option<&[u8]>,
     ) -> DbResult<ControlFlow<Option<Box<[u8]>>>> {
@@ -993,7 +1012,6 @@ impl PrepareHost for ConnectionRuntime {
 
     fn with_prepare_btrees<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
         let admission = self.db.locks.admission_handle();
-        self.catalog.memory = Some(self.db.memory.memory());
         let (guard, error) = match admission.enter_all() {
             Ok(guard) => (Some(guard), None),
             Err(error) => (None, Some(error)),
@@ -1153,18 +1171,7 @@ impl SchemaLoadHost for ConnectionRuntime {
     }
 
     fn load_analysis(&mut self, db: DbId) -> DbResult<()> {
-        if self
-            .catalog
-            .schema(db)?
-            .tables
-            .find(b"sqlite_stat1")
-            .is_some()
-        {
-            return Err(unsupported(
-                "native runtime catalog does not load planner statistics",
-            ));
-        }
-        Ok(())
+        sqlite3_analysis_load(self, db)
     }
 
     fn set_schema_loaded(&mut self, db: DbId) -> DbResult<()> {
@@ -1194,6 +1201,40 @@ impl SchemaLoadHost for ConnectionRuntime {
             .read()
             .expect("SQLite configuration lock")
             .extra_schema_checks
+    }
+}
+
+impl AnalysisHost for ConnectionRuntime {
+    fn analysis_schema(&self, db: DbId) -> DbResult<(&[u8], &Schema)> {
+        let info = self.db.databases.get(db.index()).ok_or_else(stale)?;
+        Ok((&info.schema_name, self.catalog.schema(db)?))
+    }
+
+    fn analysis_table(&mut self, id: TableId) -> DbResult<&mut Table> {
+        self.catalog.table_mut(id)
+    }
+
+    fn analysis_index(&mut self, id: IndexId) -> DbResult<&mut Index> {
+        self.catalog
+            .indexes
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(stale)
+    }
+
+    fn analysis_printf_settings(&self) -> (&ConnectionMemory, u32) {
+        (
+            self.catalog.memory.as_ref().expect("open catalog memory"),
+            self.db.limits[0] as u32,
+        )
+    }
+
+    fn analysis_sql(&mut self) -> &mut dyn SqlHost {
+        self
+    }
+
+    fn analysis_oom_fault(&mut self) {
+        self.db.memory.memory().oom_fault();
     }
 }
 

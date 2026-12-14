@@ -634,6 +634,10 @@ pub trait CompileHost {
     fn analysis_limit(&mut self, _limit: Option<u32>) -> DbResult<u32> {
         missing_pragma_service("compile host did not supply the analysis limit")
     }
+    /// True while the VM is executing SQL through OP_SqlExec.
+    fn in_internal_sql_exec(&self) -> bool {
+        false
+    }
     /// Apply SQLITE_LIMIT_WORKER_THREADS using the normal limit clamp.
     fn set_worker_thread_limit(&mut self, _limit: i32) -> DbResult<()> {
         missing_pragma_service("compile host does not support setting the worker-thread limit")
