@@ -6,7 +6,7 @@ use syntax::parse::part_01::{
 
 use super::*;
 use crate::expr::analysis_subqueries as subquery;
-use crate::window::{self, WindowAst};
+use crate::window;
 
 fn raw_window_name(token: Token<'_>) -> DbResult<Box<[u8]>> {
     let mut name = Vec::new();
@@ -143,7 +143,7 @@ impl CompilerActions {
         let disabled = ctx.connection().disabled_optimizations;
         window::window_alloc(
             self,
-            |actions, expr| actions.unmap_window_offset(ctx, expr),
+            |actions, expr| actions.unmap_discarded_rename_expr(ctx, expr),
             frame,
             start,
             end,
@@ -361,7 +361,7 @@ impl CompilerActions {
                 }
             }
             223 | 225 | 226 => {
-                let left = *take!(rhs, 0, Expr);
+                let mut left = *take!(rhs, 0, Expr);
                 let invert = take!(rhs, 1, Bool);
                 let expr = match rule {
                     223 => {
@@ -377,12 +377,9 @@ impl CompilerActions {
                                         left,
                                     )?
                                 } else {
-                                    ctx.with_parse(|parse| {
-                                        ast::expr_unmap_and_delete(parse, left, |parse, expr| {
-                                            self.rename_expr_unmap(parse, expr);
-                                        });
-                                        Ok(())
-                                    })?;
+                                    let result = self.unmap_discarded_rename_expr(ctx, &mut left);
+                                    ast::expr_delete_nn(left);
+                                    result?;
                                     constant.op2 = 1;
                                     constant
                                 }

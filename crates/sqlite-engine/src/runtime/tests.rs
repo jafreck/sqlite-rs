@@ -16,6 +16,116 @@ fn memory() -> ConnectionRuntime {
 }
 
 #[test]
+fn table_valued_pragmas_run_against_the_live_schema() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE p(a INTEGER PRIMARY KEY);\
+              CREATE TABLE c(b REFERENCES p);\
+              INSERT INTO c VALUES(42);",
+        ),
+        None,
+    )
+    .unwrap();
+
+    for (sql, expected) in [
+        (
+            b"SELECT schema,name,type,ncol,arg FROM PrAgMa_table_list('p')".as_slice(),
+            [b"main".as_slice(), b"p", b"table", b"1", b"p"].as_slice(),
+        ),
+        (
+            b"SELECT \"table\",rowid,parent,fkid,schema FROM pragma_foreign_key_check('c','main')"
+                .as_slice(),
+            [b"c".as_slice(), b"1", b"p", b"0", b"main"].as_slice(),
+        ),
+        (
+            b"SELECT checks.* FROM sqlite_schema, pragma_foreign_key_check(name) AS checks \
+              WHERE type='table'"
+                .as_slice(),
+            [b"c".as_slice(), b"1", b"p", b"0"].as_slice(),
+        ),
+    ] {
+        let mut rows = 0;
+        db.exec(
+            Some(sql),
+            Some(&mut |_, _, row| {
+                rows += 1;
+                let row = row.unwrap();
+                assert!(row
+                    .iter()
+                    .map(|cell| cell.as_deref().unwrap())
+                    .eq(expected.iter().copied()));
+                false
+            }),
+        )
+        .unwrap();
+        assert_eq!(rows, 1);
+    }
+    let error = db
+        .exec(
+            Some(b"SELECT * FROM pragma_foreign_key_check('no_such_child','main')"),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.message_bytes(), b"no such table: main.no_such_child");
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn table_valued_pragma_scan_runs_pragma_authorization() {
+    let mut db = memory();
+    db.set_authorizer(Some(Arc::new(|request: AuthorizerRequest<'_>| {
+        Ok(if request.action == 23 {
+            AuthorizerDecision::Deny
+        } else {
+            AuthorizerDecision::Allow
+        })
+    })))
+    .unwrap();
+    db.exec(
+        Some(b"SELECT * FROM pragma_table_list WHERE name='xyzzy'"),
+        Some(&mut |_, _, _| panic!("unexpected PRAGMA row")),
+    )
+    .unwrap();
+
+    db.set_authorizer(Some(Arc::new(|request: AuthorizerRequest<'_>| {
+        Ok(if request.action == 19 && request.detail1 == Some(b"table_list") {
+            AuthorizerDecision::Deny
+        } else {
+            AuthorizerDecision::Allow
+        })
+    })))
+    .unwrap();
+    let stmt = db
+        .prepare_v2(Some(b"SELECT name FROM pragma_table_list"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    let error = db.step(stmt).unwrap_err();
+    assert_eq!(error.code, ResultCode::AUTH);
+    assert_eq!(error.message_bytes(), b"not authorized");
+    assert_eq!(db.finalize(stmt).unwrap_err().code, ResultCode::AUTH);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn rename_column_validates_ctes_discarded_by_empty_in_in_a_stored_index() {
+    let mut db = memory();
+    db.exec(
+        Some(b"CREATE TABLE s(a, b, c); CREATE INDEX k ON s((WITH s AS (SELECT *) VALUES(2)) IN ());"),
+        None,
+    )
+    .unwrap();
+    let error = db
+        .exec(Some(b"ALTER TABLE s RENAME a TO a2"), None)
+        .unwrap_err();
+    assert_eq!(error.code, ResultCode::ERROR);
+    assert_eq!(error.message_bytes(), b"error in index k: no tables specified");
+    db.exec(Some(b"SELECT a FROM s"), None).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
 fn vacuum_rebuilds_live_sql_rows_indexes_and_schema_objects() {
     let mut db = memory();
     db.exec(

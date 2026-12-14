@@ -1290,7 +1290,8 @@ impl PagerAccess {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::btmutex::BtreeLocks;
+    use crate::btmutex::{BtreeLocks, ConnectionId};
+    use crate::btree::transaction::FCNTL_PDB;
     use crate::btree::{mutation, transaction, TransactionRequest};
     use crate::pager::journal::{JournalOps, JournalPager, FCNTL_BUSYHANDLER};
     use crate::pager::state::read_super_journal;
@@ -1330,6 +1331,7 @@ mod tests {
         Playback(u64),
         MmapLimit,
         BusyHandler,
+        DatabaseOpen(ConnectionId),
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1618,6 +1620,22 @@ mod tests {
                     Ok(())
                 }
                 FileControl::Custom {
+                    opcode: FCNTL_PDB,
+                    argument,
+                } => {
+                    assert_eq!(self.name, DB);
+                    let connection = *argument.downcast_ref::<ConnectionId>().unwrap();
+                    self.model
+                        .lock()
+                        .unwrap()
+                        .events
+                        .push(Event::DatabaseOpen(connection));
+                    Err(DbError::new(
+                        ResultCode::IOERR,
+                        "test advisory file-control failure",
+                    ))
+                }
+                FileControl::Custom {
                     opcode: FCNTL_SYNC,
                     argument,
                 } => {
@@ -1753,6 +1771,57 @@ mod tests {
 
     fn disk(vfs: Arc<dyn Vfs>) -> PagerAccess {
         open(vfs, Some(&filename(DB)), 0, OpenFlags::READ_WRITE).unwrap()
+    }
+
+    #[test]
+    fn btree_open_notifies_the_vfs_of_each_file_backed_connection() {
+        if !isolated("btree_open_notifies_the_vfs_of_each_file_backed_connection") {
+            return;
+        }
+        let (vfs, ops) = fixture(Vec::new(), 512);
+        let mut private = BtreeLocks::default();
+        let mut first = BtreeLocks::default();
+        let mut second = BtreeLocks::default();
+        let name = filename(DB);
+        let flags = OpenFlags::READ_WRITE | OpenFlags::MAIN_DB;
+        let shared_flags = flags | OpenFlags::from_bits(0x0002_0000);
+        let plain = transaction::open(&mut private, vfs.clone(), Some(&name), 0, flags).unwrap();
+        let leader =
+            transaction::open(&mut first, vfs.clone(), Some(&name), 0, shared_flags).unwrap();
+        let follower =
+            transaction::open(&mut second, vfs.clone(), Some(&name), 0, shared_flags).unwrap();
+        assert_eq!(leader.id(), follower.id());
+        let temporary = transaction::open(&mut second, vfs, None, 0, flags).unwrap();
+        let notifications: Vec<_> = ops
+            .0
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::DatabaseOpen(connection) => Some(*connection),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notifications,
+            [private.connection_id(), first.connection_id(), second.connection_id()],
+        );
+        for (locks, tree) in [
+            (&mut second, temporary),
+            (&mut private, plain),
+            (&mut first, leader),
+        ] {
+            transaction::close(locks, tree, ClosePolicy::NoCheckpoint, &InterruptFlag::default())
+                .unwrap();
+        }
+        transaction::close(
+            &mut second,
+            follower,
+            ClosePolicy::NoCheckpoint,
+            &InterruptFlag::default(),
+        )
+        .unwrap();
     }
 
     #[test]

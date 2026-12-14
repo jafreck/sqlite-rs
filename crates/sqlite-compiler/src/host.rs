@@ -66,6 +66,7 @@ pub enum VtabDistinct {
     OrderedDistinct = 3,
 }
 
+#[derive(Clone, Copy)]
 pub struct VtabPlanRequest<'a> {
     pub constraints: &'a [VtabConstraint<'a>],
     pub order_by: &'a [VtabOrderTerm],

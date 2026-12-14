@@ -1871,7 +1871,7 @@ fn has_unexpanded_ctes(with: &With) -> bool {
         .is_some_and(|cte| !cte.query.flags.contains(SelectFlags::EXPANDED))
 }
 
-pub(crate) fn unmap_rename_window_offset(
+pub(crate) fn unmap_rename_expr(
     context: &mut Context<'_, '_, '_>,
     actions: &mut impl RenameServices,
     expr: &mut Expr,
@@ -3706,7 +3706,7 @@ mod tests {
             let mut context = Context::new(&mut state, ParseOptions::default(), tail, 0);
             let frame = crate::window::window_alloc(
                 &mut CompilerActions::default(),
-                |actions, expr| unmap_rename_window_offset(&mut context, actions, expr),
+                |actions, expr| unmap_rename_expr(&mut context, actions, expr),
                 core::sqliteint::WindowFrame::Rows,
                 FrameBound::Preceding(Box::new(tree)),
                 FrameBound::Current,

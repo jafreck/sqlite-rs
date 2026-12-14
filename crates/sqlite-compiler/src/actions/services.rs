@@ -37,13 +37,13 @@ pub(super) fn random_suffix() -> DbResult<u32> {
 }
 
 impl CompilerActions {
-    pub(super) fn unmap_window_offset(
+    pub(super) fn unmap_discarded_rename_expr(
         &mut self,
         ctx: &mut Context<'_, '_, '_>,
         expr: &mut Expr,
     ) -> DbResult<()> {
         if ctx.tail().mode.in_rename_object() {
-            crate::alter::unmap_rename_window_offset(ctx, self, expr)?;
+            crate::alter::unmap_rename_expr(ctx, self, expr)?;
         }
         Ok(())
     }

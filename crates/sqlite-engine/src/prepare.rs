@@ -31,7 +31,7 @@ use super::legacy::{c_string, join_sql, out_of_memory, quote_sql, sqlite3_exec, 
 pub const SQLITE_MAX_PREPARE_RETRY: usize = 25;
 const PREPARE_MASK: u8 = 0x3f;
 const LIMIT_LENGTH: usize = 0;
-const LIMIT_SQL_LENGTH: usize = 1;
+pub(crate) const LIMIT_SQL_LENGTH: usize = 1;
 const LIMIT_VDBE_OP: usize = 5;
 const LIMIT_PARSER_DEPTH: usize = 12;
 const LIMIT_SCHEMA: usize = 13;

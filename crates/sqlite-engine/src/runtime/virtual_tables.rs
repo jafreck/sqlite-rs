@@ -1,6 +1,7 @@
 //! Connection-local virtual-table registration and callback dispatch.
 
 mod fts5;
+pub(super) mod pragma;
 mod rtree;
 pub(super) use rtree::NodeBlob;
 

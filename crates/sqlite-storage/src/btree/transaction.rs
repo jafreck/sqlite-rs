@@ -36,8 +36,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, ThreadId};
-use vfs::os::{os_full_pathname, OpenFlags, Vfs};
+use vfs::os::{os_full_pathname, FileControl, OpenFlags, Vfs};
 
+pub(crate) const FCNTL_PDB: i32 = 30;
 const OPEN_MEMORY: OpenFlags = OpenFlags::from_bits(0x80);
 const OPEN_SHARED_CACHE: OpenFlags = OpenFlags::from_bits(0x0002_0000);
 const OPEN_PRIVATE_CACHE: OpenFlags = OpenFlags::from_bits(0x0004_0000);
@@ -279,7 +280,9 @@ pub fn open_with_options(
         && !vfs_flags.contains(OPEN_PRIVATE_CACHE);
     if !sharable {
         let shared = open_shared(vfs, filename, flags, vfs_flags, mmap_limit, false)?;
-        return Btree::attach(locks, Arc::new(shared));
+        let tree = Btree::attach(locks, Arc::new(shared))?;
+        notify_database_open(&tree, &tree.enter(locks)?);
+        return Ok(tree);
     }
 
     let name = filename.expect("shared cache has a filename");
@@ -304,6 +307,7 @@ pub fn open_with_options(
                 }
                 Ok(())
             })?;
+            notify_database_open(&tree, &guard);
             Ok(tree)
         }
         SharedOpen::Reserved(opening) => {
@@ -312,9 +316,22 @@ pub fn open_with_options(
             )?);
             let tree = Btree::attach(locks, Arc::clone(&cache))?;
             opening.publish(&cache);
+            notify_database_open(&tree, &tree.enter(locks)?);
             Ok(tree)
         }
     }
+}
+
+fn notify_database_open(tree: &Btree, guard: &BtreeGuard<'_>) {
+    let mut connection = tree.connection_id();
+    // This is an advisory open notification, not part of the open result.
+    let _ = tree.file_control(
+        guard,
+        FileControl::Custom {
+            opcode: FCNTL_PDB,
+            argument: &mut connection,
+        },
+    );
 }
 
 fn open_shared(

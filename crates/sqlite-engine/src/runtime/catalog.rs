@@ -943,7 +943,9 @@ impl CompileHost for ConnectionRuntime {
         vtab::sqlite3_vtab_call_connect(self, table)
     }
     fn locate_eponymous_table(&mut self, name: &[u8]) -> DbResult<Option<(DbId, TableId)>> {
-        if self.vtabs.registry.module_callbacks(name).is_some() {
+        if self.vtabs.registry.module_callbacks(name).is_some()
+            || super::virtual_tables::pragma::register(self, name)?.is_some()
+        {
             return vtab::sqlite3_vtab_eponymous_table_init(self, name)
                 .map(|table| table.map(|table| (DbId::MAIN, table)));
         }

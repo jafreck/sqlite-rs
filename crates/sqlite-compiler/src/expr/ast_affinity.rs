@@ -1149,7 +1149,7 @@ fn assign_variable(
     Ok(id)
 }
 
-fn expr_delete_nn(mut expr: Expr) {
+pub(crate) fn expr_delete_nn(mut expr: Expr) {
     // Avoid a recursive drop down a chain of unary operators.
     while let Some(left) = expr.left.take() {
         expr = *left;
