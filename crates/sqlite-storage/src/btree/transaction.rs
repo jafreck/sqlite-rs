@@ -1897,6 +1897,39 @@ mod tests {
     }
 
     #[test]
+    fn detach_rejects_an_active_shared_writer_without_losing_its_handle() {
+        if !isolated("detach_rejects_an_active_shared_writer_without_losing_its_handle") {
+            return;
+        }
+        let vfs = vfs();
+        let mut locks = BtreeLocks::default();
+        let mut peer_locks = BtreeLocks::default();
+        let name = Some(b"detach-writer".as_slice());
+        let mut writer = admission_tree(&mut locks, &vfs, name);
+        let mut peer = admission_tree(&mut peer_locks, &vfs, name);
+        assert_eq!(writer.id(), peer.id());
+        {
+            let guard = writer.enter(&locks).unwrap();
+            begin(&mut writer, &guard, TransactionRequest::Write);
+        }
+
+        let (error, writer) = writer.detach(&mut locks).unwrap_err();
+        assert_eq!(error.code, ResultCode::MISUSE);
+        let guard = writer.enter(&locks).unwrap();
+        assert_eq!(
+            writer.read_view(&guard).unwrap().transaction,
+            TransactionState::Write
+        );
+        drop(guard);
+        close_tree(&mut locks, writer);
+
+        let guard = peer.enter(&peer_locks).unwrap();
+        begin(&mut peer, &guard, TransactionRequest::Write);
+        drop(guard);
+        close_tree(&mut peer_locks, peer);
+    }
+
+    #[test]
     fn all_admission_keeps_its_snapshot_across_attach_and_nested_admission() {
         if !isolated("all_admission_keeps_its_snapshot_across_attach_and_nested_admission") {
             return;

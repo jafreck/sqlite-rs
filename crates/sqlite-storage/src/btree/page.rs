@@ -626,7 +626,7 @@ pub fn ptrmap_pageno(shared: &BtSharedState, pgno: Pgno) -> Pgno {
 }
 
 fn ptrmap_offset(shared: &BtSharedState, map: Pgno, key: Pgno) -> DbResult<usize> {
-    let offset = pointer_map_offset(map, key)?;
+    let offset = pointer_map_offset(map, key).inspect_err(|_| note_corruption(line!()))?;
     if offset + 5 > shared.geometry.usable_size() as usize {
         return Err(corrupt_page(map, "pointer-map entry exceeds usable bytes"));
     }
@@ -1798,6 +1798,7 @@ mod tests {
     use crate::pager::{journal::JournalPager, Pager, PAGER_MEMORY, PAGER_OMIT_JOURNAL};
     use crate::pcache::PCache;
     use crate::pcache1::PCacheGlobal;
+    use core::global::SQLITE3_CONFIG;
     use core::sqliteint::{Encoding, KeyCollation, KeyField, SavepointOp, SortFlags};
     use core::util::put_varint;
     use std::process::Command;
@@ -2279,6 +2280,33 @@ mod tests {
         drop(guard);
         let guard = reader.enter(&reader_locks).unwrap();
         assert_eq!(sqlite3_btree_last_page(&reader, &guard).unwrap(), 1);
+    }
+
+    #[test]
+    fn invalid_pointer_map_offsets_report_corruption_in_both_paths() {
+        if !isolated("invalid_pointer_map_offsets_report_corruption_in_both_paths") {
+            return;
+        }
+        let mut shared = shared(512, 0);
+        let map = ptrmap_pageno(&shared, 2);
+        set_image(&mut shared, map, |_| {});
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::clone(&logs);
+        SQLITE3_CONFIG.write().unwrap().log = Some(Arc::new(move |code, message| {
+            capture.lock().unwrap().push((code, message.to_vec()));
+        }));
+
+        let read = ptrmap_get(&mut shared, map).unwrap_err();
+        let mut write = Ok(());
+        ptrmap_put(&mut shared, map, PointerMapKind::Btree, 1, &mut write);
+        SQLITE3_CONFIG.write().unwrap().log = None;
+        assert_eq!(read.code, ResultCode::CORRUPT);
+        assert_eq!(write.unwrap_err(), read);
+        let logs = logs.lock().unwrap();
+        assert_eq!(logs.len(), 2);
+        assert!(logs.iter().all(|(code, message)| {
+            *code == ResultCode::CORRUPT && message.starts_with(b"database corruption at line ")
+        }));
     }
 
     #[test]

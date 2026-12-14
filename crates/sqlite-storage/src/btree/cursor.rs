@@ -1,6 +1,6 @@
 //! Cursor operations used by the B-tree facade and the mutation code.
 
-use super::page::{self, get_and_init_page, IndexRecordOps};
+use super::page::{self, corrupt, get_and_init_page, IndexRecordOps};
 use super::{BtCursor, Btree, CursorPosition, BTREE_FORDELETE, BTREE_SINGLE, BTREE_WRCSR};
 use crate::btmutex::{BtreeGuard, BtreeLocks};
 use crate::btreeint::{
@@ -26,10 +26,6 @@ pub type LoadPage = fn(&mut BtSharedState, Pgno, u8) -> DbResult<MemPage>;
 pub type RecordCompare<'a> = dyn FnMut(&[u8], &mut UnpackedRecord<'_>) -> DbResult<Ordering> + 'a;
 
 const MOVED: ResultCode = ResultCode(29);
-
-fn corrupt(message: &'static str) -> DbError {
-    DbError::new(ResultCode::CORRUPT, message)
-}
 
 /// Admit the owning connection for both private and shared-cache trees.
 pub fn open_cursor(
@@ -1462,6 +1458,7 @@ mod tests {
     use crate::pager::{
         journal::JournalPager, LockingMode, Pager, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
     };
+    use core::global::SQLITE3_CONFIG;
     use core::sqliteint::{Encoding, FileName, SavepointOp, Value};
     use core::util::{get_varint, put_varint};
     use std::fs;
@@ -2253,12 +2250,22 @@ mod tests {
         pin.with_bytes_mut(|bytes, _| bytes[..4].fill(0));
         shared.pager.unref_not_null(pin);
         invalidate_cell(&mut cursor);
-        assert_eq!(
-            read_payload(&mut shared, &mut cursor, 0, &mut complete)
-                .unwrap_err()
-                .code,
-            ResultCode::CORRUPT
-        );
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::clone(&logs);
+        SQLITE3_CONFIG.write().unwrap().log = Some(Arc::new(move |code, message| {
+            capture.lock().unwrap().push((code, message.to_vec()));
+        }));
+        let error = page::with_page_diagnostics(|| {
+            let result = read_payload(&mut shared, &mut cursor, 0, &mut complete);
+            assert!(logs.lock().unwrap().is_empty());
+            result.unwrap_err()
+        });
+        SQLITE3_CONFIG.write().unwrap().log = None;
+        assert_eq!(error.code, ResultCode::CORRUPT);
+        let logs = logs.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].0, ResultCode::CORRUPT);
+        assert!(logs[0].1.starts_with(b"database corruption at line "));
     }
 
     #[test]

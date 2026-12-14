@@ -154,13 +154,17 @@ fn prepare_attempt(
     };
     let view = host.connection();
     let interrupt = host.prepare_interrupt();
-    let mut options = CompileOptions::default();
-    options.parser = parser_options(host, flags, interrupt.as_deref());
-    options.opcode_limit = (view.limits[LIMIT_VDBE_OP] as usize).min(SQLITE_MAX_VDBE_OP as usize);
-    options.trigger_query_plan = view
-        .flags
-        .contains(core::sqliteint::ConnectionFlags::TRIGGER_EQP);
-    (options.reprepare, options.reprepare_mode) = reprepare.unzip();
+    let (reprepare, reprepare_mode) = reprepare.unzip();
+    let options = CompileOptions {
+        parser: parser_options(host, flags, interrupt.as_deref()),
+        opcode_limit: (view.limits[LIMIT_VDBE_OP] as usize).min(SQLITE_MAX_VDBE_OP as usize),
+        trigger_query_plan: view
+            .flags
+            .contains(core::sqliteint::ConnectionFlags::TRIGGER_EQP),
+        reprepare,
+        reprepare_mode,
+        ..CompileOptions::default()
+    };
 
     let input = c_string(bounded.as_ref().map_or(sql, |buffer| buffer.as_ref()));
     let CompileOutput {

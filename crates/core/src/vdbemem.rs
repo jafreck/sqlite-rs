@@ -1478,15 +1478,14 @@ impl<'a> Mem<'a> {
         }
     }
 
-    pub fn set_rowset(&mut self) -> &mut RowSet {
+    pub fn set_rowset(&mut self) -> DbResult<&mut RowSet> {
         self.reset();
-        let rowset = self
-            .connection
-            .memory
-            .clone()
-            .map_or_else(RowSet::new, RowSet::with_memory);
+        let rowset = match self.connection.memory.clone() {
+            Some(memory) => RowSet::with_memory(memory)?,
+            None => RowSet::new(),
+        };
         self.cell = Cell::Resource(CellResource::RowSet(Box::new(rowset)));
-        self.rowset_mut().expect("new rowset")
+        Ok(self.rowset_mut().expect("new rowset"))
     }
 
     pub fn rowset_mut(&mut self) -> Option<&mut RowSet> {
@@ -3324,7 +3323,7 @@ mod tests {
         );
         mem.set_no_change();
         assert_eq!(mem.value_ref().unwrap(), ValueRef::NoChange);
-        mem.set_rowset();
+        mem.set_rowset().unwrap();
         assert_eq!(mem.value_ref().unwrap_err().code, ResultCode::MISUSE);
         let mut copy = Mem::default();
         assert_eq!(

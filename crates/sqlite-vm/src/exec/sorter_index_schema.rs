@@ -1547,7 +1547,7 @@ fn rowset(vm: &mut Execution<'_>, op: &Instruction) -> DbResult<Flow> {
             let set = if cell.rowset_mut().is_some() {
                 cell.rowset_mut().expect("checked RowSet register")
             } else {
-                cell.set_rowset()
+                cell.set_rowset()?
             };
             if batch != 0 && set.test(batch, rowid) {
                 return branch(op, true);

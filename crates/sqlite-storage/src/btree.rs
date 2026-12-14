@@ -135,9 +135,15 @@ impl Btree {
         })
     }
 
-    /// Unlink after the B-tree's close protocol. An outstanding admission
-    /// prevents detaching; failure returns the handle.
+    /// Unlink an inactive handle. Active transactions require `close` so their
+    /// locks are released. An outstanding admission also prevents detaching.
     pub fn detach(self, locks: &mut BtreeLocks) -> Result<(), (DbError, Self)> {
+        if self.state.transaction != TransactionState::None {
+            return Err((
+                DbError::new(ResultCode::MISUSE, "cannot detach an active B-tree"),
+                self,
+            ));
+        }
         self.binding.detach(locks).map_err(|error| (error, self))
     }
 

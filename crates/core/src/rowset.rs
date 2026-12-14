@@ -6,6 +6,8 @@ use crate::sqliteint::{DbError, DbResult, ResultCode, RowSet as RowSetOps, RowSe
 const ROWSET_ALLOCATION_SIZE: usize = 1024;
 const ROWSET_ENTRY_PER_CHUNK: usize =
     (ROWSET_ALLOCATION_SIZE - size_of::<usize>()) / size_of::<Entry>();
+// Charge the SQLite RowSet header, not the Rust handle, to connection memory.
+const ROWSET_HEADER_SIZE: usize = (6 * size_of::<usize>() + 8).next_multiple_of(8);
 const ROWSET_SORTED: u8 = 1;
 const ROWSET_NEXT: u8 = 2;
 const NONE: usize = usize::MAX;
@@ -21,6 +23,8 @@ pub struct RowSet {
     entries: Vec<Entry>,
     chunks: Vec<Allocation>,
     memory: Option<ConnectionMemory>,
+    _header: Option<Allocation>,
+    entry_limit: usize,
     head: usize,
     last: usize,
     forest: [usize; LEVELS],
@@ -40,6 +44,8 @@ impl RowSet {
             entries: Vec::new(),
             chunks: Vec::new(),
             memory: None,
+            _header: None,
+            entry_limit: 0,
             head: NONE,
             last: NONE,
             forest: [NONE; LEVELS],
@@ -48,16 +54,26 @@ impl RowSet {
         }
     }
 
-    pub fn with_memory(memory: ConnectionMemory) -> Self {
-        Self {
+    pub fn with_memory(memory: ConnectionMemory) -> DbResult<Self> {
+        let header = memory.allocate(ROWSET_HEADER_SIZE)?;
+        let entry_limit = (header.size() - ROWSET_HEADER_SIZE) / size_of::<Entry>();
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(entry_limit).inspect_err(|_| {
+            memory.oom_fault();
+        })?;
+        Ok(Self {
+            entries,
             memory: Some(memory),
+            _header: Some(header),
+            entry_limit,
             ..Self::new()
-        }
+        })
     }
 
     pub fn clear(&mut self) {
         self.entries = Vec::new();
         self.chunks = Vec::new();
+        self.entry_limit = 0;
         self.head = NONE;
         self.last = NONE;
         self.forest.fill(NONE);
@@ -66,7 +82,7 @@ impl RowSet {
 
     pub fn insert(&mut self, rowid: i64) -> DbResult<()> {
         assert_eq!(self.flags & ROWSET_NEXT, 0);
-        if self.entries.len().is_multiple_of(ROWSET_ENTRY_PER_CHUNK) {
+        if self.entries.len() == self.entry_limit {
             let chunk = match &self.memory {
                 Some(memory) => memory.allocate(ROWSET_ALLOCATION_SIZE)?,
                 None => global_heap().allocate(ROWSET_ALLOCATION_SIZE)?,
@@ -81,6 +97,7 @@ impl RowSet {
                     DbError::new(ResultCode::NOMEM, "rowset allocation failed")
                 })?;
             self.chunks.push(chunk);
+            self.entry_limit += ROWSET_ENTRY_PER_CHUNK;
         }
         let next = self.entries.len();
         self.entries.push(Entry {
@@ -286,7 +303,7 @@ impl RowSetFactory for NativeRowSetFactory {
     type Set = RowSet;
 
     fn row_set_init(&mut self) -> DbResult<RowSet> {
-        Ok(RowSet::with_memory(self.memory.clone()))
+        RowSet::with_memory(self.memory.clone())
     }
 }
 
@@ -335,44 +352,48 @@ mod tests {
         let heap = Heap::new(true);
         let db = DbMemory::new(heap.clone(), Default::default());
         heap.hard_heap_limit((ROWSET_ALLOCATION_SIZE * 2) as i64);
-        let mut rows = RowSet::with_memory(db.memory());
+        let mut rows = RowSet::with_memory(db.memory()).unwrap();
         for rowid in 0..ROWSET_ENTRY_PER_CHUNK as i64 {
             rows.insert(rowid).unwrap();
         }
         let used = || heap.status().value(SQLITE_STATUS_MEMORY_USED);
-        assert_eq!(used(), ROWSET_ALLOCATION_SIZE as i64);
+        assert_eq!(used(), (ROWSET_HEADER_SIZE + ROWSET_ALLOCATION_SIZE) as i64);
         assert_eq!(rows.insert(-1).unwrap_err().code, ResultCode::NOMEM);
         assert!(db.malloc_failed());
         for rowid in 0..ROWSET_ENTRY_PER_CHUNK as i64 {
             assert_eq!(rows.next_rowid(), Some(rowid));
         }
         assert_eq!(rows.next_rowid(), None);
+        assert_eq!(used(), ROWSET_HEADER_SIZE as i64);
+        drop(rows);
         assert_eq!(used(), 0);
     }
 
     #[test]
-    fn native_factory_uses_connection_lookaside_when_heap_growth_is_denied() {
-        let _heap = GLOBAL_HEAP_TEST.lock().unwrap();
-        let heap = global_heap();
+    fn rowset_reuses_its_small_lookaside_slot_when_heap_growth_is_denied() {
+        let heap = Heap::new(true);
         let mut db = DbMemory::new(heap.clone(), Default::default());
-        // Two configured slots leave one full-size slot after partitioning.
-        db.configure_lookaside(ROWSET_ALLOCATION_SIZE as u16, 2)
-            .unwrap();
+        db.configure_lookaside(128, 1).unwrap();
         let used = || heap.status().value(SQLITE_STATUS_MEMORY_USED);
         let backing_charge = used();
+        heap.hard_heap_limit(backing_charge);
         let mut rows = NativeRowSetFactory::new(db.memory())
             .row_set_init()
             .unwrap();
-        let soft_limit = heap.soft_heap_limit(-1);
-        let prior = heap.hard_heap_limit(backing_charge);
-        let inserted = rows.insert(42);
-        heap.hard_heap_limit(prior);
-        heap.soft_heap_limit(soft_limit);
-        inserted.unwrap();
+        for id in [42, 3, 5] {
+            rows.insert(id).unwrap();
+        }
         assert_eq!(db.lookaside_status(false).0, 1);
         assert_eq!(used(), backing_charge);
         assert!(!db.malloc_failed());
-        assert_eq!(rows.next_rowid(), Some(42));
+        assert_eq!(rows.insert(11).unwrap_err().code, ResultCode::NOMEM);
+        assert!(db.malloc_failed());
+        for expected in [3, 5, 42] {
+            assert_eq!(rows.next_rowid(), Some(expected));
+        }
+        assert_eq!(rows.next_rowid(), None);
+        assert_eq!(db.lookaside_status(false).0, 1);
+        drop(rows);
         assert_eq!(db.lookaside_status(false).0, 0);
     }
 }
