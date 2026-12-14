@@ -3246,9 +3246,6 @@ impl StdShm {
                 .map_err(|_| DbError::new(IOERR_SHMSIZE, "WAL region exceeds address space"))?;
             let mut data = bytes.lock().expect("local WAL index");
             if data.len() < required {
-                if !extend {
-                    return Ok(ShmMapping::Unmapped);
-                }
                 let extra = required - data.len();
                 data.try_reserve(extra)?;
                 data.resize(required, 0);
@@ -4557,17 +4554,19 @@ mod tests {
             .0;
         writer.lock(LockLevel::Shared).unwrap();
         reader.lock(LockLevel::Shared).unwrap();
-        let mapped = writer.shm_map(0, 32_768, true);
+        let mapped = writer.shm_map(0, 32_768, false);
         fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
         let ShmMapping::ReadWrite(region) = mapped.unwrap() else {
             panic!("expected writable local WAL index");
         };
+        let mut output = [0xff; 5];
+        region.read(10, &mut output).unwrap();
+        assert_eq!(output, [0; 5]);
         region.write(10, b"local").unwrap();
         writer.shm_lock(0, 2, ShmLock::LockExclusive).unwrap();
         let ShmMapping::ReadWrite(region) = reader.shm_map(0, 32_768, false).unwrap() else {
             panic!("expected the existing local WAL index");
         };
-        let mut output = [0; 5];
         region.read(10, &mut output).unwrap();
         assert_eq!(&output, b"local");
         assert_eq!(

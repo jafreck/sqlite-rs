@@ -1097,6 +1097,8 @@ mod tests {
     fn core_configured_buffer_with_zero_slots_is_disabled_at_startup() {
         let _serialized = LIFECYCLE_TEST.lock().unwrap();
         set_default().unwrap();
+        // Isolate page-cache startup from the allocator's config normalization.
+        malloc_init().unwrap();
         for size in [0, 512] {
             let prior = {
                 let mut config = SQLITE3_CONFIG.write().unwrap();

@@ -179,6 +179,16 @@ impl<T> Hash<T> {
             .map(|id| &self.element(id).data)
     }
 
+    pub fn find_mut(&mut self, key: &[u8]) -> Option<&mut T> {
+        let id = self.find_element_with_hash(key, str_hash(key))?;
+        Some(&mut self.element_mut(id).data)
+    }
+
+    pub fn remove(&mut self, key: &[u8]) -> Option<T> {
+        let id = self.find_element_with_hash(key, str_hash(key))?;
+        Some(self.remove_element(id))
+    }
+
     /// `None` removes a key. On allocation failure, return the rejected value.
     pub fn insert(&mut self, key: Box<[u8]>, value: Option<T>) -> Result<Option<T>, (DbError, T)> {
         let hash = str_hash(&key);

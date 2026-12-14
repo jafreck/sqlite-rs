@@ -15,8 +15,9 @@ use core::sqliteint::*;
 use core::util;
 use core::vdbemem::Mem;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 use storage::btree::{mutation, transaction, Btree, TransactionRequest, TransactionState};
 use vm::vdbeaux::part_02::StatementExpiration;
@@ -29,7 +30,9 @@ pub(super) struct Catalog {
     temp: Schema,
     tables: Vec<Option<Table>>,
     indexes: Vec<Option<Index>>,
-    triggers: Vec<Option<Trigger>>,
+    triggers: Vec<Option<Arc<Trigger>>>,
+    foreign_keys: Vec<Option<(TableId, usize)>>,
+    child_keys: HashMap<TableId, Range<u32>>,
     row: Option<[Option<Vec<u8>>; 3]>,
     memory: Option<ConnectionMemory>,
 }
@@ -155,6 +158,19 @@ impl Catalog {
         }
     }
 
+    fn key_location(&self, db: DbId, id: ForeignKeyId) -> DbResult<(TableId, usize)> {
+        let (table, ordinal) = self
+            .foreign_keys
+            .get(id.0 as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(stale)?;
+        if self.schema(db)?.tables.find(&self.table(table)?.name) != Some(&table) {
+            return Err(stale());
+        }
+        Ok((table, ordinal))
+    }
+
     fn clear(&mut self, db: DbId) -> DbResult<()> {
         let mut schema = std::mem::take(self.schema_mut(db)?);
         let result = sqlite3_schema_clear(&mut schema, self);
@@ -185,8 +201,21 @@ impl SchemaObjects for Catalog {
             .ok_or_else(stale)
     }
 
-    fn unlink_foreign_keys(&mut self, _: &mut Schema, _: TableId, _: &[FKey]) {
-        // No foreign-key actions are installed in this catalog.
+    fn unlink_foreign_keys(&mut self, schema: &mut Schema, table: TableId, keys: &[FKey]) {
+        if let Some(ids) = self.child_keys.remove(&table) {
+            for (id, key) in ids.zip(keys) {
+                if let Some(refs) = schema.foreign_keys.find_mut(&key.parent_name) {
+                    refs.retain(|entry| entry.0 != id);
+                    if refs.is_empty() {
+                        schema.foreign_keys.remove(&key.parent_name);
+                    }
+                }
+                self.foreign_keys[id as usize] = None;
+                for action in key.action_triggers.iter().flatten() {
+                    self.triggers[action.0 as usize] = None;
+                }
+            }
+        }
     }
 
     fn clear_vtab(&mut self, _: TableId) {
@@ -427,8 +456,71 @@ impl CompileHost for ConnectionRuntime {
         self.catalog
             .triggers
             .get(id.0 as usize)
-            .and_then(Option::as_ref)
+            .and_then(Option::as_deref)
             .ok_or_else(stale)
+    }
+
+    fn foreign_key_id(&self, db: DbId, child: TableId, ordinal: usize) -> DbResult<ForeignKeyId> {
+        let range = self.catalog.child_keys.get(&child).ok_or_else(stale)?;
+        let offset = u32::try_from(ordinal).map_err(|_| stale())?;
+        let id = ForeignKeyId(
+            range
+                .start
+                .checked_add(offset)
+                .filter(|id| *id < range.end)
+                .ok_or_else(stale)?,
+        );
+        self.catalog.key_location(db, id)?;
+        Ok(id)
+    }
+
+    fn foreign_key(&self, db: DbId, id: ForeignKeyId) -> DbResult<&FKey> {
+        let (child, ordinal) = self.catalog.key_location(db, id)?;
+        match &self.catalog.table(child)?.kind {
+            TableKind::Ordinary { foreign_keys, .. } => {
+                foreign_keys.get(ordinal).ok_or_else(stale)
+            }
+            _ => Err(stale()),
+        }
+    }
+
+    fn foreign_key_action_trigger(&self, db: DbId, id: TriggerId) -> DbResult<Arc<Trigger>> {
+        let schema = self.schema(db)?.id;
+        self.catalog
+            .triggers
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
+            .filter(|trigger| trigger.schema == schema)
+            .cloned()
+            .ok_or_else(stale)
+    }
+
+    fn cache_foreign_key_action(
+        &mut self,
+        db: DbId,
+        id: ForeignKeyId,
+        event: TriggerOp,
+        trigger: Trigger,
+    ) -> DbResult<()> {
+        let slot = match event {
+            TriggerOp::Delete => 0,
+            TriggerOp::Update => 1,
+            _ => return Err(stale()),
+        };
+        let (child, ordinal) = self.catalog.key_location(db, id)?;
+        let catalog = &mut self.catalog;
+        let Some(Some(Table {
+            kind: TableKind::Ordinary { foreign_keys, .. },
+            ..
+        })) = catalog.tables.get_mut(child.0 as usize)
+        else {
+            return Err(stale());
+        };
+        let action = &mut foreign_keys.get_mut(ordinal).ok_or_else(stale)?.action_triggers[slot];
+        if action.is_none() {
+            *action = Some(TriggerId(append(&mut catalog.triggers, Arc::new(trigger))?));
+        }
+        Ok(())
     }
 
     fn index_samples(&self, id: IndexId) -> DbResult<&[IndexSample]> {
@@ -460,12 +552,26 @@ impl CompileHost for ConnectionRuntime {
             }
             SchemaObject::Trigger(trigger) => {
                 let name = copy_bytes(&trigger.name)?.into_boxed_slice();
-                let id = TriggerId(append(&mut self.catalog.triggers, trigger)?);
+                let schema = self.catalog.schema(db)?;
+                if schema.triggers.find(&name).is_some() {
+                    return Err(DbError::new(ResultCode::CORRUPT, "duplicate schema object"));
+                }
+                let target = if trigger.schema == trigger.table_schema {
+                    let table = *schema.tables.find(&trigger.table).ok_or_else(stale)?;
+                    self.catalog.table_mut(table)?.triggers.try_reserve(1)?;
+                    Some(table)
+                } else {
+                    None
+                };
+                let id = TriggerId(append(&mut self.catalog.triggers, Arc::new(trigger))?);
                 if let Err((error, _)) =
                     self.catalog.schema_mut(db)?.triggers.insert(name, Some(id))
                 {
                     self.catalog.triggers.pop();
                     return Err(error);
+                }
+                if let Some(table) = target {
+                    self.catalog.table_mut(table)?.triggers.insert(0, id);
                 }
                 Ok(())
             }
@@ -479,14 +585,35 @@ impl CompileHost for ConnectionRuntime {
         mut table: Table,
         mut indexes: Vec<Index>,
     ) -> DbResult<TableId> {
-        if matches!(&table.kind, TableKind::Ordinary { foreign_keys, .. } if !foreign_keys.is_empty())
-        {
-            return Err(unsupported(
-                "foreign keys are not supported by the native runtime catalog",
-            ));
-        }
-
         let id = TableId(u32::try_from(self.catalog.tables.len()).map_err(|_| stale())?);
+        let mut parents: Vec<(Box<[u8]>, Vec<ForeignKeyId>)> = Vec::new();
+        let first_key = u32::try_from(self.catalog.foreign_keys.len()).map_err(|_| stale())?;
+        let mut end_key = first_key;
+        if let TableKind::Ordinary { foreign_keys, .. } = &mut table.kind {
+            if !foreign_keys.is_empty() {
+                self.catalog.foreign_keys.try_reserve(foreign_keys.len())?;
+                self.catalog.child_keys.try_reserve(1)?;
+                for key in foreign_keys.iter_mut() {
+                    key.child = id;
+                    let refs = match parents
+                        .iter()
+                        .position(|(name, _)| name.eq_ignore_ascii_case(&key.parent_name))
+                    {
+                        Some(index) => &mut parents[index].1,
+                        None => {
+                            parents.try_reserve(1)?;
+                            let next = parents.len();
+                            parents
+                                .push((copy_bytes(&key.parent_name)?.into_boxed_slice(), Vec::new()));
+                            &mut parents[next].1
+                        }
+                    };
+                    refs.try_reserve(1)?;
+                    refs.push(ForeignKeyId(end_key));
+                    end_key = end_key.checked_add(1).ok_or_else(stale)?;
+                }
+            }
+        }
         self.catalog.tables.try_reserve(1)?;
         self.catalog.indexes.try_reserve(indexes.len())?;
         table.indexes.try_reserve(indexes.len())?;
@@ -508,30 +635,61 @@ impl CompileHost for ConnectionRuntime {
         {
             return Err(DbError::new(ResultCode::CORRUPT, "duplicate schema object"));
         }
-        for (n, (name, index)) in names.iter().enumerate() {
-            let result = copy_bytes(name).and_then(|name| {
+        let mut linked = Vec::new();
+        linked.try_reserve_exact(parents.len())?;
+        let is_sequence = table_name.as_ref() == b"sqlite_sequence";
+        let mut linked_indexes = 0;
+        let result = (|| {
+            for (name, mut refs) in parents {
+                if let Some(previous) = schema.foreign_keys.find(&name) {
+                    refs.try_reserve(previous.len())?;
+                    refs.extend_from_slice(previous);
+                }
+                let previous = schema
+                    .foreign_keys
+                    .insert(copy_bytes(&name)?.into_boxed_slice(), Some(refs))
+                    .map_err(|(error, _)| error)?;
+                linked.push((name, previous));
+            }
+            for (name, index) in &names {
                 schema
                     .indexes
-                    .insert(name.into_boxed_slice(), Some(*index))
-                    .map(drop)
-                    .map_err(|(error, _)| error)
-            });
-            if let Err(error) = result {
-                for (name, _) in names.into_iter().take(n) {
-                    let _ = schema.indexes.insert(name, None);
-                }
-                return Err(error);
+                    .insert(copy_bytes(name)?.into_boxed_slice(), Some(*index))
+                    .map_err(|(error, _)| error)?;
+                linked_indexes += 1;
             }
-        }
-        let is_sequence = table_name.as_ref() == b"sqlite_sequence";
-        if let Err((error, _)) = schema.tables.insert(table_name, Some(id)) {
-            for (name, _) in names {
-                let _ = schema.indexes.insert(name, None);
+            schema
+                .tables
+                .insert(table_name, Some(id))
+                .map_err(|(error, _)| error)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for (name, _) in names.into_iter().take(linked_indexes) {
+                schema.indexes.remove(&name);
+            }
+            for (name, previous) in linked {
+                if let Some(previous) = previous {
+                    *schema
+                        .foreign_keys
+                        .find_mut(&name)
+                        .expect("published parent bucket") = previous;
+                } else {
+                    schema.foreign_keys.remove(&name);
+                }
             }
             return Err(error);
         }
         if is_sequence {
             schema.sequence_table = Some(id);
+        }
+        if end_key != first_key {
+            self.catalog.child_keys.insert(id, first_key..end_key);
+            self.catalog.foreign_keys.extend(
+                (first_key..end_key)
+                    .enumerate()
+                    .map(|(ordinal, _)| Some((id, ordinal))),
+            );
         }
         self.catalog.indexes.extend(indexes.into_iter().map(Some));
         self.catalog.tables.push(Some(table));
@@ -763,6 +921,18 @@ impl CompileHost for ConnectionRuntime {
     ) -> DbResult<()> {
         self.db.flags.remove(clear);
         self.db.flags.insert(set);
+        Ok(())
+    }
+
+    fn set_pager_flags(&mut self, db: DbId, flags: u8) -> DbResult<()> {
+        let admission = self.db.locks.admission_handle();
+        let guard = admission.enter_all()?;
+        transaction::set_pager_flags(self.tree(db)?, &guard, flags)
+    }
+
+    fn reset_deferred_foreign_key_counts(&mut self) -> DbResult<()> {
+        self.db.deferred_constraints = 0;
+        self.db.deferred_immediate_constraints = 0;
         Ok(())
     }
 

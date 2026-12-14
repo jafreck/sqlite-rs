@@ -34,7 +34,7 @@ use crate::opcodes::Opcode;
 use crate::program::{invalid, Instruction, P4};
 use crate::vdbeaux::part_02::{int_float_compare, record_unpack};
 
-use super::sorter_index_schema::with_index_ops;
+use super::sorter_index_schema::{with_index_ops, DeferredForeignKeys};
 use crate::vdbe::{
     register_index, unsupported, BtreeSource, CursorExecution, CursorSlot, Flow, FrameView,
     HaltOutcome, VirtualTransaction, VmCursor, VmHost, VmState,
@@ -51,7 +51,7 @@ pub struct TransactionState {
     pub statements: u32,
     pub active_readers: u32,
     pub active_writers: u32,
-    pub deferred: (i64, i64),
+    pub foreign_keys: DeferredForeignKeys,
     pub query_only: bool,
     pub corrupt_readonly: bool,
     pub schema_changed: bool,
@@ -67,7 +67,7 @@ impl Default for TransactionState {
             statements: 0,
             active_readers: 0,
             active_writers: 0,
-            deferred: (0, 0),
+            foreign_keys: DeferredForeignKeys::default(),
             query_only: false,
             corrupt_readonly: false,
             schema_changed: false,
@@ -508,8 +508,8 @@ fn savepoint(op: &Instruction, host: &mut dyn VmHost) -> DbResult<Flow> {
         owned.extend_from_slice(name);
         state.savepoints.push(Savepoint {
             name: owned.into_boxed_slice(),
-            deferred_constraints: state.deferred.0,
-            deferred_immediate_constraints: state.deferred.1,
+            deferred_constraints: state.foreign_keys.deferred,
+            deferred_immediate_constraints: state.foreign_keys.deferred_immediate,
         });
         if state.autocommit {
             state.autocommit = false;
@@ -566,10 +566,10 @@ fn savepoint(op: &Instruction, host: &mut dyn VmHost) -> DbResult<Flow> {
         let state = service.transaction_state();
         if action == SavepointOp::Rollback {
             let target = &state.savepoints[position];
-            state.deferred = (
+            state.foreign_keys.set_counts((
                 target.deferred_constraints,
                 target.deferred_immediate_constraints,
-            );
+            ));
             state.savepoints.truncate(position + 1);
         } else {
             state.savepoints.truncate(position);
@@ -628,7 +628,7 @@ fn transaction(
         };
         let result = begin_statement_on_tree(host, db, token, named);
         let service = services(host)?;
-        let deferred = service.transaction_state().deferred;
+        let deferred = service.transaction_state().foreign_keys.counts();
         service.remember_statement_constraints(token, deferred);
         result?;
     }
@@ -2813,11 +2813,11 @@ mod tests {
         let mut host = Host::default();
         host.state.databases.set(DbId::MAIN);
         host.state.databases.set(DbId::TEMP);
-        host.state.deferred = (4, 7);
+        host.state.foreign_keys.set_counts((4, 7));
         let outer = savepoint_op(SavepointOp::Begin, b"Outer");
         assert!(matches!(vm(&host, [outer]).step(&mut host), Ok(Step::Done)));
         assert!(!host.state.autocommit);
-        host.state.deferred = (10, 11);
+        host.state.foreign_keys.set_counts((10, 11));
         let inner = savepoint_op(SavepointOp::Begin, b"inner");
         assert!(matches!(vm(&host, [inner]).step(&mut host), Ok(Step::Done)));
         host.state.schema_changed = true;
@@ -2827,7 +2827,7 @@ mod tests {
             Ok(Step::Done)
         ));
         assert_eq!(host.state.savepoints.len(), 1);
-        assert_eq!(host.state.deferred, (4, 7));
+        assert_eq!(host.state.foreign_keys.counts(), (4, 7));
         assert!(host.state.schema_changed);
         assert_eq!(host.lock_masks, [host.state.databases]);
         assert_eq!(
@@ -3034,7 +3034,7 @@ mod tests {
             ..Host::default()
         };
         host.state.autocommit = false;
-        host.state.deferred = (3, 9);
+        host.state.foreign_keys.set_counts((3, 9));
         host.state.savepoints.push(Savepoint {
             name: b"existing".as_slice().into(),
             deferred_constraints: 0,

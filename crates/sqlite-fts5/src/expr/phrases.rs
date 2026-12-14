@@ -821,6 +821,10 @@ impl<'expr> Fts5ExprCursor<'expr> {
         self.nodes[node].rowid = rowid;
     }
 
+    pub(super) fn node_rowid(&self, node: Fts5ExprNodeId) -> i64 {
+        self.nodes[node].rowid
+    }
+
     pub fn term_iters(
         &mut self,
         phrase: usize,

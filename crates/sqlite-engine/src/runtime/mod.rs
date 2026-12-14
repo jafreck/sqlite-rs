@@ -117,6 +117,7 @@ struct StatementSlot {
     statement: Option<Statement>,
     sql_row: Option<Vec<Value>>,
     vtab_internal: bool,
+    journal_deferred: Option<(i64, i64)>,
 }
 
 /// One connection and its native statement continuations. Keep the handle
@@ -448,6 +449,7 @@ impl ConnectionRuntime {
             statement: Some(statement),
             sql_row: None,
             vtab_internal: false,
+            journal_deferred: None,
         });
         Ok(id)
     }

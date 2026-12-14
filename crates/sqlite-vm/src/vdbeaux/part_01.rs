@@ -1062,7 +1062,7 @@ pub fn close_statement(
         host.virtual_savepoint(SavepointOp::Release, index)
     });
     if rollback {
-        host.transaction_state().deferred = journal.saved_constraints;
+        host.transaction_state().foreign_keys.set_counts(journal.saved_constraints);
     }
     result
 }
@@ -1159,7 +1159,7 @@ pub fn finalize_on_connection(
         if !in_sync && state.autocommit && state.active_writers == u32::from(!read_only) {
             if try_commit {
                 let mut message = None;
-                let result = match check_fk_deferred(state.deferred) {
+                let result = match check_fk_deferred(state.foreign_keys.counts()) {
                     Err(error) if read_only => {
                         return Err(NonterminalError {
                             error,
@@ -1184,7 +1184,7 @@ pub fn finalize_on_connection(
                         if let Some(message) = message {
                             disposition = HaltOutcome::ReplaceMessage(message);
                         }
-                        host.transaction_state().deferred = (0, 0);
+                        host.transaction_state().foreign_keys.set_counts((0, 0));
                         host.clear_deferred_fk_mode();
                         host.commit_internal_changes();
                     }
@@ -1849,7 +1849,7 @@ mod tests {
 
         fn rollback_all(&mut self, reason: ResultCode) {
             self.record(Event::Rollback(reason));
-            self.state.deferred = (0, 0);
+            self.state.foreign_keys.set_counts((0, 0));
             self.defer_foreign_keys = false;
         }
 
@@ -1973,7 +1973,7 @@ mod tests {
         use Event::*;
         let mut host = Host::two_writes();
         host.state.statements = 1;
-        host.state.deferred = (10, 20);
+        host.state.foreign_keys.set_counts((10, 20));
         host.savepoint_fails = true;
         let journal = StatementJournal {
             token: NonZeroU32::MIN,
@@ -1981,7 +1981,7 @@ mod tests {
         };
         let error = close_statement(&mut host, journal, StatementClose::Rollback).unwrap_err();
         assert_eq!(error.code, IOERR_WRITE);
-        assert_eq!(host.state.deferred, (2, 3));
+        assert_eq!(host.state.foreign_keys.counts(), (2, 3));
         assert_eq!(host.state.statements, 0);
         assert_eq!(
             *host.events.borrow(),
@@ -2014,7 +2014,7 @@ mod tests {
             deferred_immediate_constraints: 0,
         });
         host.state.statements = 1;
-        host.state.deferred = (4, 5);
+        host.state.foreign_keys.set_counts((4, 5));
         let error = DbError::new(IOERR_WRITE, "write failed");
         let journal = StatementJournal {
             token: NonZeroU32::MIN,
@@ -2038,7 +2038,7 @@ mod tests {
         assert!(host.state.savepoints.is_empty());
         assert!(!host.state.transaction_savepoint);
         assert_eq!(host.state.statements, 0);
-        assert_eq!(host.state.deferred, (0, 0));
+        assert_eq!(host.state.foreign_keys.counts(), (0, 0));
         assert_eq!(
             *host.events.borrow(),
             [Event::Rollback(ABORT_ROLLBACK), Event::Halt]
@@ -2051,7 +2051,7 @@ mod tests {
         let mut host = Host::two_writes();
         host.active = 1;
         host.state.active_writers = 1;
-        host.state.deferred = (2, -2);
+        host.state.foreign_keys.set_counts((2, -2));
         host.defer_foreign_keys = true;
         let outcome = finalize_on_connection(
             &mut host,
@@ -2067,7 +2067,7 @@ mod tests {
             None,
         );
         assert!(matches!(outcome, Ok(HaltOutcome::Complete)));
-        assert_eq!(host.state.deferred, (0, 0));
+        assert_eq!(host.state.foreign_keys.counts(), (0, 0));
         assert!(!host.defer_foreign_keys);
         assert!(host.events.borrow().ends_with(&[
             Event::CommitVirtual,

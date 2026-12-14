@@ -6013,6 +6013,8 @@ pub trait SqlHost {
     /// still-open scoped cursor with [`ScopedVtabSource::close`] and release
     /// the statement even when returning an execution error. Do not close a
     /// cursor again if stepping already closed it. Do not retain the borrow.
+    /// If finalizing a statement paused at a row, profile it before closing
+    /// the cursor, unlike a terminal step which closes the cursor first.
     ///
     /// The compatibility default returns [`ResultCode::MISUSE`] without
     /// calling [`Self::finalize`] or modifying the statement or source.

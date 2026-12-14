@@ -866,6 +866,9 @@ fn test_or(cursor: &mut Fts5ExprCursor<'_>, node: Fts5ExprNodeId, children: &[Ft
             }
         }
     }
+    if best == Fts5ExprMatch::Eof {
+        cursor.set_node_rowid(node, cursor.node_rowid(children[0]));
+    }
     cursor.set_node_match(node, best);
 }
 

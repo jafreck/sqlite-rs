@@ -49,10 +49,8 @@ pub(super) struct NativeVm<'a, 'guard> {
     entering: bool,
     transaction: Option<TransactionState>,
     auto_commit: Option<AutocommitChange>,
-    fk: DeferredForeignKeys,
     clock: Option<Box<dyn FnMut() -> Option<i64>>>,
     progress: Option<(NonZeroU32, Box<dyn FnMut() -> bool>)>,
-    journal_deferred: Option<(i64, i64)>,
 }
 
 pub(super) struct TreeScope<'a> {
@@ -118,14 +116,6 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
                     Box::new(move || callback()) as Box<dyn FnMut() -> bool>,
                 ))
             });
-        let fk = DeferredForeignKeys {
-            defer_immediate: runtime
-                .db
-                .flags
-                .contains(ConnectionFlags::DEFER_FOREIGN_KEYS),
-            deferred: runtime.db.deferred_constraints,
-            deferred_immediate: runtime.db.deferred_immediate_constraints,
-        };
         Self {
             runtime,
             scope,
@@ -138,10 +128,8 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
             entering: false,
             transaction: None,
             auto_commit: None,
-            fk,
             clock,
             progress,
-            journal_deferred: None,
         }
     }
 
@@ -152,8 +140,8 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
             db.transaction_savepoint = state.transaction_savepoint;
             db.savepoints = state.savepoints;
             db.statement_savepoints = state.statements;
-            db.deferred_constraints = state.deferred.0;
-            db.deferred_immediate_constraints = state.deferred.1;
+            (db.deferred_constraints, db.deferred_immediate_constraints) =
+                state.foreign_keys.counts();
             if state.schema_changed {
                 db.db_flags.insert(DbFlags::SCHEMA_CHANGE);
             }
@@ -201,15 +189,22 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
                 vtab::sqlite3_vtab_savepoint(self.runtime, SavepointOp::Release, index)
             });
         }
-        let db = &mut self.runtime.db;
-        if let Some((deferred, immediate)) = self.journal_deferred.take().filter(|_| rollback) {
-            db.deferred_constraints = deferred;
-            db.deferred_immediate_constraints = immediate;
+        let saved = self
+            .runtime
+            .slot(self.id)
+            .and_then(|i| self.runtime.statements[i].journal_deferred.take());
+        if let Some(counts) = saved.filter(|_| rollback) {
+            let db = &mut self.runtime.db;
+            (db.deferred_constraints, db.deferred_immediate_constraints) = counts;
         }
         result
     }
 
     fn commit(&mut self, keep_read: bool) -> DbResult<()> {
+        vm::vdbeaux::part_01::check_fk_deferred((
+            self.runtime.db.deferred_constraints,
+            self.runtime.db.deferred_immediate_constraints,
+        ))?;
         vtab::sqlite3_vtab_sync(self.runtime, self.id)?;
         let db = &mut self.runtime.db;
         let has_write = db.trees.iter().flatten().any(|tree| {
@@ -242,7 +237,12 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
                 transaction::commit_phase_two(tree, self.scope.guard(), false, keep_read)?;
             }
         }
-        vtab::sqlite3_vtab_commit(self.runtime)
+        vtab::sqlite3_vtab_commit(self.runtime)?;
+        let db = &mut self.runtime.db;
+        db.deferred_constraints = 0;
+        db.deferred_immediate_constraints = 0;
+        db.flags.remove(ConnectionFlags::DEFER_FOREIGN_KEYS);
+        Ok(())
     }
 
     fn rollback(&mut self, code: ResultCode) {
@@ -460,7 +460,8 @@ impl VmHost for NativeVm<'_, '_> {
             self.rollback(ResultCode::ABORT);
             self.runtime.db.auto_commit = true;
             Ok(())
-        } else if self.runtime.db.auto_commit
+        } else if halt.program.is_reader()
+            && self.runtime.db.auto_commit
             && !schema_load
             // Reentrant shadow SQL participates in the enclosing VM's transaction.
             && (self.runtime.vtabs.callback_depth == 0 || self.runtime.execution_depth <= 1)
@@ -839,7 +840,11 @@ impl TransactionCursorServices for NativeVm<'_, '_> {
                 statements: db.statement_savepoints,
                 active_readers: db.read_statements,
                 active_writers: busy.filter(|s| !s.readonly()).count() as u32,
-                deferred: (db.deferred_constraints, db.deferred_immediate_constraints),
+                foreign_keys: DeferredForeignKeys {
+                    defer_immediate: db.flags.contains(ConnectionFlags::DEFER_FOREIGN_KEYS),
+                    deferred: db.deferred_constraints,
+                    deferred_immediate: db.deferred_immediate_constraints,
+                },
                 query_only: db.flags.contains(ConnectionFlags::QUERY_ONLY),
                 corrupt_readonly: db.flags.contains(ConnectionFlags::CORRUPT_READONLY),
                 schema_changed: db.db_flags.contains(DbFlags::SCHEMA_CHANGE),
@@ -849,15 +854,7 @@ impl TransactionCursorServices for NativeVm<'_, '_> {
     }
 
     fn check_deferred_foreign_keys(&mut self) -> DbResult<()> {
-        let state = self.transaction_state();
-        if state.deferred.0 > 0 || state.deferred.1 > 0 {
-            Err(DbError::new(
-                vm::vdbeaux::part_01::CONSTRAINT_FOREIGNKEY,
-                "FOREIGN KEY constraint failed",
-            ))
-        } else {
-            Ok(())
-        }
+        vm::vdbeaux::part_01::check_fk_deferred(self.transaction_state().foreign_keys.counts())
     }
     fn rollback_all(&mut self, reason: ResultCode) {
         self.rollback(reason);
@@ -901,7 +898,11 @@ impl TransactionCursorServices for NativeVm<'_, '_> {
         self.journal
     }
     fn remember_statement_constraints(&mut self, _: NonZeroU32, deferred: (i64, i64)) {
-        self.journal_deferred = Some(deferred);
+        let i = self
+            .runtime
+            .slot(self.id)
+            .expect("executing statement retains its slot");
+        self.runtime.statements[i].journal_deferred = Some(deferred);
     }
     fn trip_savepoint_cursors(
         &mut self,
@@ -1202,7 +1203,7 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
             .contains(ConnectionFlags::WRITE_SCHEMA)
     }
     fn fk_counters(&mut self) -> &mut DeferredForeignKeys {
-        &mut self.fk
+        &mut self.transaction_state().foreign_keys
     }
     fn trigger_depth_limit(&self) -> usize {
         self.runtime.db.limits[10] as usize

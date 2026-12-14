@@ -181,6 +181,16 @@ pub struct DeferredForeignKeys {
     pub deferred_immediate: i64,
 }
 
+impl DeferredForeignKeys {
+    pub fn counts(&self) -> (i64, i64) {
+        (self.deferred, self.deferred_immediate)
+    }
+
+    pub fn set_counts(&mut self, counts: (i64, i64)) {
+        (self.deferred, self.deferred_immediate) = counts;
+    }
+}
+
 pub struct IndexFallback {
     pub columns: usize,
     /// Bits mark indexed expressions and VIRTUAL generated columns (not STORED).

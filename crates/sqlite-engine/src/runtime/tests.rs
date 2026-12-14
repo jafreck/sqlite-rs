@@ -134,6 +134,136 @@ fn exec_reads_and_writes_the_native_btree() {
 }
 
 #[test]
+fn stored_triggers_fire_in_creation_order_from_newest_to_oldest() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE TABLE t(x); CREATE TABLE audit(msg);
+                   CREATE TRIGGER first AFTER INSERT ON t BEGIN
+                     INSERT INTO audit VALUES ('first:' || new.x);
+                   END;
+                   CREATE TRIGGER second AFTER INSERT ON t BEGIN
+                     INSERT INTO audit VALUES ('second:' || new.x);
+                   END;
+                   INSERT INTO t VALUES ('z');
+                   DROP TRIGGER second;
+                   INSERT INTO t VALUES ('y');"),
+            None,
+        )
+        .unwrap();
+    let mut rows = Vec::new();
+    runtime
+        .exec(
+            Some(b"SELECT msg FROM audit ORDER BY rowid"),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(rows, [b"second:z".as_slice(), b"first:z", b"first:y"]);
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
+fn foreign_keys_enforce_and_cascade_through_the_live_catalog() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"PRAGMA foreign_keys = ON;
+                   CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                   CREATE TABLE child(id INTEGER PRIMARY KEY, pid REFERENCES parent(id) ON DELETE CASCADE);
+                   CREATE TABLE other(pid REFERENCES parent(id));
+                   INSERT INTO parent VALUES (1), (2);
+                   INSERT INTO child VALUES (10, 1), (11, 1), (20, 2);
+                   INSERT INTO other VALUES (1);"),
+            None,
+        )
+        .unwrap();
+    for sql in [
+        b"INSERT INTO child VALUES (30, 3)".as_slice(),
+        b"DELETE FROM parent WHERE id=1",
+    ] {
+        let error = runtime.exec(Some(sql), None).unwrap_err();
+        assert_eq!(error.code.primary(), ResultCode::CONSTRAINT);
+        assert_eq!(error.message_bytes(), b"FOREIGN KEY constraint failed");
+    }
+    runtime
+        .exec(
+            Some(b"DROP TABLE other;
+                   DELETE FROM parent WHERE id=1"),
+            None,
+        )
+        .unwrap();
+    let mut rows = Vec::new();
+    runtime
+        .exec(
+            Some(b"SELECT id FROM child ORDER BY id"),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(rows, [b"20"]);
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
+fn deferred_foreign_keys_survive_steps_and_restore_on_savepoint_rollback() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"PRAGMA foreign_keys = ON;
+                   CREATE TABLE p(id INTEGER PRIMARY KEY);
+                   CREATE TABLE c(pid UNIQUE REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+                   CREATE TABLE immediate(pid REFERENCES p);"),
+            None,
+        )
+        .unwrap();
+    let error = runtime
+        .exec(Some(b"INSERT INTO c VALUES (7)"), None)
+        .unwrap_err();
+    assert_eq!(error.code.primary(), ResultCode::CONSTRAINT);
+
+    let error = runtime
+        .exec(Some(b"BEGIN; INSERT INTO c VALUES (7), (7)"), None)
+        .unwrap_err();
+    assert_eq!(error.message_bytes(), b"UNIQUE constraint failed: c.pid");
+    runtime.exec(Some(b"COMMIT"), None).unwrap();
+
+    runtime
+        .exec(
+            Some(b"BEGIN; INSERT INTO c VALUES (1);
+                   SAVEPOINT s; INSERT INTO p VALUES (1); ROLLBACK TO s; RELEASE s;"),
+            None,
+        )
+        .unwrap();
+    let error = runtime.exec(Some(b"COMMIT"), None).unwrap_err();
+    assert_eq!(error.code.primary(), ResultCode::CONSTRAINT);
+    assert!(!runtime.connection().view().in_autocommit);
+    runtime
+        .exec(Some(b"INSERT INTO p VALUES (1); COMMIT"), None)
+        .unwrap();
+    assert!(runtime.connection().view().in_autocommit);
+
+    runtime
+        .exec(
+            Some(b"PRAGMA defer_foreign_keys = ON; BEGIN; INSERT INTO immediate VALUES (8)"),
+            None,
+        )
+        .unwrap();
+    let error = runtime.exec(Some(b"COMMIT"), None).unwrap_err();
+    assert_eq!(error.message_bytes(), b"FOREIGN KEY constraint failed");
+    runtime.exec(Some(b"ROLLBACK"), None).unwrap();
+    let error = runtime
+        .exec(Some(b"INSERT INTO immediate VALUES (8)"), None)
+        .unwrap_err();
+    assert_eq!(error.message_bytes(), b"FOREIGN KEY constraint failed");
+    assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
 fn schema_change_reprepares_the_registered_statement_with_its_binding() {
     let mut runtime = memory();
     runtime

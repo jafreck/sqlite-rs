@@ -817,7 +817,7 @@ impl Fts5ContentCursor for ContentCursor {
 }
 
 struct ResolvedRank {
-    auxiliary: Fts5AuxiliaryId,
+    auxiliary: Option<Fts5AuxiliaryId>,
     args: Vec<Mem<'static>>,
     statement: Option<StatementId>,
 }
@@ -864,21 +864,8 @@ impl ResolvedRank {
             }
             statement = Some(stmt);
         }
-        let auxiliary = match table.registry.find_function(&spec.name) {
-            Some(auxiliary) => auxiliary,
-            None => {
-                if let Some(stmt) = statement {
-                    let _ = table.host.finalize(stmt);
-                }
-                return Err(table_error(
-                    ResultCode::ERROR,
-                    b"no such function: %s",
-                    &[Text(Some(&spec.name))],
-                ));
-            }
-        };
         Ok(Self {
-            auxiliary,
+            auxiliary: table.registry.find_function(&spec.name),
             args,
             statement,
         })
@@ -1156,6 +1143,17 @@ impl<'expr> Fts5Cursor<'expr> {
             )?);
         }
         let rank = self.rank.as_ref().filter(|_| is_rank);
+        let auxiliary = rank
+            .map(|rank| {
+                rank.auxiliary.ok_or_else(|| {
+                    table_error(
+                        ResultCode::ERROR,
+                        b"no such function: %s",
+                        &[Text(Some(&self.rank_spec.expect("rank specification").name))],
+                    )
+                })
+            })
+            .transpose()?;
         let args = rank.map(ResolvedRank::values).transpose()?;
         let sorted = self
             .sorter
@@ -1176,9 +1174,7 @@ impl<'expr> Fts5Cursor<'expr> {
             },
         );
         callback.column(sql, column, no_change, || {
-            let auxiliary = rank
-                .ok_or_else(|| misuse("FTS5 rank was not resolved"))?
-                .auxiliary;
+            let auxiliary = auxiliary.ok_or_else(|| misuse("FTS5 rank was not resolved"))?;
             Ok(Fts5Rank {
                 auxiliary,
                 args: args.as_deref().unwrap_or_default(),
@@ -2161,11 +2157,21 @@ mod tests {
             Ok(())
         }
 
-        fn halt_sort(&mut self, stmt: StatementId, source: &mut dyn ScopedVtabSource) {
+        fn halt_sort(
+            &mut self,
+            stmt: StatementId,
+            source: &mut dyn ScopedVtabSource,
+            finalizing: bool,
+        ) {
             let statement = self.statements.get_mut(&stmt.0).unwrap();
             if std::mem::take(&mut statement.source_open) {
+                if finalizing {
+                    self.sort_lifecycle.lock().unwrap().push("sort profiled");
+                }
                 source.close(self);
-                self.sort_lifecycle.lock().unwrap().push("sort profiled");
+                if !finalizing {
+                    self.sort_lifecycle.lock().unwrap().push("sort profiled");
+                }
             }
         }
     }
@@ -2179,16 +2185,14 @@ mod tests {
                 vec![vec![text(b"version"), Value::Integer(4)]]
             } else if sql.ends_with(b".data_version") {
                 vec![vec![Value::Integer(1)]]
-            } else if sql == b"SELECT 'a,b', 1" {
+            } else if matches!(sql, b"SELECT 'a,b', 1" | b"SELECT 1.0" | b"SELECT 1") {
                 rank_args = true;
                 assert!(flags.contains(PrepareFlags::PERSISTENT.union(PrepareFlags::FROM_DDL)));
                 self.authorize_rank_select(sql)?;
-                vec![vec![text(b"a,b"), Value::Integer(1)]]
-            } else if sql == b"SELECT 1.0" {
-                rank_args = true;
-                assert!(flags.contains(PrepareFlags::PERSISTENT.union(PrepareFlags::FROM_DDL)));
-                self.authorize_rank_select(sql)?;
-                vec![vec![Value::Real(1.0)]]
+                vec![crate::config::sort_rank_args(&sql[b"SELECT ".len()..], Encoding::Utf8)?
+                    .into_iter()
+                    .map(Mem::into_value)
+                    .collect::<DbResult<Vec<_>>>()?]
             } else if sql.starts_with(b"SELECT rowid, rank FROM ") {
                 assert_eq!(flags, PrepareFlags::PERSISTENT);
                 self.authorize_rank_select(sql)?;
@@ -2312,11 +2316,16 @@ mod tests {
                     if let Some(limit) = self.rank_limit {
                         key.limit = limit;
                     }
-                    if name.eq_ignore_ascii_case(b"length") {
+                    if name.eq_ignore_ascii_case(b"length") || name.eq_ignore_ascii_case(b"substr") {
                         let mut hidden = RankResult::new(Encoding::Utf8);
                         source.column(self, 1, &mut hidden)?;
-                        let id = hidden.result.callback_value().int_value();
-                        key.set_result(Value::Integer(id.to_string().len() as i64));
+                        let id = hidden.result.callback_value().int_value().to_string();
+                        if name.eq_ignore_ascii_case(b"substr") {
+                            let start = usize::try_from(args[0].int_value() - 1).unwrap();
+                            key.set_result(text(id.as_bytes().get(start..).unwrap_or_default()));
+                        } else {
+                            key.set_result(Value::Integer(id.len() as i64));
+                        }
                     } else {
                         source.call_auxiliary(self, &name, &mut key, &args)?;
                     }
@@ -2350,7 +2359,7 @@ mod tests {
                 self.step(stmt)
             })();
             if !matches!(result, Ok(StepOutcome::Row)) {
-                self.halt_sort(stmt, source);
+                self.halt_sort(stmt, source, false);
             }
             result
         }
@@ -2362,7 +2371,7 @@ mod tests {
             source: &mut dyn ScopedVtabSource,
         ) -> DbResult<()> {
             assert_eq!(table, SORT_TABLE_ID);
-            self.halt_sort(stmt, source);
+            self.halt_sort(stmt, source, true);
             self.finalize(stmt)
         }
         fn column(&self, stmt: StatementId, column: usize) -> DbResult<&Value> {
@@ -2395,6 +2404,7 @@ mod tests {
             assert!(!statement.source_open);
             if statement.rank_args {
                 self.events.push("rank arguments profiled");
+                self.sort_lifecycle.lock().unwrap().push("rank arguments profiled");
             }
             if statement.drop_table {
                 Ok(())
@@ -2843,7 +2853,7 @@ mod tests {
     }
 
     #[test]
-    fn sorted_source_destroys_rank_auxdata_before_nested_profile() {
+    fn sorted_source_close_and_profile_follow_step_and_finalize_order() {
         struct TrackedAuxdata(Arc<Mutex<Vec<&'static str>>>);
 
         impl Drop for TrackedAuxdata {
@@ -2896,8 +2906,6 @@ mod tests {
         live.set_virtual_table_id(SORT_TABLE_ID);
         let mut table = live.callbacks(&mut host, &registry);
         posting(&mut table, 1, 1);
-        let expected = ["auxdata destroyed", "sort profiled"];
-
         for exhaust in [true, false] {
             lifecycle.lock().unwrap().clear();
             let mut cursor = Fts5Cursor::open(&mut table, []).unwrap();
@@ -2918,11 +2926,53 @@ mod tests {
             if exhaust {
                 cursor.next(&mut table).unwrap();
                 assert!(cursor.eof());
-                assert_eq!(*lifecycle.lock().unwrap(), expected);
+                assert_eq!(*lifecycle.lock().unwrap(), ["auxdata destroyed", "sort profiled"]);
             }
             cursor.close(&mut table).unwrap();
+            let expected = if exhaust {
+                ["auxdata destroyed", "sort profiled"]
+            } else {
+                ["sort profiled", "auxdata destroyed"]
+            };
             assert_eq!(*lifecycle.lock().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn missing_rank_auxiliary_keeps_arguments_live_until_after_sort_finalize() {
+        let registry = registry();
+        let mut host = Host::new();
+        let lifecycle = host.sort_lifecycle.clone();
+        let mut live = Fts5FullTable::connect(
+            &mut host,
+            &registry,
+            &[b"fts5", b"main", b"ft", b"a"],
+            Encoding::Utf8,
+        )
+        .unwrap();
+        live.set_virtual_table_id(SORT_TABLE_ID);
+        let mut table = live.callbacks(&mut host, &registry);
+        posting(&mut table, 1, 1);
+        let mut cursor = Fts5Cursor::open(&mut table, []).unwrap();
+        let query = Fts5Query::prepare(
+            &mut table,
+            cursor.id(),
+            FTS5_BI_ORDER_RANK,
+            b"M1r",
+            &[
+                cell(text(b"key")).callback_value(),
+                cell(text(b"substr(1)")).callback_value(),
+            ],
+        )
+        .unwrap();
+        cursor.filter(&mut table, &query).unwrap();
+        assert_eq!(cursor.rowid(), Ok(1));
+        let mut sql = RankResult::new(Encoding::Utf8);
+        let error = cursor.column(&mut table, &mut sql, 2, false).unwrap_err();
+        assert_eq!(error.message_bytes(), b"no such function: substr");
+        assert!(lifecycle.lock().unwrap().is_empty());
+        cursor.close(&mut table).unwrap();
+        assert_eq!(*lifecycle.lock().unwrap(), ["sort profiled", "rank arguments profiled"]);
     }
 
     #[test]
@@ -3326,9 +3376,9 @@ mod tests {
         }
         let mut host = Host::new();
         host.content
-            .insert(1, vec![Value::Integer(1), text(b"key both")]);
+            .insert(1, vec![Value::Integer(1), text(b"key both alpha")]);
         host.content
-            .insert(2, vec![Value::Integer(2), text(b"key")]);
+            .insert(2, vec![Value::Integer(2), text(b"key beta")]);
         let mut live = Fts5FullTable::connect(
             &mut host,
             &registry,
@@ -3341,9 +3391,17 @@ mod tests {
         posting(&mut table, 1, 1);
         sqlite3_fts5_index_write(&mut table.table.index, &table.table.config, 0, 1, b"both")
             .unwrap();
+        sqlite3_fts5_index_write(&mut table.table.index, &table.table.config, 0, 1, b"alpha")
+            .unwrap();
         posting(&mut table, 2, 1);
+        sqlite3_fts5_index_write(&mut table.table.index, &table.table.config, 0, 2, b"beta")
+            .unwrap();
 
-        for (expr, trailing_match) in [(b"key*".as_slice(), true), (b"key* AND both", false)] {
+        for (expr, trailing_match, expected_token) in [
+            (b"key*".as_slice(), true, None),
+            (b"key* AND both", false, None),
+            (b"alp* OR bet*", true, Some(b"alpha".as_slice())),
+        ] {
             let mut cursor = Fts5Cursor::open(&mut table, []).unwrap();
             let query = Fts5Query::prepare(
                 &mut table,
@@ -3367,7 +3425,11 @@ mod tests {
                     &[cell(Value::Integer(cursor.id())).callback_value()],
                 )
                 .unwrap();
-            assert!(matches!(sql.finish().unwrap(), RankKey::Null), "{expr:?}");
+            match (sql.finish().unwrap(), expected_token) {
+                (RankKey::Null, None) => {}
+                (RankKey::Text(actual), Some(expected)) => assert_eq!(actual, expected),
+                _ => panic!("unexpected reconstructed token for {expr:?}"),
+            }
             cursor.next(&mut table).unwrap();
             if trailing_match {
                 assert_eq!(cursor.rowid(), Ok(2));
