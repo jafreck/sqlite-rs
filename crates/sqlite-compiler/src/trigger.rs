@@ -1211,9 +1211,7 @@ fn returning_body(
         returning.first_register = Some(first);
         for (i, item) in result.0.iter().enumerate() {
             let register = Register(first.0 + i as u32);
-            let mut emitter = ExprEmitter::new(context, services);
-            emitter.set_trigger_context(true);
-            emitter.expr_code_factorable(&item.expr, register)?;
+            ExprEmitter::new(context, services).expr_code_factorable(&item.expr, register)?;
             if services.expr_affinity(context, &item.expr)? == Affinity::Real {
                 emit(
                     context,
@@ -1453,9 +1451,8 @@ fn code_row_trigger_body<S: DmlServices>(
             let scope = scopes.push(NameContext::new(None, None))?;
             Resolver::new(&mut lowerer.0, &mut scopes).resolve_expr_names(context, scope, when)?;
             let end = context.with_vdbe(|vdbe| vdbe.new_label())?;
-            let mut emitter = ExprEmitter::new(context, &mut lowerer.0);
-            emitter.set_trigger_context(true);
-            emitter.expr_if_false(when, Operand::Label(end), true)?;
+            ExprEmitter::new(context, &mut lowerer.0)
+                .expr_if_false(when, Operand::Label(end), true)?;
             Some(end)
         } else {
             None

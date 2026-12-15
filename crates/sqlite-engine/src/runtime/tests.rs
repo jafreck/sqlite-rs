@@ -43,6 +43,134 @@ fn update_from_row_value_keeps_correlated_aggregate_at_the_outer_level() {
 }
 
 #[test]
+fn update_from_row_value_survives_flattening_a_union_all_view() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE src(a); INSERT INTO src VALUES (5);
+              CREATE VIEW v AS SELECT a FROM src UNION ALL SELECT a FROM src;
+              CREATE TABLE dst(b,c); INSERT INTO dst VALUES (1,2);
+              UPDATE dst SET (c,b) = (SELECT v.a, v.a-1) FROM src, v;",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut values = Vec::new();
+    db.exec(
+        Some(b"SELECT b,c FROM dst"),
+        Some(&mut |_, _, row| {
+            values.extend(row.unwrap().iter().map(|value| value.clone().unwrap()));
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(values, [b"4", b"5"]);
+}
+
+#[test]
+fn values_resolves_truth_keywords_against_the_outer_query_in_every_row() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(a, b, \"true\");
+              INSERT INTO t VALUES (1, 1, 99);",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut values = Vec::new();
+    db.exec(
+        Some(
+            b"SELECT (a,b) IN (VALUES (1,0.5 IS true), (0,2)),
+                     (a,b) IN (VALUES (0,2), (1,0.5 IS true)),
+                     (a,b) IN (VALUES (1,99 IS true), (0,2))
+                FROM t;
+              SELECT * FROM (VALUES (0.5 IS true, 0 IS NOT false), (1,0));",
+        ),
+        Some(&mut |_, _, row| {
+            values.extend(row.unwrap().iter().cloned());
+            false
+        }),
+    )
+    .unwrap();
+    let expected = ["0", "0", "1", "1", "0", "1", "0"];
+    assert_eq!(values, expected.map(|value| Some(value.as_bytes().to_vec())));
+}
+
+#[test]
+fn indexed_row_comparisons_use_the_affinity_of_each_subquery_result() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(a TEXT,b INTEGER,c); CREATE INDEX i ON t(a,b);
+              INSERT INTO t VALUES ('abc',1,'lower'),('ABC',1,'upper'),('abc',2,'other');",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(
+            b"SELECT c FROM t WHERE (b,a) = (SELECT '1','abc');
+              SELECT c FROM t WHERE (a COLLATE NOCASE,b) = (SELECT 'Abc',1) ORDER BY c;",
+        ),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"lower", b"lower", b"upper"]);
+}
+
+#[test]
+fn raise_in_multirow_values_uses_the_trigger_parse_context() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE source(x);
+              CREATE TABLE dest(y);
+              CREATE TRIGGER tr AFTER INSERT ON source BEGIN
+                INSERT INTO dest VALUES (1), (RAISE(ABORT,'blocked')), (3);
+              END;",
+        ),
+        None,
+    )
+    .unwrap();
+    let error = db
+        .exec(Some(b"INSERT INTO source VALUES (42);"), None)
+        .unwrap_err();
+    assert_eq!(error.code.primary(), ResultCode::CONSTRAINT);
+    assert_eq!(error.message_bytes(), b"blocked");
+    db.exec(
+        Some(b"SELECT * FROM source UNION ALL SELECT * FROM dest;"),
+        Some(&mut |_, _, _| panic!("the aborted statement left a row")),
+    )
+    .unwrap();
+}
+
+#[test]
+fn minmax_functions_resolve_collation_on_statement_local_values_columns() {
+    let mut db = memory();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(
+            b"VALUES (1,2), (3,4), (
+                (SELECT column1 FROM (VALUES (5,6), (7,8))),
+                (SELECT max(column2) FROM (VALUES (5,1), (7,6)))
+              );
+              SELECT max(column1,'B') FROM (VALUES ('a' COLLATE NOCASE));",
+        ),
+        Some(&mut |_, _, row| {
+            rows.extend(row.unwrap().iter().map(|value| value.clone().unwrap()));
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"1", b"2", b"3", b"4", b"5", b"6", b"B"]);
+}
+
+#[test]
 fn compound_pushdown_counts_copied_cte_references_for_materialization() {
     let mut db = memory();
     db.exec(
@@ -1059,6 +1187,35 @@ fn incremental_vacuum_uses_the_live_database_mode_and_freelist() {
     assert!(before > 1);
     db.exec(Some(b"PRAGMA incremental_vacuum(1)"), None).unwrap();
     assert_eq!(pragma_int(&mut db, b"PRAGMA freelist_count"), before - 1);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn drop_table_updates_relocated_autovacuum_roots_across_rollback() {
+    let opened = ConnectionRuntime::open(Some(b""));
+    assert_eq!(opened.code, ResultCode::OK);
+    let mut db = opened.connection.unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(
+            b"PRAGMA cache_size=1; PRAGMA auto_vacuum=INCREMENTAL;
+              CREATE TABLE disposable(x); CREATE TABLE kept(x UNIQUE);
+              INSERT INTO kept VALUES (1), (2), (3);
+              BEGIN; DROP TABLE disposable;
+              SELECT x FROM kept INDEXED BY sqlite_autoindex_kept_1 WHERE x=2;
+              ROLLBACK;
+              SELECT x FROM kept INDEXED BY sqlite_autoindex_kept_1 WHERE x=3;
+              DROP TABLE disposable;
+              SELECT x FROM kept INDEXED BY sqlite_autoindex_kept_1 WHERE x=1;
+              PRAGMA integrity_check;",
+        ),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"2".as_slice(), b"3", b"1", b"ok"]);
     assert_eq!(db.close(), ResultCode::OK);
 }
 

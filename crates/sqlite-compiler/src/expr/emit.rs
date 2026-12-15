@@ -25,8 +25,8 @@ use vm::{Instruction, Label, Opcode, Operand, P4};
 
 use super::analysis_subqueries::{self, expr_eval_rhs_first, expr_simplified_and_or};
 use super::ast_affinity::{
-    binary_compare_p5, with_binary_comparison_collation,
-    expr_skip_collate_and_likely as skip_collate_and_likely, expr_vector_register,
+    binary_compare_p5, expr_skip_collate_and_likely as skip_collate_and_likely,
+    expr_vector_register, with_binary_comparison_collation, with_expr_collation,
 };
 use super::matching_aggregates::{
     expr_compare, expr_implies_expr, expr_implies_non_null_row, get_temp_range, get_temp_reg,
@@ -74,7 +74,6 @@ pub(crate) enum SelfTable {
 #[derive(Default)]
 pub(crate) struct ExprCodeState {
     self_table: Option<SelfTable>,
-    trigger: bool,
     computing_generated: Vec<(TableId, usize)>,
     available_generated: Vec<(TableId, usize)>,
 }
@@ -100,6 +99,18 @@ fn internal(message: &'static str) -> DbError {
 
 fn sql_error(message: impl Into<std::borrow::Cow<'static, str>>) -> DbError {
     DbError::new(ResultCode::ERROR, message)
+}
+
+pub(crate) fn expr_collation(
+    context: &mut CompileContext<'_, '_, '_>,
+    expr: &Expr,
+) -> DbResult<Option<P4>> {
+    with_expr_collation(context, expr, |seq| {
+        Ok(seq.map(|seq| P4::Collation {
+            name: Arc::from(seq.name),
+            encoding: seq.encoding,
+        }))
+    })
 }
 
 fn named_error(prefix: &[u8], name: &[u8], suffix: &[u8]) -> DbError {
@@ -347,10 +358,6 @@ impl<'a, 'scope, 'sql, 'draft> ExprEmitter<'a, 'scope, 'sql, 'draft> {
         self.state.available_generated = available;
         self.state.self_table = saved;
         result
-    }
-
-    pub(crate) fn set_trigger_context(&mut self, in_trigger: bool) {
-        self.state.trigger = in_trigger;
     }
 
     fn emit(&mut self, op: Opcode, p1: Operand, p2: Operand, p3: Operand) -> DbResult<Pc> {
@@ -1579,7 +1586,10 @@ impl ExprEmitter<'_, '_, '_, '_> {
     }
 
     fn code_raise(&mut self, expr: &Expr) -> DbResult<()> {
-        if !self.state.trigger {
+        if !self
+            .context
+            .with_parse(|parse| Ok(parse.trigger_op.is_some()))?
+        {
             return Err(sql_error(
                 "RAISE() may only be used within a trigger-program",
             ));
@@ -2404,12 +2414,7 @@ impl ExprEmitter<'_, '_, '_, '_> {
                 mask |= 1 << i;
             }
             if needs_collation && coll.is_none() {
-                coll = self.context.with_collations(|p, host| {
-                    Ok(host.expr_coll_seq(p, &arg.expr)?.map(|col| P4::Collation {
-                        name: Arc::from(col.name),
-                        encoding: col.encoding,
-                    }))
-                })?;
+                coll = expr_collation(self.context, &arg.expr)?;
             }
         }
         let argc = arity as u32;

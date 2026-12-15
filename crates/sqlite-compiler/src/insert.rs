@@ -706,7 +706,8 @@ pub(crate) fn sqlite3_autoincrement_end(context: &mut Context<'_, '_, '_>) -> Db
 }
 
 fn expr_list_is_no_affinity(context: &Context<'_, '_, '_>, list: &ExprList) -> DbResult<bool> {
-    if !expr_list_is_constant(Some(context), list, false)? {
+    // Before name resolution, IS TRUE/FALSE may refer to an outer column.
+    if !expr_list_is_constant(Some(context), list, true)? {
         return Ok(false);
     }
     for item in &list.0 {
@@ -2494,10 +2495,7 @@ impl InsertInput<'_> {
                     .get(position)
                     .ok_or_else(|| internal("VALUES column out of range"))?
                     .expr;
-                let in_trigger = context.active_trigger_id().is_some();
-                let mut emitter = ExprEmitter::new(context, services);
-                emitter.set_trigger_context(in_trigger);
-                emitter.expr_code(Some(expr), dest)
+                ExprEmitter::new(context, services).expr_code(Some(expr), dest)
             }
             Self::Coroutine { first, .. } => {
                 op(

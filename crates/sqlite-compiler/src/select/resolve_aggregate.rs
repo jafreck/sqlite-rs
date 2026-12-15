@@ -28,7 +28,7 @@ use crate::{
     build::sources_txn::subquery_detach,
     expr::{
         ast_affinity::key_collation,
-        emit::{ExprCodeState, ExprEmitServices, ExprEmitter},
+        emit::{expr_collation, ExprCodeState, ExprEmitServices, ExprEmitter},
         matching_aggregates::{
             expr_analyze_agg_list, expr_analyze_aggregates, get_temp_range, get_temp_reg,
             release_temp_range, release_temp_reg, AggregateAst, AggregateScope,
@@ -1962,7 +1962,6 @@ struct DirectAggregate<'a> {
     id: AggInfoId,
     info: &'a AggInfo,
     services: &'a mut dyn ExprEmitServices,
-    in_trigger: bool,
 }
 
 impl DirectAggregate<'_> {
@@ -1970,10 +1969,7 @@ impl DirectAggregate<'_> {
         &'a mut self,
         compile: &'a mut CompileContext<'scope, 'sql, 'draft>,
     ) -> ExprEmitter<'a, 'scope, 'sql, 'draft> {
-        let in_trigger = self.in_trigger;
-        let mut emitter = ExprEmitter::new(compile, self);
-        emitter.set_trigger_context(in_trigger);
-        emitter
+        ExprEmitter::new(compile, self)
     }
 }
 
@@ -2021,15 +2017,6 @@ pub(crate) enum DistinctBacking {
     Ephemeral(CursorId),
     Previous(Register),
     Unique,
-}
-
-fn expr_collation(compile: &mut CompileContext<'_, '_, '_>, expr: &Expr) -> DbResult<Option<P4>> {
-    compile.with_collations(|parse, host| {
-        Ok(host.expr_coll_seq(parse, expr)?.map(|seq| P4::Collation {
-            name: Arc::from(seq.name),
-            encoding: seq.encoding,
-        }))
-    })
 }
 
 fn filter_distinct(
@@ -2096,7 +2083,6 @@ pub(crate) fn update_accumulator(
     if info.first_register.is_none() || info.accumulator_columns > info.columns.len() {
         return Err(internal("aggregate accumulator registers are not assigned"));
     }
-    let in_trigger = compile.with_parse(|parse| Ok(parse.trigger_op.is_some()))?;
     info.direct_mode = true;
     let result = emit_accumulator_update(
         compile,
@@ -2104,7 +2090,6 @@ pub(crate) fn update_accumulator(
             id,
             info,
             services,
-            in_trigger,
         },
         first_row,
         distinct,

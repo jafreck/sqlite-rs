@@ -649,12 +649,17 @@ impl PCache {
         Ok(None)
     }
 
-    pub(crate) fn next_dirty_page(&self, after: Option<Pgno>) -> Option<Pgno> {
+    pub(crate) fn next_dirty_page_number(&self, after: Pgno) -> Option<Pgno> {
         let state = lock(&self.state);
-        match after {
-            None => state.newest,
-            Some(pgno) => state.header(pgno).older,
+        let mut next = None;
+        let mut page = state.newest;
+        while let Some(number) = page {
+            if number > after && next.is_none_or(|next| number < next) {
+                next = Some(number);
+            }
+            page = state.header(number).older;
         }
+        next
     }
 
     #[cfg(test)]

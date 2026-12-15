@@ -73,6 +73,26 @@ static void check_statement_api(void) {
     assert(sqlite3_finalize(stmt) == SQLITE_OK);
 }
 
+static void check_compound_select_limit(void) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    const int limit = SQLITE_LIMIT_COMPOUND_SELECT;
+    const int previous = sqlite3_limit(db, limit, -1);
+    assert(previous >= 3);
+    assert(sqlite3_limit(db, limit, 2) == previous);
+    assert(sqlite3_limit(db, limit, -1) == 2);
+
+    const char *sql = "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3;";
+    assert(sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_ERROR);
+    assert(stmt == NULL);
+    assert(strcmp(sqlite3_errmsg(db), "too many terms in compound SELECT") == 0);
+    assert(sqlite3_exec(db, "VALUES (1), (2), (3);", NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_limit(db, limit, previous) == 2);
+    assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
 static void *finish_sort(void *arg) {
     sqlite3_stmt *stmt = arg;
     for (int expected = 2; expected <= 3; expected++) {
@@ -456,6 +476,7 @@ int main(void) {
     assert(sqlite3_initialize() == SQLITE_OK);
     check_memory_api();
     check_statement_api();
+    check_compound_select_limit();
     check_sorter_handoff();
     check_byte_bindings();
     check_exec_and_callbacks();

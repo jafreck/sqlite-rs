@@ -28,9 +28,8 @@ use crate::auth::{
 };
 use crate::expr::analysis_subqueries::{expr_id_to_true_false, expr_is_integer, is_rowid};
 use crate::expr::ast_affinity::{
-    bind_vector_assignments, expr_add_collate_string, expr_alloc, expr_check_height,
-    expr_function_usable, expr_int32, expr_list_append, expr_order_by_aggregate_error,
-    expr_vector_size,
+    expr_add_collate_string, expr_alloc, expr_check_height, expr_function_usable, expr_int32,
+    expr_list_append, expr_order_by_aggregate_error, expr_vector_size,
 };
 use crate::expr::matching_aggregates::{
     expr_compare, references_src_list, ExprComparison, SrcListReference,
@@ -2636,11 +2635,6 @@ impl<S: ResolverServices> Resolver<'_, '_, S> {
                 .insert(SelectFlags::AGGREGATE.union(SelectFlags(aggregate)));
         } else {
             self.flags(scope).remove(NameFlags::ALLOW_AGG);
-            if select.flags.contains(SelectFlags::UPDATE_FROM) {
-                bind_vector_assignments(compile, &mut select.result, |expr| {
-                    self.services.duplicate_expr(expr)
-                })?;
-            }
         }
         self.local[frame].aliases = Some(mem::take(&mut select.result));
         self.flags(scope).insert(NameFlags::U_ELIST);

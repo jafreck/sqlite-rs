@@ -617,11 +617,22 @@ fn rollback_wal(pager: &mut PagerAccess) -> DbResult<()> {
     let mut wal = pager.wal.take().expect("WAL rollback");
     let result: DbResult<()> = (|| {
         wal.undo_with_reader(&mut |pgno, read| undo_page(pager, pgno, read))?;
-        let mut next = pager.cache.next_dirty_page(None);
-        while let Some(pgno) = next {
-            // Undo can remove an unreferenced dirty entry.
-            next = pager.cache.next_dirty_page(Some(pgno));
-            undo_page(pager, pgno, &mut |bytes| wal.read_page(pgno, bytes))?;
+        // Releasing pins during reinitialization can reorder the dirty LRU.
+        match pager.cache.dirty_list() {
+            Ok(pages) => {
+                for pgno in pages {
+                    undo_page(pager, pgno, &mut |bytes| wal.read_page(pgno, bytes))?;
+                }
+            }
+            Err(error) if error.code == ResultCode::NOMEM => {
+                // Rollback must still work without memory for the snapshot.
+                let mut last = 0;
+                while let Some(pgno) = pager.cache.next_dirty_page_number(last) {
+                    undo_page(pager, pgno, &mut |bytes| wal.read_page(pgno, bytes))?;
+                    last = pgno;
+                }
+            }
+            Err(error) => return Err(error),
         }
         Ok(())
     })();
@@ -1658,6 +1669,54 @@ mod tests {
         );
         pager.unref_not_null(second);
         pager.unref_not_null(third);
+        pager.unref_page_one(&mut Some(root)).unwrap();
+        Box::new(pager)
+            .close(ClosePolicy::NoCheckpoint, &InterruptFlag::default())
+            .unwrap();
+    }
+
+    #[test]
+    fn wal_undo_reloads_dirty_pages_even_if_reinitializing_a_page_reorders_the_cache() {
+        if !isolated("wal_undo_reloads_dirty_pages_even_if_reinitializing_a_page_reorders_the_cache")
+        {
+            return;
+        }
+        let dir = TestDir::new();
+        fs::write(
+            dir.0.join("db"),
+            [[0x11; PAGE], [0x22; PAGE], [0x33; PAGE], [0x44; PAGE]].concat(),
+        )
+        .unwrap();
+        let mut pager = dir.open();
+        pager.set_page_size(PAGE as u32, None).unwrap();
+        pager.locking_mode(Some(LockingMode::Exclusive));
+        pager.shared_lock().unwrap();
+        assert!(!pager.open_wal().unwrap());
+        pager.shared_lock().unwrap();
+        let root = pager.get(1, 0).unwrap();
+        pager.begin(false, false).unwrap();
+        let [second, third, fourth] = [2, 3, 4].map(|pgno| {
+            let page = pager.get(pgno, 0).unwrap();
+            pager.write(&page).unwrap();
+            page.with_bytes_mut(|bytes, _| bytes[0] = 0xff);
+            page
+        });
+        let mut second = Some(second);
+        pager.access.reinitialize = Box::new(move |page| {
+            if page.page_number() == 4 {
+                drop(second.take());
+            }
+        });
+
+        pager.savepoint(SavepointOp::Rollback, -1).unwrap();
+        let second = pager.get(2, 0).unwrap();
+        assert_eq!(second.with_bytes(|bytes, _| bytes[0]), 0x22);
+        assert_eq!(third.with_bytes(|bytes, _| bytes[0]), 0x33);
+        assert_eq!(fourth.with_bytes(|bytes, _| bytes[0]), 0x44);
+        pager.rollback().unwrap();
+        for page in [second, third, fourth] {
+            pager.unref_not_null(page);
+        }
         pager.unref_page_one(&mut Some(root)).unwrap();
         Box::new(pager)
             .close(ClosePolicy::NoCheckpoint, &InterruptFlag::default())

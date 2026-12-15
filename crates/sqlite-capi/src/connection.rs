@@ -219,6 +219,15 @@ counter_api!(sqlite3_total_changes64, i64);
 counter_api!(sqlite3_last_insert_rowid, i64);
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, limit: c_int, value: c_int) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        misuse("limit requires a connection");
+        return -1;
+    };
+    main::sqlite3_limit(handle.lock().runtime.connection_mut(), limit, value)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int {
     let Some(handle) = (unsafe { Handle::get(db) }) else {
         return misuse("busy_timeout requires a connection");

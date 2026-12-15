@@ -904,6 +904,13 @@ fn column_affinity(
                     .map(|name| ValueSettings::default().cast_affinity(name))
                     .ok_or_else(|| internal("missing CAST type"))
             }
+            TK_SELECT_COLUMN if matches!(expr.detail, ExprDetail::RegisterCount(_)) => {
+                // A materialized projection keeps the result expression, not the SELECT.
+                let Some(source) = expr.left.as_deref() else {
+                    return Ok(expr.affinity);
+                };
+                expr = source;
+            }
             TK_SELECT | TK_SELECT_COLUMN => {
                 let field = if op == TK_SELECT_COLUMN {
                     let index = usize::try_from(expr.column_or_variable)

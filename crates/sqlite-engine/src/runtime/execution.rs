@@ -1274,8 +1274,8 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
             root,
         ))
     }
-    fn root_page_moved(&mut self, _: DbId, _: u32, _: u32) -> DbResult<()> {
-        Err(unsupported("auto-vacuum root-page relocation is not wired"))
+    fn root_page_moved(&mut self, db: DbId, old: u32, new: u32) -> DbResult<()> {
+        self.runtime.relocate_catalog_root(db, old, new)
     }
     fn sql_exec(&mut self, sql: &[u8], options: SqlExecOptions) -> DbResult<()> {
         self.sync_transaction();

@@ -18,7 +18,7 @@ use Operand::{Address, Cursor, Int, Register as Reg};
 
 use crate::auth::{auth_check, auth_context_pop, auth_context_push, record_error, SQLITE_READ};
 use crate::expr::analysis_subqueries::{expr_is_constant_or_group_by, SubqueryServices};
-use crate::expr::ast_affinity::select_expr_height;
+use crate::expr::ast_affinity::{bind_vector_assignments, select_expr_height};
 use crate::expr::emit::{expr_to_register, ExprEmitServices, ExprEmitter};
 use crate::expr::matching_aggregates::{
     clear_temp_reg_cache, expr_analyze_agg_list, expr_analyze_aggregates,
@@ -302,6 +302,12 @@ fn emit_select<S: SelectEmitServices>(
     rewrite_sources(ctx, &mut lowerer.0, select, disabled)?;
     if select.prior.is_some() {
         return multi_select(lowerer, ctx, select, dest, stream_parent);
+    }
+    if select.flags.contains(SelectFlags::UPDATE_FROM) && !aggregate {
+        // Flattening must substitute references inside the RHS before it moves to a slot.
+        bind_vector_assignments(ctx, &mut select.result, |expr| {
+            ExprEmitServices::duplicate_expr(&mut lowerer.0, expr)
+        })?;
     }
     if Optimization::ExistsToJoin.enabled(disabled) && ctx.with_parse(|p| Ok(p.has_exists))? {
         exists_to_join(ctx, select, |expr| {

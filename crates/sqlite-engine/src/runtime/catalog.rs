@@ -8,6 +8,7 @@ use compiler::alter::RenameDqsGuard;
 use compiler::analyze::{sqlite3_analysis_load, AnalysisHost};
 use compiler::build::{
     catalog::{rebind_table_expressions, unlink_and_delete_table, SchemaObjects},
+    tables::root_page_moved,
     SchemaLoadRow,
 };
 use compiler::expr::ast_affinity;
@@ -346,6 +347,25 @@ impl ConnectionRuntime {
 
     pub(super) fn set_schema_format(&mut self, db: DbId, format: u8) -> DbResult<()> {
         self.catalog.schema_mut(db)?.file_format = format;
+        Ok(())
+    }
+
+    pub(super) fn relocate_catalog_root(&mut self, db: DbId, old: u32, new: u32) -> DbResult<()> {
+        let schema = self.db.databases.get(db.index()).ok_or_else(stale)?.schema;
+        root_page_moved(
+            self.catalog
+                .tables
+                .iter_mut()
+                .flatten()
+                .filter(|table| table.schema == schema),
+            self.catalog
+                .indexes
+                .iter_mut()
+                .flatten()
+                .filter(|index| index.schema == schema),
+            old,
+            new,
+        );
         Ok(())
     }
 
