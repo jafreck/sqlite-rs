@@ -1090,6 +1090,74 @@ mod tests {
     }
 
     #[test]
+    fn denied_apply_cleanup_does_not_log_session_layer_errors() {
+        const CHILD: &str = "SQLITE_CAPI_DENIED_APPLY_LOG_CHILD";
+        const TEST: &str =
+            "sqlite3::session_transform::tests::denied_apply_cleanup_does_not_log_session_layer_errors";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        unsafe extern "C" fn deny(
+            _: *mut c_void, action: c_int, _: *const c_char, _: *const c_char,
+            _: *const c_char, _: *const c_char,
+        ) -> c_int {
+            if matches!(action, abi::SQLITE_SAVEPOINT | abi::SQLITE_PRAGMA) {
+                abi::SQLITE_DENY
+            } else {
+                SQLITE_OK
+            }
+        }
+        unsafe extern "C" fn record(arg: *mut c_void, code: c_int, message: *const c_char) {
+            let events = unsafe { &mut *arg.cast::<Vec<(c_int, Vec<u8>)>>() };
+            events.push((code, unsafe { c_bytes(message) }.unwrap().to_vec()));
+        }
+        unsafe extern "C" fn omit(_: *mut c_void, _: c_int, _: *mut sqlite3_changeset_iter) -> c_int {
+            abi::SQLITE_CHANGESET_OMIT
+        }
+        type Log = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
+
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut events = Vec::<(c_int, Vec<u8>)>::new();
+            assert_eq!(abi::sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(abi::sqlite3_set_authorizer(db, Some(deny), ptr::null_mut()), SQLITE_OK);
+            assert_eq!(abi::sqlite3_config(abi::SQLITE_CONFIG_LOG, Some(record as Log),
+                ptr::from_mut(&mut events).cast::<c_void>()), SQLITE_OK);
+            let (mut output, mut size) = (ptr::null_mut(), -1);
+            assert_eq!(sqlite3changeset_apply_v2(
+                db, INSERT.len() as c_int, INSERT.as_ptr().cast_mut().cast(), None, Some(omit),
+                ptr::null_mut(), &mut output, &mut size, 0,
+            ), abi::SQLITE_AUTH);
+            assert_eq!(abi::sqlite3_config(abi::SQLITE_CONFIG_LOG, None::<Log>,
+                ptr::null_mut::<c_void>()), SQLITE_OK);
+            let statements = [
+                b"SAVEPOINT changeset_apply".as_slice(),
+                b"PRAGMA defer_foreign_keys = 0",
+                b"ROLLBACK TO changeset_apply",
+                b"RELEASE changeset_apply",
+            ];
+            assert_eq!(events.len(), statements.len(), "{events:?}");
+            for ((code, message), sql) in events.iter().zip(statements) {
+                assert_eq!(*code, abi::SQLITE_AUTH);
+                assert_eq!(
+                    message.strip_prefix(b"not authorized in \"").and_then(|s| s.strip_suffix(b"\"")),
+                    Some(sql)
+                );
+            }
+            assert_eq!(size, -1);
+            assert!(output.is_null());
+            assert_eq!(abi::sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
     fn rebase_allocation_failure_rolls_back_changeset_apply() {
         unsafe extern "C" fn omit(_: *mut c_void, kind: c_int, _: *mut sqlite3_changeset_iter) -> c_int {
             assert_eq!(kind, abi::SQLITE_CHANGESET_CONFLICT);

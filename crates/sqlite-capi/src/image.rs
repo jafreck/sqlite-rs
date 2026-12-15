@@ -1,7 +1,6 @@
 use crate::connection::Handle;
-use crate::library::{c_bytes, code, misuse, sqlite3_malloc64, take_allocation};
+use crate::library::{c_bytes, code, misuse, sqlite3_malloc64, take_allocation, CAllocation};
 use crate::sqlite3::{sqlite3, SQLITE_SERIALIZE_NOCOPY};
-use core::malloc::{sqlite3_malloc64 as allocate, Allocation};
 use core::sqliteint::{DbError, DbResult, ResultCode};
 use std::ffi::{c_char, c_int, c_uchar, c_uint};
 use std::sync::Arc;
@@ -13,7 +12,7 @@ struct ForeignImage {
     data: *mut u8,
     initialized: usize,
     capacity: usize,
-    owner: Option<Allocation>,
+    owner: Option<CAllocation>,
 }
 
 // The C caller lends the buffer for the database lifetime and may not alter
@@ -33,14 +32,15 @@ impl ImageBuffer for ForeignImage {
     }
 
     fn grow(&mut self, size: usize) -> DbResult<()> {
-        let Some(mut replacement) = allocate(size as u64)? else {
+        let data = sqlite3_malloc64(size as u64);
+        let Some(replacement) = take_allocation(data) else {
             return Err(DbError::new(
                 ResultCode::NOMEM,
                 "cannot grow deserialized image",
             ));
         };
-        replacement.as_mut()[..self.initialized].copy_from_slice(self.as_ref());
-        self.data = replacement.as_mut().as_mut_ptr();
+        unsafe { ptr::copy_nonoverlapping(self.data, data.cast(), self.initialized) };
+        self.data = data.cast();
         self.owner = Some(replacement);
         self.capacity = size;
         Ok(())

@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{LazyLock, Mutex};
 
+#[path = "allocator_config.rs"]
+pub(crate) mod allocator_config;
+
 pub(super) fn code(result: DbResult<()>) -> c_int {
     result.map_or_else(|error| error.code.0, |()| ResultCode::OK.0)
 }
@@ -189,7 +192,7 @@ pub(super) fn alloc_string(bytes: &[u8]) -> *mut c_char {
     text
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct CallbackArg(pub(super) *mut c_void);
 
 // SQLite does not dereference this pointer. The caller is responsible for
@@ -494,8 +497,30 @@ status_api!(sqlite3_status64, i64);
 // releases it. The address is only a key; never rebuild pointers from it.
 #[derive(Default)]
 struct AllocationRegistry {
-    blocks: HashMap<usize, Allocation>,
+    blocks: HashMap<usize, CAllocation>,
     resizing: usize,
+}
+
+#[derive(Debug)]
+pub(super) enum CAllocation {
+    Rust(Allocation),
+    Foreign(allocator_config::ForeignBlock),
+}
+
+impl CAllocation {
+    pub(super) fn size(&self) -> usize {
+        match self {
+            Self::Rust(allocation) => allocation.size(),
+            Self::Foreign(allocation) => allocation.size(),
+        }
+    }
+
+    fn pointer(&mut self) -> *mut c_void {
+        match self {
+            Self::Rust(allocation) => allocation.as_mut().as_mut_ptr().cast(),
+            Self::Foreign(allocation) => allocation.pointer(),
+        }
+    }
 }
 
 static ALLOCATIONS: LazyLock<Mutex<AllocationRegistry>> = LazyLock::new(Mutex::default);
@@ -510,17 +535,32 @@ pub extern "C" fn sqlite3_malloc64(size: u64) -> *mut c_void {
     if main::sqlite3_initialize().is_err() {
         return ptr::null_mut();
     }
-    let Ok(Some(allocation)) = malloc::sqlite3_malloc64(size) else {
-        return ptr::null_mut();
-    };
-    register_allocation(allocation)
+    if let Some(methods) = allocator_config::configured() {
+        return methods.allocate(size).map_or(ptr::null_mut(), |buf| register(CAllocation::Foreign(buf)));
+    }
+    match malloc::sqlite3_malloc64(size) {
+        Ok(Some(allocation)) => register(CAllocation::Rust(allocation)),
+        _ => ptr::null_mut(),
+    }
 }
 
-pub(super) fn register_allocation(mut allocation: Allocation) -> *mut c_void {
-    let data = allocation.as_mut().as_mut_ptr();
+pub(super) fn register_allocation(allocation: Allocation) -> *mut c_void {
+    if let Some(methods) = allocator_config::configured() {
+        return methods.allocate(allocation.size() as u64).map_or(ptr::null_mut(), |block| {
+            unsafe {
+                ptr::copy_nonoverlapping(allocation.as_ref().as_ptr(), block.pointer().cast(), allocation.size());
+            }
+            register(CAllocation::Foreign(block))
+        });
+    }
+    register(CAllocation::Rust(allocation))
+}
+
+fn register(mut allocation: CAllocation) -> *mut c_void {
+    let data = allocation.pointer();
     // The Unix default allocator returns malloc-aligned memory. Do not
     // expose a buffer from a Rust allocator that does not meet the C ABI.
-    if data.addr() % 8 != 0 {
+    if !data.cast::<u64>().is_aligned() {
         log(ResultCode::NOMEM, b"native heap block is not C-aligned");
         return ptr::null_mut();
     }
@@ -533,7 +573,7 @@ pub(super) fn register_allocation(mut allocation: Allocation) -> *mut c_void {
     data.cast()
 }
 
-pub(super) fn take_allocation(data: *mut c_void) -> Option<Allocation> {
+pub(super) fn take_allocation(data: *mut c_void) -> Option<CAllocation> {
     ALLOCATIONS
         .lock()
         .expect("C allocation registry")
@@ -569,17 +609,26 @@ pub unsafe extern "C" fn sqlite3_realloc64(data: *mut c_void, size: u64) -> *mut
         return ptr::null_mut();
     }
     registry.resizing = reserve;
-    let mut allocation = registry.blocks.remove(&data.addr());
+    let allocation = registry.blocks.remove(&data.addr()).expect("registered C allocation");
     drop(registry);
 
-    let result = malloc::sqlite3_realloc64(&mut allocation, size);
-    let mut allocation = allocation.expect("resizing to nonzero size retains an allocation");
-    let pointer = allocation.as_mut().as_mut_ptr();
+    let (mut allocation, resized) = match allocation {
+        CAllocation::Rust(allocation) => {
+            let mut allocation = Some(allocation);
+            let result = malloc::sqlite3_realloc64(&mut allocation, size);
+            (CAllocation::Rust(allocation.expect("nonzero realloc retains an allocation")), result.is_ok())
+        }
+        CAllocation::Foreign(mut allocation) => {
+            let resized = allocation.resize(size);
+            (CAllocation::Foreign(allocation), resized)
+        }
+    };
+    let pointer = allocation.pointer();
     let mut registry = ALLOCATIONS.lock().expect("C allocation registry");
     registry.blocks.insert(pointer.addr(), allocation);
     registry.resizing -= 1;
-    if result.is_ok() {
-        pointer.cast()
+    if resized {
+        pointer
     } else {
         ptr::null_mut()
     }
@@ -592,7 +641,7 @@ pub unsafe extern "C" fn sqlite3_free(data: *mut c_void) {
         if allocation.is_none() {
             misuse("sqlite3_free requires a SQLite allocation");
         }
-        malloc::sqlite3_free(allocation);
+        drop(allocation);
     }
 }
 
@@ -606,7 +655,7 @@ pub unsafe extern "C" fn sqlite3_msize(data: *mut c_void) -> u64 {
         .expect("C allocation registry")
         .blocks
         .get(&data.addr())
-        .map(Allocation::size);
+        .map(CAllocation::size);
     match size {
         Some(size) => size as u64,
         None => {

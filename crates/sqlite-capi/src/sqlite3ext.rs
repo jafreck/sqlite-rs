@@ -410,6 +410,7 @@ implemented_slots! {
     }
     connection {
         busy_timeout => sqlite3_busy_timeout,
+        setlk_timeout => sqlite3_setlk_timeout,
         changes => sqlite3_changes,
         changes64 => sqlite3_changes64,
         close => sqlite3_close,
@@ -476,6 +477,7 @@ implemented_slots! {
         reset_auto_extension => sqlite3_reset_auto_extension,
     }
     functions {
+        aggregate_count => sqlite3_aggregate_count,
         aggregate_context => sqlite3_aggregate_context,
         context_db_handle => sqlite3_context_db_handle,
         create_function => sqlite3_create_function,
@@ -607,6 +609,7 @@ implemented_slots! {
         mutex_try => sqlite3_mutex_try,
     }
     statement {
+        expired => sqlite3_expired,
         bind_blob => sqlite3_bind_blob,
         bind_blob64 => sqlite3_bind_blob64,
         bind_double => sqlite3_bind_double,
@@ -717,6 +720,42 @@ mod tests {
 
     unsafe extern "C" fn legacy_version() -> c_int {
         3_053_000
+    }
+
+    #[test]
+    fn extension_table_exposes_lock_timeout_and_aggregate_count() {
+        unsafe extern "C" fn step(ctx: *mut sqlite3_context, _: c_int, _: *mut *mut sqlite3_value) {
+            let api = &SQLITE3_APIS;
+            let count = unsafe { api.aggregate_count.unwrap()(ctx) };
+            let state = unsafe { api.aggregate_context.unwrap()(ctx, size_of::<c_int>() as c_int) }
+                .cast::<c_int>();
+            assert!(!state.is_null());
+            assert_eq!(count, unsafe { state.read() } + 1);
+            unsafe { state.write(count) };
+        }
+        unsafe extern "C" fn finish(ctx: *mut sqlite3_context) {
+            let api = &SQLITE3_APIS;
+            let count = unsafe { api.aggregate_count.unwrap()(ctx) };
+            unsafe { api.result_int.unwrap()(ctx, count) };
+        }
+
+        unsafe {
+            let api = &SQLITE3_APIS;
+            let mut db = ptr::null_mut();
+            assert_eq!(api.open.unwrap()(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(api.setlk_timeout.unwrap()(db, -2, 0), SQLITE_RANGE);
+            assert_eq!(api.setlk_timeout.unwrap()(db, -1, 0), SQLITE_OK);
+            assert_eq!(api.create_function.unwrap()(db, c"nsteps".as_ptr(), 1, SQLITE_UTF8,
+                ptr::null_mut(), None, Some(step), Some(finish)), SQLITE_OK);
+            let mut stmt = ptr::null_mut();
+            assert_eq!(api.prepare_v2.unwrap()(db,
+                c"SELECT nsteps(column1) FROM (VALUES(3), (4))".as_ptr(),
+                -1, &mut stmt, ptr::null_mut()), SQLITE_OK);
+            assert_eq!(api.step.unwrap()(stmt), SQLITE_ROW);
+            assert_eq!(api.column_int.unwrap()(stmt, 0), 2);
+            assert_eq!(api.finalize.unwrap()(stmt), SQLITE_OK);
+            assert_eq!(api.close.unwrap()(db), SQLITE_OK);
+        }
     }
 
     #[test]

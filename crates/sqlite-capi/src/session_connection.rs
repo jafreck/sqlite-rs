@@ -50,9 +50,7 @@ impl SessionConnection {
         let result = match self.execute(b"SAVEPOINT changeset_apply") {
             Ok(()) => apply(),
             Err(error) => {
-                if let Err(cleanup) = self.execute(b"PRAGMA defer_foreign_keys = 0") {
-                    log(cleanup.code, cleanup.message_bytes());
-                }
+                let _ = self.execute(b"PRAGMA defer_foreign_keys = 0");
                 Err(error)
             }
         };
@@ -62,9 +60,7 @@ impl SessionConnection {
         });
         if result.is_err() {
             for sql in [b"ROLLBACK TO changeset_apply".as_slice(), RELEASE] {
-                if let Err(error) = self.execute(sql) {
-                    log(error.code, error.message_bytes());
-                }
+                let _ = self.execute(sql);
             }
         }
         let ApplyError::Deferred(error) =

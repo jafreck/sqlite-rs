@@ -5,11 +5,13 @@ use crate::sqlite3::{sqlite3_pcache, sqlite3_pcache_methods2, sqlite3_pcache_pag
 use core::sqliteint::{DbError, DbResult, ResultCode};
 use engine::main::part_01::{self as main, LibraryConfig};
 use std::collections::HashMap;
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
+use std::ptr;
 use std::slice;
 use std::sync::{Arc, Mutex};
 use storage::pager::Pgno;
 use storage::pcache::{CacheBackend, CacheBackendFactory, Create};
+use storage::pcache1::default_backend;
 
 #[derive(Clone, Copy)]
 struct Methods {
@@ -214,6 +216,190 @@ impl CacheBackend for ForeignCache {
 
 static CONFIGURED: Mutex<Option<Arc<Methods>>> = Mutex::new(None);
 
+struct DefaultCache {
+    backend: Box<dyn CacheBackend>,
+    pinned: HashMap<Pgno, Box<DefaultPage>>,
+    size: usize,
+    extra: usize,
+}
+
+struct DefaultPage {
+    abi: sqlite3_pcache_page,
+    bytes: Vec<u8>,
+}
+
+unsafe fn default_cache<'a>(cache: *mut sqlite3_pcache) -> &'a mut DefaultCache {
+    unsafe { &mut *cache.cast() }
+}
+
+unsafe extern "C" fn default_init(_: *mut c_void) -> c_int {
+    code(default_backend().initialize())
+}
+
+unsafe extern "C" fn default_shutdown(_: *mut c_void) {
+    default_backend().shutdown();
+}
+
+unsafe extern "C" fn default_create(
+    size: c_int,
+    extra: c_int,
+    purgeable: c_int,
+) -> *mut sqlite3_pcache {
+    let (Ok(size), Ok(extra)) = (usize::try_from(size), usize::try_from(extra)) else {
+        misuse("negative page-cache dimensions");
+        return ptr::null_mut();
+    };
+    match default_backend().create(size, extra, purgeable != 0) {
+        Ok(backend) => Box::into_raw(Box::new(DefaultCache {
+            backend, pinned: HashMap::new(), size, extra,
+        })).cast(),
+        Err(error) => {
+            log(error.code, error.message_bytes());
+            ptr::null_mut()
+        }
+    }
+}
+
+unsafe extern "C" fn default_limit(cache: *mut sqlite3_pcache, limit: c_int) {
+    unsafe { default_cache(cache) }.backend.set_limit(limit.max(0) as usize);
+}
+
+unsafe extern "C" fn default_count(cache: *mut sqlite3_pcache) -> c_int {
+    c_int::try_from(unsafe { default_cache(cache) }.backend.page_count()).unwrap_or(c_int::MAX)
+}
+
+unsafe extern "C" fn default_fetch(
+    cache: *mut sqlite3_pcache,
+    key: Pgno,
+    create: c_int,
+) -> *mut sqlite3_pcache_page {
+    let cache = unsafe { default_cache(cache) };
+    if let Some(page) = cache.pinned.get_mut(&key) {
+        return ptr::from_mut(&mut page.abi);
+    }
+    let create = match create {
+        0 => Create::Lookup,
+        1 => Create::Easy,
+        2 => Create::Force,
+        _ => {
+            misuse("invalid page-cache fetch flag");
+            return ptr::null_mut();
+        }
+    };
+    let mut bytes = Vec::new();
+    let Some(len) = cache.size.checked_add(cache.extra) else {
+        return ptr::null_mut();
+    };
+    if cache.pinned.try_reserve(1).is_err() || bytes.try_reserve_exact(len).is_err() {
+        return ptr::null_mut();
+    }
+    match cache.backend.fetch(key, create) {
+        Ok(true) => {
+            // The native backend lends slices only during with_page. Keep
+            // separate, stable buffers for C for the full lifetime of the pin.
+            cache.backend.with_page(key, &mut |data, extra| {
+                bytes.extend_from_slice(data);
+                bytes.extend_from_slice(extra);
+            });
+            let data = bytes.as_mut_ptr();
+            let mut page = Box::new(DefaultPage {
+                abi: sqlite3_pcache_page {
+                    pBuf: data.cast(),
+                    pExtra: unsafe { data.add(cache.size) }.cast(),
+                },
+                bytes,
+            });
+            let pointer = ptr::from_mut(&mut page.abi);
+            cache.pinned.insert(key, page);
+            pointer
+        }
+        Ok(false) => ptr::null_mut(),
+        Err(error) => {
+            log(error.code, error.message_bytes());
+            ptr::null_mut()
+        }
+    }
+}
+
+unsafe extern "C" fn default_unpin(cache: *mut sqlite3_pcache, page: *mut sqlite3_pcache_page, discard: c_int) {
+    let cache = unsafe { default_cache(cache) };
+    let key = cache.pinned.iter().find_map(|(&key, record)| ptr::eq(&record.abi, page).then_some(key));
+    if let Some(key) = key {
+        let record = cache.pinned.remove(&key).expect("identified cache page");
+        if discard == 0 {
+            let (body, header) = record.bytes.split_at(cache.size);
+            cache.backend.with_page(key, &mut |data, extra| {
+                data.copy_from_slice(body);
+                extra.copy_from_slice(header);
+            });
+        }
+        cache.backend.unpin(key, discard != 0);
+    } else {
+        misuse("cannot unpin an unrecognized page-cache page");
+    }
+}
+
+unsafe extern "C" fn default_rekey(
+    cache: *mut sqlite3_pcache,
+    page: *mut sqlite3_pcache_page,
+    old: Pgno,
+    new: Pgno,
+) {
+    let cache = unsafe { default_cache(cache) };
+    if !cache.pinned.get(&old).is_some_and(|record| ptr::eq(&record.abi, page)) {
+        misuse("cannot rekey an unrecognized page-cache page");
+        return;
+    }
+    if old == new {
+        return;
+    }
+    if cache.pinned.contains_key(&new) {
+        misuse("cannot replace a pinned page-cache page");
+        return;
+    }
+    match cache.backend.fetch(new, Create::Lookup) {
+        Ok(true) => cache.backend.unpin(new, true),
+        Ok(false) => {}
+        Err(error) => {
+            log(error.code, error.message_bytes());
+            return;
+        }
+    }
+    let record = cache.pinned.remove(&old).expect("identified cache page");
+    cache.backend.rekey(old, new);
+    cache.pinned.insert(new, record);
+}
+
+unsafe extern "C" fn default_truncate(cache: *mut sqlite3_pcache, first: Pgno) {
+    let cache = unsafe { default_cache(cache) };
+    cache.pinned.retain(|&key, _| key < first);
+    cache.backend.truncate(first);
+}
+
+unsafe extern "C" fn default_destroy(cache: *mut sqlite3_pcache) {
+    drop(unsafe { Box::from_raw(cache.cast::<DefaultCache>()) });
+}
+
+unsafe extern "C" fn default_shrink(cache: *mut sqlite3_pcache) {
+    unsafe { default_cache(cache) }.backend.shrink();
+}
+
+const DEFAULT_METHODS: sqlite3_pcache_methods2 = sqlite3_pcache_methods2 {
+    iVersion: 1,
+    pArg: ptr::null_mut(),
+    xInit: Some(default_init),
+    xShutdown: Some(default_shutdown),
+    xCreate: Some(default_create),
+    xCachesize: Some(default_limit),
+    xPagecount: Some(default_count),
+    xFetch: Some(default_fetch),
+    xUnpin: Some(default_unpin),
+    xRekey: Some(default_rekey),
+    xTruncate: Some(default_truncate),
+    xDestroy: Some(default_destroy),
+    xShrink: Some(default_shrink),
+};
+
 pub(super) unsafe fn configure(methods: *mut sqlite3_pcache_methods2, get: bool) -> c_int {
     if methods.is_null() {
         return misuse("sqlite3_config requires a page-cache method table");
@@ -231,8 +417,9 @@ pub(super) unsafe fn configure(methods: *mut sqlite3_pcache_methods2, get: bool)
                     let backend: Arc<dyn CacheBackendFactory> = backend;
                     Arc::ptr_eq(&backend, &active)
                 })
-                .ok_or_else(|| DbError::new(ResultCode::ERROR, "active page cache has no C table"))?
-                .table;
+                .map(|methods| methods.table)
+                .or_else(|| Arc::ptr_eq(&active, &default_backend()).then_some(DEFAULT_METHODS))
+                .ok_or_else(|| DbError::new(ResultCode::ERROR, "active page cache has no C table"))?;
             unsafe { methods.write(table) };
         } else {
             let table = unsafe { methods.read() };
@@ -422,6 +609,30 @@ mod tests {
             xShrink: Some(shrink),
         };
         unsafe {
+            let mut default = MaybeUninit::<sqlite3_pcache_methods2>::uninit();
+            assert_eq!(sqlite3_config(SQLITE_CONFIG_GETPCACHE2, default.as_mut_ptr()), SQLITE_OK);
+            let default = default.assume_init();
+            assert_eq!(default.xInit.unwrap()(default.pArg), SQLITE_OK);
+            let cache = default.xCreate.unwrap()(1024, 64, 1);
+            assert!(!cache.is_null());
+            default.xCachesize.unwrap()(cache, 8);
+            let fetch = default.xFetch.unwrap();
+            let page = fetch(cache, 7, 2);
+            assert!(!page.is_null());
+            (*page).pBuf.cast::<u8>().write(65);
+            (*page).pExtra.cast::<u8>().write(12);
+            default.xRekey.unwrap()(cache, page, 7, 8);
+            default.xUnpin.unwrap()(cache, page, 0);
+            assert!(fetch(cache, 7, 0).is_null());
+            let page = fetch(cache, 8, 0);
+            assert!(!page.is_null());
+            assert_eq!((*page).pBuf.cast::<u8>().read(), 65);
+            assert_eq!((*page).pExtra.cast::<u8>().read(), 12);
+            default.xUnpin.unwrap()(cache, page, 1);
+            assert_eq!(default.xPagecount.unwrap()(cache), 0);
+            default.xDestroy.unwrap()(cache);
+            default.xShutdown.unwrap()(default.pArg);
+
             assert_eq!(
                 sqlite3_config(SQLITE_CONFIG_PCACHE2, ptr::from_mut(&mut methods)),
                 SQLITE_OK

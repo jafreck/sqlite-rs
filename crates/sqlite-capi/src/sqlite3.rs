@@ -851,6 +851,7 @@ pub struct sqlite3_vfs {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct sqlite3_mem_methods {
     pub xMalloc: Option<unsafe extern "C" fn(c_int) -> *mut c_void>,
     pub xFree: Option<DestructorCallback>,

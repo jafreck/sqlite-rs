@@ -3,7 +3,8 @@
 
 use crate::connection::Handle;
 use crate::library::{
-    c_bytes, code, log, misuse, register_allocation, take_allocation, terminated, CallbackArg,
+    allocator_config, c_bytes, code, log, misuse, register_allocation, take_allocation, terminated,
+    CAllocation, CallbackArg,
 };
 use crate::sqlite3::*;
 use core::malloc::{LookasideBacking, LookasideBuffer};
@@ -153,6 +154,17 @@ impl NativePrintfArguments for Arguments {
         }
         let allocation = take_allocation(text)
             .ok_or_else(|| DbError::new(ResultCode::MISUSE, "%z requires a SQLite allocation"))?;
+        let allocation = match allocation {
+            CAllocation::Rust(allocation) => allocation,
+            CAllocation::Foreign(_owner) => {
+                let bytes = unsafe { c_bytes(text.cast()) }.expect("non-null %z input");
+                let len = bytes.len() + 1;
+                let mut native = core::malloc::global_heap().allocate(len)?;
+                native.as_mut()[..bytes.len()].copy_from_slice(bytes);
+                native.as_mut()[bytes.len()] = 0;
+                native
+            }
+        };
         FormattedString::from_terminated_allocation(allocation).map(Some)
     }
 
@@ -592,6 +604,9 @@ unsafe extern "C" fn config(op: c_int, list: *mut RawVaList) -> c_int {
             SQLITE_CONFIG_SERIALIZED => LibraryConfig::Serialized,
             SQLITE_CONFIG_MUTEX | SQLITE_CONFIG_GETMUTEX => {
                 return crate::mutex::configure(args.next(false), op == SQLITE_CONFIG_GETMUTEX);
+            }
+            SQLITE_CONFIG_MALLOC | SQLITE_CONFIG_GETMALLOC => {
+                return allocator_config::configure(args.next(false), op == SQLITE_CONFIG_GETMALLOC);
             }
             SQLITE_CONFIG_PCACHE2 | SQLITE_CONFIG_GETPCACHE2 => {
                 return page_cache::configure(args.next(false), op == SQLITE_CONFIG_GETPCACHE2);

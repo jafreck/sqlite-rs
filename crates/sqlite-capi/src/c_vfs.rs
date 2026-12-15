@@ -1415,7 +1415,8 @@ mod tests {
     use super::*;
     use crate::connection::{
         filename::sqlite3_db_filename, sqlite3_close, sqlite3_db_name, sqlite3_db_status64,
-        sqlite3_file_control, sqlite3_limit, sqlite3_open_v2, sqlite3_txn_state,
+        sqlite3_file_control, sqlite3_limit, sqlite3_open_v2, sqlite3_table_column_metadata,
+        sqlite3_txn_state,
     };
     use crate::exec::sqlite3_exec;
     use crate::sqlite3::{
@@ -1435,6 +1436,7 @@ mod tests {
     use std::sync::mpsc;
 
     const READ_SCHEMA_NAMES: c_int = 9999;
+    const NO_ROW_ACCESS: c_int = 10000;
     struct ConnectionQueries {
         db: *mut sqlite3,
         stmt: *mut sqlite3_stmt,
@@ -1455,6 +1457,7 @@ mod tests {
         limits: [c_int; 3],
         txn: [c_int; 3],
         filenames: [*const c_char; 3],
+        table_column: (c_int, *const c_char, *const c_char, c_int),
     }
 
     thread_local! {
@@ -1474,7 +1477,10 @@ mod tests {
     }
 
     unsafe extern "C" fn control(file: *mut sqlite3_file, op: c_int, arg: *mut c_void) -> c_int {
-        if op == READ_SCHEMA_NAMES {
+        if op == NO_ROW_ACCESS {
+            unsafe { arg.cast::<bool>().write(true) };
+            SQLITE_OK
+        } else if op == READ_SCHEMA_NAMES {
             let queries = unsafe { &mut *arg.cast::<ConnectionQueries>() };
             queries.columns = unsafe { sqlite3_column_count(queries.stmt) };
             queries.data_count = unsafe { sqlite3_data_count(queries.stmt) };
@@ -1499,6 +1505,14 @@ mod tests {
             queries.expanded_matches =
                 unsafe { c_bytes(expanded) } == Some(b"SELECT x AS first, 17 FROM t WHERE NULL IS NULL");
             unsafe { sqlite3_free(expanded.cast()) };
+            let (mut kind, mut coll, mut pk) = (ptr::null(), ptr::null(), 0);
+            let rc = unsafe {
+                sqlite3_table_column_metadata(
+                    queries.db, c"MAIN".as_ptr(), c"t".as_ptr(), c"X".as_ptr(),
+                    &mut kind, &mut coll, ptr::null_mut(), &mut pk, ptr::null_mut(),
+                )
+            };
+            queries.table_column = (rc, kind, coll, pk);
             for (index, name) in [0, 2, -1].into_iter().zip(&mut queries.names) {
                 *name = unsafe { sqlite3_db_name(queries.db, index) };
             }
@@ -1624,7 +1638,7 @@ mod tests {
                 );
                 assert_eq!(mode, expected_mode);
                 assert_eq!(
-                    exec(c"CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(42)"),
+                    exec(c"CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES(42)"),
                     SQLITE_OK
                 );
                 assert_eq!(MAP_CALLS.get() > 0, expected_mode == b"wal");
@@ -1667,6 +1681,7 @@ mod tests {
                     limits: [0; 3],
                     txn: [0; 3],
                     filenames: [ptr::null(); 3],
+                    table_column: (-1, ptr::null(), ptr::null(), -1),
                 };
                 assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
                 let vm_steps = sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_VM_STEP, 0);
@@ -1690,6 +1705,9 @@ mod tests {
                 assert_eq!(output.limits, [4096, 80, -1]);
                 assert_eq!(output.txn, [2, 2, -1]);
                 assert_eq!(output.filenames, [filename, filename, ptr::null()]);
+                let (rc, kind, coll, pk) = output.table_column;
+                assert_eq!((rc, c_bytes(kind), c_bytes(coll), pk),
+                    (SQLITE_OK, Some(b"INTEGER".as_slice()), Some(b"BINARY".as_slice()), 1));
                 assert_eq!(output.columns, 2);
                 assert_eq!(output.data_count, 2);
                 assert_eq!(output.integer, 42);
@@ -1738,5 +1756,52 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("forwarding VFS did not finish");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn file_control_does_not_materialize_an_unread_zeroblob() {
+        const CHILD: &str = "SQLITE_CAPI_FILE_CONTROL_HEAP_CHILD";
+        const TEST: &str =
+            "connection::c_vfs::tests::file_control_does_not_materialize_an_unread_zeroblob";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        unsafe {
+            let name = c"capi-test-lazy-file-control";
+            let mut vfs = RegisteredVfs(Box::new(sqlite3_vfs {
+                zName: name.as_ptr(),
+                xOpen: Some(open),
+                ..sqlite3_vfs_find(ptr::null()).read()
+            }));
+            assert_eq!(sqlite3_vfs_register(&mut *vfs.0, 0), SQLITE_OK);
+            let path = std::env::temp_dir().join(format!("capi-lazy-{}.db", std::process::id()));
+            let filename = CString::new(path.as_os_str().as_bytes()).unwrap();
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open_v2(
+                filename.as_ptr(), &mut db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                name.as_ptr(),
+            ), SQLITE_OK);
+            let mut stmt = ptr::null_mut();
+            assert_eq!(sqlite3_prepare_v2(db, c"SELECT zeroblob(1048576)".as_ptr(), -1,
+                &mut stmt, ptr::null_mut()), SQLITE_OK);
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            let old = crate::library::sqlite3_hard_heap_limit64(512 * 1024);
+            let mut called = false;
+            assert_eq!(sqlite3_file_control(
+                db, ptr::null(), NO_ROW_ACCESS, ptr::from_mut(&mut called).cast(),
+            ), SQLITE_OK, "heap used: {}", crate::library::sqlite3_memory_used());
+            assert!(called);
+            crate::library::sqlite3_hard_heap_limit64(0);
+            crate::library::sqlite3_hard_heap_limit64(old);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }

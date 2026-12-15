@@ -125,6 +125,15 @@ pub(super) fn function_step(
     arg: CallbackArg,
     db: CallbackArg,
 ) -> FunctionStep {
+    function_step_with_count(callback, arg, db, false)
+}
+
+fn function_step_with_count(
+    callback: unsafe extern "C" fn(*mut sqlite3_context, c_int, *mut *mut sqlite3_value),
+    arg: CallbackArg,
+    db: CallbackArg,
+    aggregate: bool,
+) -> FunctionStep {
     let step: MutableFunctionStep = Arc::new(move |ctx: &mut dyn MutableFunctionContext<'_>| {
         let count = ctx.arguments().len();
         let mut argv = Vec::new();
@@ -137,6 +146,11 @@ pub(super) fn function_step(
                 .iter_mut()
                 .map(|value| ptr::from_mut(value).cast()),
         );
+        if aggregate {
+            let state = ctx.aggregate_state().get_or_insert_with(|| Box::<AggregateState>::default());
+            let state = state.downcast_mut::<AggregateState>().expect("C aggregate state");
+            state.count = state.count.wrapping_add(1);
+        }
         // The argument cells belong to the VM and outlive this entire invocation.
         with_context(ctx, arg, db, |context| unsafe {
             callback(context, count as c_int, argv.as_mut_ptr());
@@ -244,7 +258,7 @@ fn function_callbacks(
     let callbacks = match (scalar, step, finalize) {
         (Some(scalar), None, None) => FunctionCallbacks::Scalar(function_step(scalar, arg, db)),
         (None, Some(step), Some(finalize)) => FunctionCallbacks::Aggregate {
-            step: function_step(step, arg, db),
+            step: function_step_with_count(step, arg, db, true),
             finalize: function_final(finalize, arg, db),
         },
         (None, None, None) => FunctionCallbacks::Remove,
@@ -280,15 +294,15 @@ pub unsafe extern "C" fn sqlite3_create_window_function(
     let db = CallbackArg(db.cast());
     let callbacks = match (step, finalize, value, inverse) {
         (Some(step), Some(finalize), Some(value), Some(inverse)) => Some((
-            function_step(step, arg, db),
+            function_step_with_count(step, arg, db, true),
             function_final(finalize, arg, db),
             Some(WindowCallbacks {
                 value: function_final(value, arg, db),
-                inverse: function_step(inverse, arg, db),
+                inverse: function_step_with_count(inverse, arg, db, true),
             }),
         )),
         (Some(step), Some(finalize), None, None) => {
-            Some((function_step(step, arg, db), function_final(finalize, arg, db), None))
+            Some((function_step_with_count(step, arg, db, true), function_final(finalize, arg, db), None))
         }
         (None, None, None, None) => None,
         _ => return misuse("invalid window callback combination"),
@@ -320,6 +334,12 @@ pub unsafe extern "C" fn sqlite3_context_db_handle(ctx: *mut sqlite3_context) ->
 }
 
 struct AggregateBuffer(NonNull<c_void>);
+
+#[derive(Default)]
+struct AggregateState {
+    count: c_int,
+    buffer: Option<AggregateBuffer>,
+}
 
 // The VM owns this allocation and may resume on a different thread.
 unsafe impl Send for AggregateBuffer {}
@@ -360,16 +380,23 @@ pub unsafe extern "C" fn sqlite3_set_auxdata(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_aggregate_count(ctx: *mut sqlite3_context) -> c_int {
+    unsafe { context(ctx) }.native.aggregate_state().as_ref()
+        .and_then(|state| state.downcast_ref::<AggregateState>())
+        .map_or(0, |state| state.count)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_aggregate_context(
     ctx: *mut sqlite3_context,
     size: c_int,
 ) -> *mut c_void {
     let ctx = &mut *unsafe { context(ctx) }.native;
-    let state = ctx.aggregate_state();
-    if let Some(state) = state {
-        return state
-            .downcast_ref::<AggregateBuffer>()
-            .map_or(ptr::null_mut(), |buf| buf.0.as_ptr());
+    if let Some(buffer) = ctx.aggregate_state().as_ref()
+        .and_then(|state| state.downcast_ref::<AggregateState>())
+        .and_then(|state| state.buffer.as_ref())
+    {
+        return buffer.0.as_ptr();
     }
     if size <= 0 {
         return ptr::null_mut();
@@ -379,7 +406,9 @@ pub unsafe extern "C" fn sqlite3_aggregate_context(
         return ptr::null_mut();
     };
     unsafe { ptr::write_bytes(buffer.as_ptr().cast::<u8>(), 0, size as usize) };
-    *state = Some(Box::new(AggregateBuffer(buffer)));
+    let state = ctx.aggregate_state().get_or_insert_with(|| Box::<AggregateState>::default());
+    state.downcast_mut::<AggregateState>().expect("C aggregate state").buffer =
+        Some(AggregateBuffer(buffer));
     buffer.as_ptr()
 }
 

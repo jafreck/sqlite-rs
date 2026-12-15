@@ -16,8 +16,10 @@ use crate::sqlite3::{
 };
 use core::mutex::{MutexGuard as AdmissionGuard, MutexHandle};
 use crate::statement::FileControlStatement;
+use core::malloc::DbMemory;
 use core::sqliteint::{
-    DbError, DbResult, FuncDestructor, InterruptFlag, ResultCode, StatementId, SQLITE_N_LIMIT,
+    BusyHandler, DbError, DbResult, FuncDestructor, InterruptFlag, ResultCode, StatementId, Table,
+    SQLITE_N_LIMIT,
 };
 use engine::main::part_01 as main;
 use engine::main::part_02::{self, DatabaseLookup, FileControlRequest, TableColumnMetadata};
@@ -178,6 +180,7 @@ struct FileControlSnapshot {
     last_insert_rowid: i64,
     limits: [i32; SQLITE_N_LIMIT],
     statements: *const [FileControlStatement],
+    runtime: *const ConnectionRuntime,
     status: *const [DbResult<(i64, i64)>; core::status::SQLITE_DBSTATUS_MAX as usize + 1],
     previous: *const Self,
 }
@@ -344,20 +347,49 @@ impl Handle {
         statements.iter().find(|stmt| stmt.id == id).map(read)
     }
 
+    pub(super) fn with_file_control_runtime<T>(
+        &self,
+        read: impl FnOnce(&ConnectionRuntime) -> T,
+    ) -> Option<T> {
+        let scope = self.file_control_snapshot()?;
+        // The runtime is shared-borrowed for the entire synchronous VFS call.
+        Some(read(unsafe { &*scope.runtime }))
+    }
+
     fn file_control(
         &self,
         runtime: &mut ConnectionRuntime,
         schema: Option<&[u8]>,
         request: FileControlRequest<'_>,
     ) -> DbResult<()> {
-        if !matches!(request, FileControlRequest::Vfs(_)) {
+        let FileControlRequest::Vfs(control) = request else {
             return part_02::sqlite3_file_control(runtime.connection_mut(), schema, request);
-        }
+        };
         // The pager lends its file mutably to xFileControl. Publish read-only
         // state without lending the callback the active runtime or file.
         let statements = crate::statement::snapshot_file_control_statements(self, runtime)?;
-        let connection = runtime.connection_mut();
-        let status = std::array::from_fn(|op| db_status(connection, op as c_int, false));
+        let status = std::array::from_fn(|op| db_status(runtime.connection_mut(), op as c_int, false));
+        let mut busy = std::mem::replace(&mut runtime.connection_mut().busy, BusyHandler::new(None));
+        let count = busy.count;
+        let result = self.dispatch_file_control(runtime, schema, control, &mut busy, &statements, &status);
+        busy.count = count;
+        runtime.connection_mut().busy = busy;
+        result
+    }
+
+    fn dispatch_file_control(
+        &self,
+        runtime: &ConnectionRuntime,
+        schema: Option<&[u8]>,
+        control: FileControl<'_>,
+        busy: &mut BusyHandler,
+        statements: &[FileControlStatement],
+        status: &[DbResult<(i64, i64)>; core::status::SQLITE_DBSTATUS_MAX as usize + 1],
+    ) -> DbResult<()> {
+        let connection = runtime.connection();
+        let tree = part_02::db_name_to_btree(connection, schema)
+            .ok_or_else(|| DbError::new(ResultCode::ERROR, "file control database is not open"))?;
+        let guard = tree.enter(&connection.locks)?;
         let databases = connection.databases();
         {
             let mut names = self.schema_names.lock().expect("C schema names");
@@ -384,12 +416,13 @@ impl Handle {
             total_changes: main::sqlite3_total_changes64(connection),
             last_insert_rowid: main::sqlite3_last_insert_rowid(connection),
             limits: connection.limits,
-            statements: statements.as_slice(),
-            status: &status,
+            statements,
+            runtime,
+            status,
             previous: FILE_CONTROL_STATE.get(),
         };
         let _restore = RestoreFileControlState(FILE_CONTROL_STATE.replace(&snapshot));
-        part_02::sqlite3_file_control(connection, schema, request)
+        tree.file_control_with_busy(&guard, control, busy)
     }
 
     fn file_control_filenames(
@@ -645,11 +678,26 @@ pub unsafe extern "C" fn sqlite3_table_column_metadata(
     let (Some(handle), Some(table)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(table) }) else {
         return misuse("table_column_metadata requires a connection and table name");
     };
-    let mut state = handle.lock();
+    let schema = unsafe { c_bytes(schema) };
+    let column = unsafe { c_bytes(column) };
     let mut metadata = TableColumnMetadata::default();
-    let mut rc = state.runtime.table_column_metadata(
-        unsafe { c_bytes(schema) }, table, unsafe { c_bytes(column) }, &mut metadata,
-    );
+    let mut state;
+    let (mut rc, connection) = if let Some(rc) = handle.with_file_control_runtime(|runtime| {
+        let mut host = LoadedColumnMetadata {
+            runtime,
+            memory: DbMemory::new(core::malloc::global_heap().clone(), Arc::default()),
+            error: core::util::ConnectionError::default(),
+        };
+        part_02::sqlite3_table_column_metadata(
+            &runtime.connection().locks, &mut host, schema, table, column, &mut metadata,
+        )
+    }) {
+        (rc, None)
+    } else {
+        state = handle.lock();
+        let rc = state.runtime.table_column_metadata(schema, table, column, &mut metadata);
+        (rc, Some(state.runtime.connection_mut()))
+    };
     let mut buffers = handle.column_metadata.lock().expect("C column metadata");
     let terminate = |text: Option<Vec<u8>>, requested| -> DbResult<Option<Vec<u8>>> {
         let Some(mut text) = text.filter(|_| requested) else {
@@ -666,7 +714,11 @@ pub unsafe extern "C" fn sqlite3_table_column_metadata(
         Ok(strings) => *buffers = strings,
         Err(error) => {
             *buffers = [None, None];
-            main::sqlite3_set_errmsg(state.runtime.connection_mut(), error.code, None);
+            if let Some(connection) = connection {
+                main::sqlite3_set_errmsg(connection, error.code, None);
+            } else {
+                log(error.code, error.message_bytes());
+            }
             rc = error.code;
         }
     }
@@ -686,6 +738,37 @@ pub unsafe extern "C" fn sqlite3_table_column_metadata(
         }
     }
     rc.0
+}
+
+struct LoadedColumnMetadata<'a> {
+    runtime: &'a ConnectionRuntime,
+    memory: DbMemory,
+    error: core::util::ConnectionError,
+}
+
+impl part_02::ColumnMetadataHost for LoadedColumnMetadata<'_> {
+    fn init_schemas(&mut self, _: &storage::btmutex::BtreeGuard<'_>) -> DbResult<()> {
+        // xFileControl can read the loaded catalog but cannot run schema I/O
+        // on the file that is currently executing the callback.
+        Ok(())
+    }
+
+    fn find_table(
+        &self,
+        guard: &storage::btmutex::BtreeGuard<'_>,
+        table: &[u8],
+        database: Option<&[u8]>,
+    ) -> DbResult<Option<&Table>> {
+        part_02::ColumnMetadataHost::find_table(self.runtime, guard, table, database)
+    }
+
+    fn metadata_error_state(&mut self) -> (&mut DbMemory, &mut core::util::ConnectionError) {
+        (&mut self.memory, &mut self.error)
+    }
+
+    fn last_system_error(&self) -> c_int {
+        part_02::ColumnMetadataHost::last_system_error(self.runtime)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -844,6 +927,14 @@ pub unsafe extern "C" fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_
     };
     main::sqlite3_busy_timeout(handle.lock().runtime.connection_mut(), ms);
     ResultCode::OK.0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_setlk_timeout(db: *mut sqlite3, ms: c_int, flags: c_int) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        return misuse("setlk_timeout requires a connection");
+    };
+    main::sqlite3_setlk_timeout(handle.lock().runtime.connection_mut(), ms, flags).0
 }
 
 #[unsafe(no_mangle)]

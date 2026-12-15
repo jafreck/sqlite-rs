@@ -15,10 +15,10 @@ use super::sqlite3::{
 };
 use super::sqlite3ext::TraceV2;
 use core::sqliteint::{
-    DbError, DbResult, Encoding, FuncDestructor, ResultCode, StatementId, StepOutcome,
+    DbError, DbResult, Encoding, FuncDestructor, ResultCode, StatementId, StepOutcome, Value,
     SQLITE_UTF16NATIVE,
 };
-use core::vdbemem::{ByteLength, ByteSource, Mem};
+use core::vdbemem::{ByteLength, ByteSource, Mem, ValueRef};
 use engine::main::part_01::sqlite3_set_errmsg;
 use engine::ConnectionRuntime;
 use std::cell::{Cell, RefCell};
@@ -43,7 +43,7 @@ pub(super) struct HandleStmt {
     readonly: AtomicBool,
     explain: AtomicI32,
     strings: Mutex<StatementStrings>,
-    file_control_row: Mutex<Vec<Mem<'static>>>,
+    file_control_row: Mutex<HashMap<c_int, Box<Mem<'static>>>>,
     trace_only: bool,
     nested_trace_limit: Option<u32>,
 }
@@ -291,7 +291,6 @@ pub(super) struct FileControlStatement {
     pub(super) id: StatementId,
     data_count: c_int,
     busy: bool,
-    expanded: DbResult<Option<Vec<u8>>>,
     counters: [c_int; FILE_CONTROL_COUNTERS.len()],
 }
 
@@ -393,13 +392,11 @@ pub(super) fn snapshot_file_control_statements(
     runtime: &mut ConnectionRuntime,
 ) -> DbResult<Vec<FileControlStatement>> {
     let handles = db.statements.lock().expect("C statement list");
-    let length_limit = runtime.connection().limits[0] as u32;
     let mut snapshot = Vec::new();
     snapshot.try_reserve_exact(handles.len())?;
     for handle in handles.iter() {
         // The list guard keeps these handles alive through the snapshot.
         let stmt = unsafe { &*handle.get().cast::<HandleStmt>() };
-        let mut strings = stmt.strings.lock().expect("C statement metadata");
         if runtime.statement(stmt.id).is_ok() {
             let counters = runtime.with_statement(stmt.id, |native, _| {
                 let mut counters = [0; FILE_CONTROL_COUNTERS.len()];
@@ -410,28 +407,11 @@ pub(super) fn snapshot_file_control_statements(
             })?;
             let native = runtime.statement(stmt.id)?;
             let columns = native.column_count() as c_int;
-            strings.cache_columns(native, columns)?;
-            let data_count = if native.borrow_column_value(0).is_ok() {
-                let mut cached = stmt.file_control_row.lock().expect("C yielded row");
-                if cached.is_empty() {
-                    let mut row = Vec::new();
-                    row.try_reserve_exact(columns as usize)?;
-                    for index in 0..columns as usize {
-                        let mut cell = Mem::default();
-                        cell.copy_from(&native.borrow_column_value(index)?.copy_cell()?)?;
-                        row.push(cell);
-                    }
-                    *cached = row;
-                }
-                columns
-            } else {
-                0
-            };
+            let data_count = if native.borrow_column_value(0).is_ok() { columns } else { 0 };
             snapshot.push(FileControlStatement {
                 id: stmt.id,
                 data_count,
                 busy: native.busy(),
-                expanded: native.expanded_sql(0, length_limit),
                 counters,
             });
         }
@@ -453,9 +433,31 @@ impl HandleStmt {
         if !(0..count).contains(&column) {
             return None;
         }
-        // Keep converted buffers alive until step/reset, not just until xFileControl returns.
-        let mut row = self.file_control_row.lock().expect("C yielded row");
-        read(&mut row[column as usize])
+        self.db.with_file_control_runtime(|runtime| {
+            let mut row = self.file_control_row.lock().expect("C yielded row");
+            if !row.contains_key(&column) {
+                row.try_reserve(1)?;
+                let source = runtime.statement(self.id)?.borrow_column_value(column as usize)?;
+                let source = source.copy_cell()?;
+                let mut cell = Mem::default();
+                match source.value_ref()? {
+                    ValueRef::Blob { prefix, zero_tail, .. } if zero_tail != 0 => {
+                        let mut bytes = Vec::new();
+                        bytes.try_reserve_exact(prefix.len())?;
+                        bytes.extend_from_slice(prefix);
+                        cell.set_value(Value::BlobWithZeros { prefix: bytes, tail: zero_tail });
+                        cell.set_subtype(source.subtype());
+                        if source.is_from_bind() {
+                            cell.mark_from_bind();
+                        }
+                    }
+                    _ => cell.copy_from(&source)?,
+                }
+                // Keep C pointers to values and conversions stable until step/reset.
+                row.insert(column, Box::new(cell));
+            }
+            read(row.get_mut(&column).expect("cached file-control cell"))
+        })?
             .inspect_err(|error| log(error.code, error.message_bytes()))
             .ok()
     }
@@ -583,8 +585,16 @@ impl HandleStmt {
         if self.trace_only {
             return ptr::null();
         }
-        if self.traced_metadata().is_some() || self.db.in_file_control_callback() {
+        if self.traced_metadata().is_some() {
             return self.strings.lock().expect("C statement metadata").get(key);
+        }
+        if let Some(text) = self.db.with_file_control_runtime(|runtime| {
+            let statement = runtime.statement(self.id)?;
+            let mut strings = self.strings.lock().expect("C statement metadata");
+            strings.sync_reprepare(statement);
+            strings.load(statement, key)
+        }) {
+            return text.inspect_err(|error| log(error.code, error.message_bytes())).unwrap_or(ptr::null());
         }
         let mut state = self.db.lock();
         let Ok(statement) = state.runtime.statement(self.id) else {
@@ -1215,19 +1225,12 @@ pub unsafe extern "C" fn sqlite3_expanded_sql(stmt: *mut sqlite3_stmt) -> *mut c
             .map(|sql| sql.filter(|sql| !sql.is_empty()));
         return expanded_c_string(expanded.as_ref());
     }
-    if stmt.db.in_file_control_callback() {
-        return stmt.db
-            .with_file_control_statement(stmt.id, |snapshot| {
-                expanded_c_string(snapshot.expanded.as_ref())
-            })
-            .unwrap_or(ptr::null_mut());
-    }
-    let expanded = {
-        let state = stmt.db.lock();
-        let runtime = &state.runtime;
+    let expand = |runtime: &ConnectionRuntime| {
         let length_limit = runtime.connection().limits[0] as u32;
         runtime.statement(stmt.id).and_then(|native| native.expanded_sql(0, length_limit))
     };
+    let expanded = stmt.db.with_file_control_runtime(expand)
+        .unwrap_or_else(|| expand(&stmt.db.lock().runtime));
     expanded_c_string(expanded.as_ref())
 }
 
@@ -1280,6 +1283,25 @@ unsafe fn with_stmt<T>(
         return default;
     }
     read(&mut stmt.db.lock().runtime, stmt.id).unwrap_or(default)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_expired(stmt: *mut sqlite3_stmt) -> c_int {
+    let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+        return 1;
+    };
+    let expired = |runtime: &ConnectionRuntime| {
+        runtime.statement(stmt.id).map_or(true, Statement::expired)
+    };
+    if let Some(result) = stmt.db.with_file_control_runtime(expired) {
+        return c_int::from(result);
+    }
+    if stmt.trace_only || stmt.trace_frame().is_some() {
+        return 0;
+    }
+    // Merge execution's pending expiration flag before reporting it.
+    c_int::from(stmt.db.lock().runtime.with_statement(stmt.id, |native, _| Ok(native.expired()))
+        .unwrap_or(true))
 }
 
 macro_rules! column_result {
