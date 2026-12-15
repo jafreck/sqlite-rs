@@ -267,9 +267,10 @@ impl PragmaVtabCursor {
         self.rowid = self.rowid.wrapping_add(1);
         match host.step(stmt) {
             Ok(StepOutcome::Row) => Ok(()),
-            // xNext returns the nested statement's finalization status, which
-            // includes its saved execution error, rather than the step status.
-            Ok(StepOutcome::Done) | Err(_) => self.clear(host),
+            Ok(StepOutcome::Done) => self.clear(host),
+            // Prefer the statement's saved diagnostic, but host-side row
+            // materialization can fail without recording an execution error.
+            Err(error) => self.clear(host).and(Err(error)),
         }
     }
 
@@ -607,13 +608,32 @@ mod tests {
         assert_eq!(host.finalized, 0);
 
         let extended = DbError::new(ResultCode(266), "read failed");
-        host.step_error = Some(extended.clone());
+        host.step_error = Some(DbError::new(extended.code.primary(), "step error"));
+        host.finalize_error = Some(extended.clone());
         assert_eq!(
             cursor.filter(&mut host, sql_len + 1, &mut []),
             Err(extended)
         );
         assert!(cursor.eof());
         assert_eq!(cursor.rowid(), 0);
+        assert_eq!(host.finalized, 1);
+    }
+
+    #[test]
+    fn scan_preserves_host_step_error_when_finalization_succeeds() {
+        let mut cursor = table(SCHEMA_VERSION).open();
+        let mut host = TestHost {
+            remaining: 1,
+            ..TestHost::default()
+        };
+        cursor.filter(&mut host, 1000, &mut []).unwrap();
+
+        let error = DbError::new(ResultCode::NOMEM, "could not copy PRAGMA row");
+        host.step_error = Some(error.clone());
+        assert_eq!(cursor.next(&mut host), Err(error));
+        assert!(cursor.eof());
+        assert_eq!(cursor.rowid(), 0);
+        cursor.close(&mut host);
         assert_eq!(host.finalized, 1);
     }
 
@@ -626,6 +646,7 @@ mod tests {
         result: Mem<'static>,
         prepare_error: Option<DbError>,
         step_error: Option<DbError>,
+        finalize_error: Option<DbError>,
         column_error: Option<DbError>,
     }
 
@@ -643,8 +664,8 @@ mod tests {
         fn step(&mut self, statement: StatementId) -> DbResult<StepOutcome> {
             assert!(self.active);
             assert_eq!(statement, StatementId(1));
-            if let Some(error) = &self.step_error {
-                return Err(DbError::new(error.code.primary(), "step error"));
+            if let Some(error) = self.step_error.take() {
+                return Err(error);
             }
             if self.remaining == 0 {
                 return Ok(StepOutcome::Done);
@@ -672,7 +693,7 @@ mod tests {
             assert_eq!(statement, StatementId(1));
             self.active = false;
             self.finalized += 1;
-            self.step_error.take().map_or(Ok(()), Err)
+            self.finalize_error.take().map_or(Ok(()), Err)
         }
         fn bind(&mut self, _: StatementId, _: VariableNumber, _: &Value) -> DbResult<()> {
             unreachable!()
