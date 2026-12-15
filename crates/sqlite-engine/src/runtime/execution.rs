@@ -552,16 +552,16 @@ impl VmHost for NativeVm<'_, '_> {
     fn trigger_counters(&self) -> TriggerCounters {
         TriggerCounters {
             last_rowid: self.runtime.db.last_rowid,
-            changes: self.runtime.db.changes,
+            changes: self.runtime.db.changes.get(),
         }
     }
     fn publish_trigger_changes(&mut self, changes: i64) {
-        self.runtime.db.changes = changes;
+        self.runtime.db.changes.set(changes);
         self.runtime.db.total_changes = self.runtime.db.total_changes.wrapping_add(changes);
     }
     fn restore_trigger_counters(&mut self, counters: TriggerCounters) {
         self.runtime.db.last_rowid = counters.last_rowid;
-        self.runtime.db.changes = counters.changes;
+        self.runtime.db.changes.set(counters.changes);
     }
 
     fn finish_statement(&mut self, halt: HaltContext<'_>) -> HaltOutcome {

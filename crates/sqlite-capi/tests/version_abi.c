@@ -243,6 +243,46 @@ static void echo(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     sqlite3_result_text64(ctx, (const char *)text, 2, SQLITE_TRANSIENT, SQLITE_UTF8);
 }
 
+static void callback_changes(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    sqlite3 *db = sqlite3_user_data(ctx);
+    (void)argv;
+    assert(argc == 0);
+    sqlite3_int64 count = sqlite3_changes64(db);
+    assert(sqlite3_changes(db) == count);
+    sqlite3_result_int64(ctx, count);
+}
+
+static void check_callback_changes(void) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(sqlite3_create_function(db, "callback_changes", 0, SQLITE_UTF8, db,
+                                   callback_changes, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_exec(db,
+        "CREATE TABLE src(id INTEGER PRIMARY KEY, n);"
+        "CREATE TABLE child(n); CREATE TABLE audit(n);"
+        "INSERT INTO src VALUES (1,NULL),(2,NULL),(3,NULL);"
+        "CREATE TRIGGER tr AFTER UPDATE ON src BEGIN "
+        "  INSERT INTO child VALUES (1),(2),(3);"
+        "  INSERT INTO audit VALUES (callback_changes());"
+        "END;"
+        "INSERT INTO child VALUES (1),(2);"
+        "UPDATE src SET n=callback_changes();",
+        NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_changes64(db) == 3);
+    assert(sqlite3_prepare_v2(db,
+        "SELECT src.n, audit.n FROM src JOIN audit ON src.id=audit.rowid ORDER BY src.id;",
+        -1, &stmt, NULL) == SQLITE_OK);
+    for (int i = 0; i < 3; i++) {
+        assert(sqlite3_step(stmt) == SQLITE_ROW);
+        assert(sqlite3_column_int(stmt, 0) == 2);
+        assert(sqlite3_column_int(stmt, 1) == 3);
+    }
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
 static int deny_delete(void *arg, int action, const char *table, const char *unused,
                        const char *schema, const char *context) {
     (void)unused;
@@ -530,6 +570,7 @@ int main(void) {
     check_byte_bindings();
     check_drop_column_spans_multiple_btree_pages();
     check_exec_and_callbacks();
+    check_callback_changes();
     check_backup_api();
     check_variadic_api();
     check_connection_hooks();

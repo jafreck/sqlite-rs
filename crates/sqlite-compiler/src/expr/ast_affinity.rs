@@ -2107,17 +2107,14 @@ impl<'a> GatherWindows<'a> {
 fn gather_select_windows(select: &mut Select) -> DbResult<()> {
     let mut windows = GatherWindows::default();
     windows.visit_list(&select.result)?;
-    for (expr, list) in [
-        (&select.predicate, Some(&select.group_by)),
-        (&select.having, Some(&select.order_by)),
-        (&select.limit, None),
-    ] {
-        if let Some(expr) = expr {
-            windows.visit_expr(expr)?;
-        }
-        if let Some(list) = list {
-            windows.visit_list(list)?;
-        }
+    // An ordinal GROUP BY can copy a result window, but that copy must
+    // remain unlinked so it is diagnosed as misuse rather than rewritten.
+    for expr in [&select.predicate, &select.having].into_iter().flatten() {
+        windows.visit_expr(expr)?;
+    }
+    windows.visit_list(&select.order_by)?;
+    if let Some(limit) = &select.limit {
+        windows.visit_expr(limit)?;
     }
     for source in &select.source.0 {
         if let SourceArguments::TableFunction(list) = &source.arguments {

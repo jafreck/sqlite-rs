@@ -601,9 +601,9 @@ fn vacuum_rebuilds_live_sql_rows_indexes_and_schema_objects() {
         None,
     )
     .unwrap();
-    let counts = (db.db.changes, db.db.total_changes);
+    let counts = (db.db.changes.get(), db.db.total_changes);
     db.exec(Some(b"VACUUM"), None).unwrap();
-    assert_eq!((db.db.changes, db.db.total_changes), counts);
+    assert_eq!((db.db.changes.get(), db.db.total_changes), counts);
     assert_eq!(db.db.databases.len(), 2);
 
     let mut rows = Vec::new();
@@ -840,6 +840,31 @@ fn live_window_functions_are_available_in_nested_selects() {
     )
     .unwrap();
     assert_eq!(rows, [b"6".to_vec(), b"7".to_vec()]);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn copied_subquery_reports_window_misuse_in_an_ordinal_group_by() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t1(a,e,f,g UNIQUE,h UNIQUE);
+              CREATE VIEW t2(k) AS SELECT e FROM t1 WHERE g='abc' OR h BETWEEN 10 AND f;",
+        ),
+        None,
+    )
+    .unwrap();
+    let error = db
+        .exec(
+            Some(
+                b"SELECT 234 FROM t2 WHERE k=1
+                  OR (SELECT k FROM t2 WHERE (SELECT sum(a) OVER() FROM t1 GROUP BY 1));",
+            ),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ResultCode::ERROR);
+    assert_eq!(error.message_bytes(), b"misuse of window function sum()");
     assert_eq!(db.close(), ResultCode::OK);
 }
 

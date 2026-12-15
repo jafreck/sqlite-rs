@@ -1361,7 +1361,7 @@ impl VacuumHost for ConnectionRuntime {
             flags: db.flags,
             db_flags: db.db_flags,
             open_flags: db.open_flags,
-            changes: db.changes,
+            changes: db.changes.get(),
             total_changes: db.total_changes,
             trace_mask: db.trace_mask,
         }
@@ -1372,7 +1372,7 @@ impl VacuumHost for ConnectionRuntime {
         db.flags = state.flags;
         db.db_flags = state.db_flags;
         db.open_flags = state.open_flags;
-        db.changes = state.changes;
+        db.changes.set(state.changes);
         db.total_changes = state.total_changes;
         db.trace_mask = state.trace_mask;
     }

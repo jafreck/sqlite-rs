@@ -904,7 +904,7 @@ impl SqlHost for ConnectionRuntime {
     }
 
     fn changes(&self) -> i64 {
-        self.db.changes
+        self.db.changes.get()
     }
     fn last_insert_rowid(&self) -> i64 {
         self.db.last_rowid

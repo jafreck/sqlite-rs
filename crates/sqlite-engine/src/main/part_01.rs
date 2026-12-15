@@ -63,7 +63,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::mem;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
@@ -685,6 +685,20 @@ const TRACE_PROFILE: u8 = 0x02;
 
 static CONNECTION_IDS: AtomicU32 = AtomicU32::new(0);
 
+/// A callback can read the connection's change count while the VM borrows it.
+#[derive(Clone, Default)]
+pub struct ChangeCount(Arc<AtomicI64>);
+
+impl ChangeCount {
+    pub fn get(&self) -> i64 {
+        self.0.load(Relaxed)
+    }
+
+    pub(crate) fn set(&mut self, value: i64) {
+        self.0.store(value, Relaxed);
+    }
+}
+
 /// Connection-owned state; statement VM continuations belong to the statement
 /// layer and are not borrowed for any of the registration or lifecycle APIs.
 pub struct Connection {
@@ -728,7 +742,7 @@ pub struct Connection {
     pub deferred_constraints: i64,
     pub deferred_immediate_constraints: i64,
     pub last_rowid: i64,
-    pub changes: i64,
+    pub changes: ChangeCount,
     pub total_changes: i64,
     pub vfs: Option<Arc<dyn Vfs>>,
     pub busy: BusyHandler,
@@ -834,7 +848,7 @@ impl Connection {
             deferred_constraints: 0,
             deferred_immediate_constraints: 0,
             last_rowid: 0,
-            changes: 0,
+            changes: ChangeCount::default(),
             total_changes: 0,
             vfs: None,
             busy: BusyHandler::new(None),
@@ -1532,7 +1546,7 @@ pub fn sqlite3_set_last_insert_rowid(db: &mut Connection, rowid: i64) {
 
 pub fn sqlite3_changes64(db: &Connection) -> i64 {
     let _admission = db.admission.as_ref().map(MutexHandle::lock);
-    db.changes
+    db.changes.get()
 }
 
 pub fn sqlite3_changes(db: &Connection) -> i32 {

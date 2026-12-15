@@ -91,7 +91,7 @@ impl FunctionHost for Connection {
     }
 
     fn changes(&self) -> DbResult<i64> {
-        Ok(self.changes)
+        Ok(self.changes.get())
     }
 
     fn total_changes(&self) -> DbResult<i64> {
@@ -1100,7 +1100,7 @@ mod tests {
         else {
             panic!("changes is not registered");
         };
-        host.db.changes = 21;
+        host.db.changes.set(21);
         result
             .call_vdbe_scalar(
                 changes,

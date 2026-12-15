@@ -21,6 +21,7 @@ pub(super) struct Handle {
     state: Mutex<State>,
     admission: Option<MutexHandle>,
     interrupt: Arc<InterruptFlag>,
+    changes: main::ChangeCount,
 }
 
 pub(super) struct State {
@@ -86,6 +87,7 @@ fn opened(open: impl FnOnce() -> RuntimeOpenOutcome) -> (c_int, *mut sqlite3) {
     let db = out.connection.map_or(ptr::null_mut(), |runtime| {
         let interrupt = Arc::clone(&runtime.connection().interrupt);
         let admission = main::sqlite3_db_mutex(runtime.connection()).cloned();
+        let changes = runtime.connection().changes.clone();
         Arc::into_raw(Arc::new(Handle {
             state: Mutex::new(State {
                 runtime,
@@ -94,6 +96,7 @@ fn opened(open: impl FnOnce() -> RuntimeOpenOutcome) -> (c_int, *mut sqlite3) {
             }),
             admission,
             interrupt,
+            changes,
         }))
         .cast_mut()
         .cast()
@@ -217,8 +220,21 @@ macro_rules! counter_api {
     };
 }
 
-counter_api!(sqlite3_changes, c_int);
-counter_api!(sqlite3_changes64, i64);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_changes64(db: *mut sqlite3) -> i64 {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        misuse("connection counter requires a connection");
+        return 0;
+    };
+    let _admission = handle.admit();
+    handle.changes.get()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_changes(db: *mut sqlite3) -> c_int {
+    unsafe { sqlite3_changes64(db) as c_int }
+}
+
 counter_api!(sqlite3_total_changes, c_int);
 counter_api!(sqlite3_total_changes64, i64);
 counter_api!(sqlite3_last_insert_rowid, i64);
