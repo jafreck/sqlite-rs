@@ -14,8 +14,8 @@ use core::sqliteint::{
     Affinity, AuthorizerDecision, CollationLookup, CursorId, DbError, DbId, DbResult, Encoding,
     FuncDef, FunctionContext, FunctionImplementation, FunctionValue, Index, IndexId, IndexSample,
     KeyCollation, KeyInfo, LocateFlags, LogEst, NameFlags, Optimization, Pc, PrepareFlags, Register,
-    ResultCode, RowCount, Schema, SqlHost, StatementId, StepOutcome, Table, TableFlags, TableId,
-    Token, Value, OPFLAG_APPEND, OPFLAG_P2ISREG, SQLITE_MAX_DB, SQLITE_NULLEQ,
+    ResultCode, RowCount, Schema, SchemaRoot, SqlHost, StatementId, StepOutcome, Table, TableFlags,
+    TableId, Token, Value, OPFLAG_APPEND, OPFLAG_P2ISREG, SQLITE_MAX_DB, SQLITE_NULLEQ,
 };
 use core::util::{atoi, log_est, stricmp};
 use syntax::parse::part_01::ParseError;
@@ -331,7 +331,12 @@ fn open_stat_table(
     let mut stat1_root = None;
     for table_name in STAT_TABLES {
         if let Some(table) = find_table_in_schema(context, db, table_name)? {
-            let root = root_page(context.catalog_table(db, table)?.root)?;
+            // A virtual table occupying this name has root zero. Let the
+            // generated DELETE resolve normally and the B-tree op detect it.
+            let root = match context.catalog_table(db, table)?.root {
+                SchemaRoot::Unassigned | SchemaRoot::Page(0) => ZERO,
+                root => root_page(root)?,
+            };
             table_lock(context, db, root.as_i32()? as u32, true, table_name)?;
             if let Some(filter) = &filter {
                 let (column, value): (&[u8], _) = match filter {

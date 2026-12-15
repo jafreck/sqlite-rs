@@ -1366,7 +1366,7 @@ fn schema(
         }
         Clear => {
             let db = op.p2.as_database()?;
-            let root = root_page(op.p1)?;
+            let root = op.p1.as_i32()? as u32;
             let count_register = op.p3.as_i32()?;
             let mut changes = 0;
             let (tree, guard) = host.btree(BtreeSource::Database(db))?;
@@ -1378,7 +1378,13 @@ fn schema(
                     out.set_int64(integer(out)?.wrapping_add(changes));
                 }
             }
-            clear?;
+            clear.map_err(|error| {
+                if root == 0 && error.code == ResultCode::CORRUPT {
+                    corrupt(super::exit::default_error_message(error.code))
+                } else {
+                    error
+                }
+            })?;
         }
         CreateBtree => {
             let db = op.p1.as_database()?;

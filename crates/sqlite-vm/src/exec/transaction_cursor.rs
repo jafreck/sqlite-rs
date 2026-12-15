@@ -862,7 +862,14 @@ fn open_database(
     } else {
         0
     };
-    let mut cursor = open_cursor_locked(tree, guard, root, write_flags, key.clone())?;
+    let mut cursor =
+        open_cursor_locked(tree, guard, root, write_flags, key.clone()).map_err(|error| {
+            if root == 0 && error.code == ResultCode::CORRUPT {
+                corrupt(super::exit::default_error_message(error.code))
+            } else {
+                error
+            }
+        })?;
     let configured = cursor.configure(tree, guard, false, hints);
     let mut state = BtreeExecution::new(root, columns, true);
     state.seek_eq = hints & OPFLAG_SEEKEQ != 0;

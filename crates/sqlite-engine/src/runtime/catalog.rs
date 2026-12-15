@@ -127,7 +127,7 @@ impl Catalog {
             affinities: Vec::new(),
             checks_or_view_column_names: ExprList::default(),
             root: SchemaRoot::Unassigned,
-            flags: TableFlags::NO_VISIBLE_ROWID,
+            flags: TableFlags::default(),
             integer_primary_key_column: None,
             non_virtual_columns: 0,
             row_estimate: 200,

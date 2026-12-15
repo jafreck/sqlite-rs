@@ -316,6 +316,35 @@ fn compound_pushdown_counts_copied_cte_references_for_materialization() {
 }
 
 #[test]
+fn json_virtual_table_rowid_drives_window_order() {
+    let mut db = memory();
+    for (sql, expected) in [
+        (
+            b"SELECT j.rowid, sum(j.value) OVER (ORDER BY j.rowid)
+              FROM json_each('[2,1,4]') AS j".as_slice(),
+            [(b"0", b"2"), (b"1", b"3"), (b"2", b"7")],
+        ),
+        (
+            b"SELECT rowid, sum(value) OVER (ORDER BY rowid DESC)
+              FROM json_each('[2,1,4]')",
+            [(b"2", b"4"), (b"1", b"5"), (b"0", b"7")],
+        ),
+    ] {
+        let mut rows = Vec::new();
+        db.exec(
+            Some(sql),
+            Some(&mut |_, _, row| {
+                let row = row.unwrap();
+                rows.push((row[0].clone().unwrap(), row[1].clone().unwrap()));
+                false
+            }),
+        )
+        .unwrap();
+        assert_eq!(rows, expected.map(|(rowid, sum)| (rowid.to_vec(), sum.to_vec())));
+    }
+}
+
+#[test]
 fn json_virtual_tables_filter_correlated_arguments_and_preserve_outer_rows() {
     let mut db = memory();
     db.exec(
@@ -1897,6 +1926,84 @@ fn indexed_aggregate_query_marks_its_live_table_for_reanalysis() {
 }
 
 #[test]
+fn analyze_reports_corruption_at_execution_for_virtual_stat1() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(
+                b"CREATE TABLE t(x);
+                  INSERT INTO t VALUES (123);
+                  PRAGMA writable_schema=ON;
+                  CREATE VIRTUAL TABLE sqlite_stat1 USING fts5(a);
+                  PRAGMA writable_schema=OFF;
+                  INSERT INTO sqlite_stat1 VALUES ('keep me');",
+            ),
+            None,
+        )
+        .unwrap();
+
+    let filtered = runtime
+        .prepare_v2(Some(b"ANALYZE main.t"), -1)
+        .err()
+        .expect("filtered ANALYZE must resolve the generated DELETE");
+    assert_eq!(filtered.error.message_bytes(), b"no such column: tbl");
+
+    let stmt = runtime
+        .prepare_v2(Some(b"ANALYZE"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    let error = DbError::new(ResultCode::CORRUPT, "database disk image is malformed");
+    assert_eq!(runtime.step(stmt).unwrap_err(), error);
+    assert_eq!(runtime.finalize(stmt).unwrap_err(), error);
+
+    let mut values = Vec::new();
+    runtime
+        .exec(
+            Some(b"SELECT x FROM t; SELECT a FROM sqlite_stat1;"),
+            Some(&mut |_, _, row| {
+                values.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(values, [b"123".as_slice(), b"keep me"]);
+}
+
+#[test]
+fn filtered_analyze_rolls_back_generated_delete_if_stat1_has_no_root() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(
+                b"CREATE TABLE t(x);
+                  PRAGMA writable_schema=ON;
+                  CREATE VIRTUAL TABLE sqlite_stat1 USING fts5(tbl);
+                  PRAGMA writable_schema=OFF;
+                  INSERT INTO sqlite_stat1 VALUES ('t');",
+            ),
+            None,
+        )
+        .unwrap();
+    let error = runtime.exec(Some(b"ANALYZE main.t"), None).unwrap_err();
+    assert_eq!(
+        error,
+        DbError::new(ResultCode::CORRUPT, "database disk image is malformed")
+    );
+    let mut values = Vec::new();
+    runtime
+        .exec(
+            Some(b"SELECT tbl FROM sqlite_stat1"),
+            Some(&mut |_, _, row| {
+                values.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(values, [b"t"]);
+}
+
+#[test]
 fn analyze_populates_stat1_and_reloads_planner_estimates() {
     use compiler::CompileHost;
     use storage::memdb::{DeserializeFlags, MemImage, SerializeMode, SerializedBytes};
@@ -1963,6 +2070,48 @@ fn analyze_populates_stat1_and_reloads_planner_estimates() {
     reopened.exec(Some(b"SELECT * FROM t"), None).unwrap();
     assert_estimates(&reopened, 5);
     assert_eq!(reopened.close(), ResultCode::OK);
+}
+
+#[test]
+fn interrupting_a_write_rolls_back_the_transaction_but_interrupting_a_read_does_not() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(
+                b"CREATE TABLE t(x); INSERT INTO t VALUES (10);
+                  BEGIN; SAVEPOINT keep; INSERT INTO t VALUES (11);",
+            ),
+            None,
+        )
+        .unwrap();
+    for (sql, autocommit) in [
+        (b"SELECT x FROM t".as_slice(), false),
+        (b"INSERT INTO t VALUES (12)", true),
+    ] {
+        let stmt = runtime.prepare_v2(Some(sql), -1).unwrap().statement.unwrap();
+        crate::main::part_01::sqlite3_progress_handler(
+            runtime.connection_mut(),
+            1,
+            Some(Arc::new(|| true)),
+        );
+        assert_eq!(runtime.step(stmt).unwrap_err().code, ResultCode::INTERRUPT);
+        assert_eq!(runtime.finalize(stmt).unwrap_err().code, ResultCode::INTERRUPT);
+        crate::main::part_01::sqlite3_progress_handler(runtime.connection_mut(), 0, None);
+        assert_eq!(runtime.connection().auto_commit, autocommit);
+    }
+
+    let mut values = Vec::new();
+    runtime
+        .exec(
+            Some(b"SELECT x FROM t"),
+            Some(&mut |_, _, row| {
+                values.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(values, [b"10"]);
+    assert!(runtime.connection().savepoints.is_empty());
 }
 
 #[test]

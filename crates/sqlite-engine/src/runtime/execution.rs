@@ -1,7 +1,7 @@
 use super::{copy_bytes, unsupported, ConnectionRuntime};
 use crate::attach::is_attachment_scalar;
 use crate::callback::{ConnectionCollations, OwnedCollation};
-use crate::main::part_01::{report, rollback_all_before_hook, run_wal_hook};
+use crate::main::part_01::{report, rollback_all_before_hook, run_wal_hook, sqlite3_close_savepoints};
 use crate::prepare::{self, PrepareHost, SchemaLoadHost};
 use crate::vtab;
 use crate::vtab::VtabHost;
@@ -564,9 +564,20 @@ impl VmHost for NativeVm<'_, '_> {
         self.sync_transaction();
         let autocommit_change = self.auto_commit.take();
         let rollback = halt.error.is_some() && halt.action != ConflictAction::Fail;
+        let interrupted_write = halt.program.is_reader()
+            && !halt.program.read_only()
+            && halt
+                .error
+                .is_some_and(|error| error.code.primary() == ResultCode::INTERRUPT);
         let keep_read = self.other_reader();
         let schema_load = self.runtime.db.schema_load.busy != SchemaLoadState::Idle;
-        let result = if halt.error.is_some() && halt.action == ConflictAction::Rollback {
+        let result = if interrupted_write {
+            const ABORT_ROLLBACK: ResultCode = ResultCode(ResultCode::ABORT.0 | (2 << 8));
+            self.rollback(ABORT_ROLLBACK);
+            sqlite3_close_savepoints(&mut self.runtime.db);
+            self.runtime.db.auto_commit = true;
+            Ok(())
+        } else if halt.error.is_some() && halt.action == ConflictAction::Rollback {
             self.rollback(ResultCode::ABORT);
             self.runtime.db.auto_commit = true;
             Ok(())
@@ -603,6 +614,7 @@ impl VmHost for NativeVm<'_, '_> {
         };
         let journal = halt
             .statement_journal
+            .filter(|_| !interrupted_write)
             .map_or(Ok(()), |token| self.close_journal(token, rollback));
         if let Some(change) = autocommit_change {
             change.finish(
