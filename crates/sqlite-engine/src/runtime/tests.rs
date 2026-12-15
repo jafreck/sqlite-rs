@@ -247,6 +247,7 @@ fn live_shared_cache_drop_retires_only_inactive_peer_virtual_tables() {
 struct TransactionProbe {
     calls: Arc<Mutex<Vec<crate::vtab::VtabCall>>>,
     fail_release: Arc<std::sync::atomic::AtomicBool>,
+    sync_message: Arc<Mutex<Option<&'static [u8]>>>,
 }
 
 impl crate::virtual_tables::RuntimeVtabModule for TransactionProbe {
@@ -286,7 +287,10 @@ impl crate::virtual_tables::RuntimeVtabTable for TransactionProbe {
     }
 
     fn sync(&self, db: &mut ConnectionRuntime) -> (DbResult<()>, Option<std::borrow::Cow<'static, [u8]>>) {
-        (self.lifecycle(db, crate::vtab::VtabCall::Sync), Some(b"sync detail \xff".as_slice().into()))
+        (
+            self.lifecycle(db, crate::vtab::VtabCall::Sync),
+            self.sync_message.lock().unwrap().take().map(Into::into),
+        )
     }
 
     fn update(
@@ -307,6 +311,7 @@ fn transaction_probe(db: &mut ConnectionRuntime) -> TransactionProbe {
     let probe = TransactionProbe {
         calls: Arc::new(Mutex::new(Vec::new())),
         fail_release: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        sync_message: Arc::new(Mutex::new(None)),
     };
     db.register_virtual_table_module(
         b"tx_probe",
@@ -396,21 +401,110 @@ fn live_commit_lock_precedes_hook_and_busy_preserves_successful_xsync_diagnostic
         false
     })));
     writer.exec(Some(b"BEGIN; INSERT INTO t VALUES(2); INSERT INTO probe VALUES(3)"), None).unwrap();
+    *probe.sync_message.lock().unwrap() = Some(b"sync detail \xff");
     let commit = writer.prepare_v2(Some(b"COMMIT"), -1).unwrap().statement.unwrap();
-    let error = writer.step(commit).unwrap_err();
-    assert_eq!(error.code, ResultCode::BUSY);
-    assert_eq!(error.message_bytes(), b"sync detail \xff");
-    assert_eq!(busy.load(Ordering::Relaxed), 1);
-    assert_eq!(hooks.load(Ordering::Relaxed), 0);
-    assert!(!writer.connection().auto_commit);
+    for attempt in 1..=2 {
+        let error = writer.step(commit).unwrap_err();
+        assert_eq!(error.code, ResultCode::BUSY);
+        assert_eq!(error.message_bytes(), b"sync detail \xff");
+        assert_eq!(sqlite3_errmsg(Some(writer.connection())), b"sync detail \xff");
+        assert_eq!(busy.load(Ordering::Relaxed), attempt);
+        assert_eq!(hooks.load(Ordering::Relaxed), 0);
+        assert!(!writer.connection().auto_commit);
+    }
 
     reader.finalize(stmt).unwrap();
     assert_eq!(writer.step(commit).unwrap(), StepOutcome::Done);
     writer.finalize(commit).unwrap();
     assert_eq!(hooks.load(Ordering::Relaxed), 1);
-    assert_eq!(*probe.calls.lock().unwrap(), [VtabCall::Begin, VtabCall::Sync, VtabCall::Sync, VtabCall::Commit]);
+    assert_eq!(
+        *probe.calls.lock().unwrap(),
+        [VtabCall::Begin, VtabCall::Sync, VtabCall::Sync, VtabCall::Sync, VtabCall::Commit]
+    );
     assert_eq!(writer.close(), ResultCode::OK);
     assert_eq!(reader.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_insert_calls_busy_handler_during_rollback_journal_spill() {
+    let file = RuntimeTestFile::new("insert-spill");
+    let mut writer = file.open(6);
+    writer
+        .exec(
+            Some(b"PRAGMA page_size=1024; PRAGMA cache_size=8;
+                   CREATE TABLE t(x); INSERT INTO t VALUES(1); BEGIN;"),
+            None,
+        )
+        .unwrap();
+    let mut reader = file.open(6);
+    let read = reader.prepare_v2(Some(b"SELECT x FROM t"), -1).unwrap().statement.unwrap();
+    assert_eq!(reader.step(read).unwrap(), StepOutcome::Row);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let busy_calls = Arc::clone(&calls);
+    super::super::sqlite3_busy_handler(writer.connection_mut(), Some(Box::new(move |count| {
+        busy_calls.lock().unwrap().push(count);
+        false
+    })));
+    writer
+        .exec(
+            Some(b"WITH s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<32)
+                   INSERT INTO t SELECT zeroblob(900) FROM s;"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(calls.lock().unwrap().first(), Some(&0));
+    assert!(!writer.connection().auto_commit);
+    reader.finalize(read).unwrap();
+    writer.exec(Some(b"COMMIT"), None).unwrap();
+    assert_eq!(writer.close(), ResultCode::OK);
+    assert_eq!(reader.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_corrupt_read_protects_the_open_transaction_until_rollback() {
+    use std::os::unix::fs::FileExt;
+
+    let file = RuntimeTestFile::new("corrupt-read");
+    let mut db = file.open(6);
+    db.exec(
+        Some(b"PRAGMA page_size=1024; CREATE TABLE damaged(x); INSERT INTO damaged VALUES(1);
+               CREATE TABLE healthy(x);"),
+        None,
+    )
+    .unwrap();
+    let schema = db.prepare_v2(
+        Some(b"SELECT rootpage FROM sqlite_schema WHERE name='damaged'"), -1,
+    ).unwrap().statement.unwrap();
+    assert_eq!(db.step(schema).unwrap(), StepOutcome::Row);
+    let root = db.with_statement(schema, |stmt, host| stmt.column_int64(host, 0)).unwrap();
+    assert!(root > 1);
+    db.finalize(schema).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file.0)
+        .unwrap()
+        .write_all_at(&[0], (root as u64 - 1) * 1024)
+        .unwrap();
+
+    let mut db = file.open(6);
+    db.exec(Some(b"BEGIN"), None).unwrap();
+    for sql in [
+        b"SELECT x FROM damaged".as_slice(),
+        b"INSERT INTO healthy VALUES(2)",
+    ] {
+        assert_eq!(db.exec(Some(sql), None).unwrap_err().code, ResultCode::CORRUPT);
+        assert!(!db.connection().auto_commit);
+    }
+    db.exec(Some(b"ROLLBACK; BEGIN"), None).unwrap();
+    assert_eq!(
+        db.exec(Some(b"SELECT x FROM damaged"), None).unwrap_err().code,
+        ResultCode::CORRUPT
+    );
+    assert_eq!(db.exec(Some(b"COMMIT"), None).unwrap_err().code, ResultCode::CORRUPT);
+    assert!(db.connection().auto_commit);
+    db.exec(Some(b"INSERT INTO healthy VALUES(3)"), None).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
 }
 
 #[test]
@@ -2518,6 +2612,90 @@ fn exec_reads_and_writes_the_native_btree() {
         ]
     );
     assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_newrowid_uses_randomness_only_without_autoincrement_at_max_rowid() {
+    let mut db = memory();
+    db.exec(
+        Some(b"CREATE TABLE t(id INTEGER PRIMARY KEY);
+               CREATE TABLE a(id INTEGER PRIMARY KEY AUTOINCREMENT);
+               INSERT INTO t VALUES(9223372036854775807);
+               INSERT INTO a VALUES(9223372036854775807);
+               INSERT INTO t DEFAULT VALUES;"),
+        None,
+    )
+    .unwrap();
+    let stmt = db.prepare_v2(Some(b"SELECT id FROM t ORDER BY id"), -1).unwrap().statement.unwrap();
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+    let candidate = db.with_statement(stmt, |stmt, host| stmt.column_int64(host, 0)).unwrap();
+    assert!((1..=i64::MAX / 2 + 1).contains(&candidate));
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+    assert_eq!(
+        db.with_statement(stmt, |stmt, host| stmt.column_int64(host, 0)).unwrap(),
+        i64::MAX
+    );
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Done);
+    db.finalize(stmt).unwrap();
+    assert_eq!(
+        db.exec(Some(b"INSERT INTO a DEFAULT VALUES"), None).unwrap_err().code,
+        ResultCode::FULL
+    );
+}
+
+#[test]
+fn live_strict_typecheck_rejects_immediate_but_not_advisory_expiry() {
+    use crate::main::part_01::{sqlite3_create_function, sqlite3_db_config, DbConfig, FunctionCallbacks};
+    use core::sqliteint::SQLITE_FUNC_ADAPTER_SCOPED;
+
+    for immediate in [true, false] {
+        let mut db = memory();
+        db.exec(Some(b"CREATE TABLE strict_t(x INTEGER) STRICT"), None).unwrap();
+        assert_eq!(
+            sqlite3_create_function(
+                db.connection_mut(),
+                b"expire_on_call",
+                0,
+                1 | SQLITE_FUNC_ADAPTER_SCOPED,
+                FunctionCallbacks::Scalar(Arc::new(|ctx, _| ctx.set_result(Value::Integer(7)))),
+            ),
+            ResultCode::OK
+        );
+        db.set_scoped_function_invoker(move |db, invoke| {
+            if immediate {
+                const DQS_DML: i32 = 1013;
+                let on = !db.db.flags.contains(ConnectionFlags::DQS_DML);
+                sqlite3_db_config(
+                    db.connection_mut(),
+                    DbConfig::Flag { op: DQS_DML, on: i32::from(on), result: None },
+                )?;
+            } else {
+                StatementExpiration::expire_all(&mut db.db.statements, true);
+            }
+            invoke()
+        });
+        // Legacy prepare exposes the original execution error at finalize,
+        // without the v2 API recompiling the statement after SQLITE_SCHEMA.
+        let insert = db.prepare(Some(b"INSERT INTO strict_t VALUES(expire_on_call())"), -1)
+            .unwrap().statement.unwrap();
+        if immediate {
+            assert_eq!(db.step(insert).unwrap_err().code, ResultCode::ERROR);
+            assert_eq!(db.finalize(insert).unwrap_err().code, ResultCode::SCHEMA);
+        } else {
+            assert_eq!(db.step(insert).unwrap(), StepOutcome::Done);
+            db.finalize(insert).unwrap();
+        }
+        let select = db.prepare_v2(Some(b"SELECT x FROM strict_t"), -1).unwrap().statement.unwrap();
+        if !immediate {
+            assert_eq!(db.step(select).unwrap(), StepOutcome::Row);
+            assert_eq!(
+                db.with_statement(select, |stmt, host| stmt.column_int64(host, 0)).unwrap(),
+                7
+            );
+        }
+        assert_eq!(db.step(select).unwrap(), StepOutcome::Done);
+        db.finalize(select).unwrap();
+    }
 }
 
 #[test]

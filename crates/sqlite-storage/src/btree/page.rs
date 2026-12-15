@@ -375,7 +375,7 @@ fn check_cursor(tree: &Btree, guard: &BtreeGuard<'_>, cursor: &BtCursor) -> DbRe
     Ok(())
 }
 
-pub fn btree_moveto(
+fn btree_moveto(
     tree: &Btree,
     guard: &BtreeGuard<'_>,
     cursor: &mut BtCursor,
@@ -506,7 +506,7 @@ fn btree_restore_cursor_position(
     }
 }
 
-pub fn restore_cursor_position(
+pub(super) fn restore_cursor_position(
     tree: &Btree,
     guard: &BtreeGuard<'_>,
     cursor: &mut BtCursor,
@@ -518,7 +518,7 @@ pub fn restore_cursor_position(
     with_page_diagnostics(|| btree_restore_cursor_position(tree, guard, cursor, load, index, fault))
 }
 
-pub fn sqlite3_btree_cursor_restore(
+pub(super) fn sqlite3_btree_cursor_restore(
     tree: &Btree,
     guard: &BtreeGuard<'_>,
     cursor: &mut BtCursor,
@@ -1298,7 +1298,7 @@ fn release_invalid_pin(shared: &mut BtSharedState, pin: DbPage, pgno: Pgno) {
     }
 }
 
-pub fn btree_get_page(shared: &mut BtSharedState, pgno: Pgno, flags: u8) -> DbResult<MemPage> {
+pub(super) fn btree_get_page(shared: &mut BtSharedState, pgno: Pgno, flags: u8) -> DbResult<MemPage> {
     let pin = shared.pager.get(pgno, flags)?;
     btree_page_from_db_page(shared, pin)
 }
@@ -1319,11 +1319,15 @@ pub fn sqlite3_btree_last_page(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult
     Ok(tree.read_view(guard)?.page_count)
 }
 
-pub fn get_and_init_page(shared: &mut BtSharedState, pgno: Pgno, flags: u8) -> DbResult<MemPage> {
+pub(super) fn get_and_init_page(
+    shared: &mut BtSharedState,
+    pgno: Pgno,
+    flags: u8,
+) -> DbResult<MemPage> {
     get_and_init_page_checked(shared, pgno, flags, false)
 }
 
-pub fn get_and_init_page_checked(
+fn get_and_init_page_checked(
     shared: &mut BtSharedState,
     pgno: Pgno,
     flags: u8,

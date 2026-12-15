@@ -3,22 +3,19 @@
 //! The execution spine lends the active frame for one instruction and owns
 //! dispatch, frame transitions, statement finalization and interrupt checks.
 
-use std::{cell::RefCell, cmp::Ordering, num::NonZeroU16, sync::Arc};
+use std::{cmp::Ordering, num::NonZeroU16, sync::Arc};
 
 use core::sqliteint::{
     CursorId, DbError, DbId, DbResult, Encoding, IndexId, KeyInfo, Pc, Register, ResultCode,
     UnpackedRecord, Value, OPFLAG_NCHANGE, OPFLAG_USESEEKRESULT,
 };
 use core::util::log_est;
-use core::vdbemem::{ByteLength, ByteSource, Mem, PayloadReader};
+use core::vdbemem::{ByteLength, ByteSource, Mem};
 use storage::btmutex::BtreeGuard;
 use storage::btree::{
-    cursor::seek_index,
+    cursor::CursorPayloadReader,
     mutation::{self, InsertHint, IntegrityOptions},
-    page::{
-        get_and_init_page, sqlite3_btree_cursor_has_moved, sqlite3_btree_cursor_restore,
-        IndexRecordOps,
-    },
+    page::{sqlite3_btree_cursor_has_moved, IndexRecordOps},
     BtCursor, Btree, BtreePayload, CursorPosition, BTREE_APPEND, BTREE_AUXDELETE, BTREE_BLOBKEY,
     BTREE_INTKEY, BTREE_PREFORMAT, BTREE_SAVEPOSITION,
 };
@@ -529,31 +526,6 @@ fn sorter(vm: &mut Execution<'_>, op: &Instruction, host: &mut dyn VmHost) -> Db
     }
 }
 
-/// Read the payload into an owned Mem, even for RowData P3!=0. A Rust VM
-/// register cannot borrow a pager buffer across cursor moves or a yielded row.
-struct RowPayload<'a, 'guard> {
-    tree: &'a Btree,
-    guard: &'a BtreeGuard<'guard>,
-    cursor: RefCell<&'a mut BtCursor>,
-    bound: u64,
-}
-
-impl PayloadReader for RowPayload<'_, '_> {
-    fn max_record_size(&self) -> u64 {
-        self.bound
-    }
-
-    fn local_payload(&self) -> &[u8] {
-        &[]
-    }
-
-    fn read_payload(&self, offset: u32, output: &mut [u8]) -> DbResult<()> {
-        self.cursor
-            .borrow_mut()
-            .read_payload(self.tree, self.guard, offset, output)
-    }
-}
-
 fn cursor_value(vm: &mut Execution<'_>, op: &Instruction, host: &mut dyn VmHost) -> DbResult<Flow> {
     let id = op.p1.as_cursor()?;
     match op.opcode {
@@ -579,13 +551,7 @@ fn cursor_value(vm: &mut Execution<'_>, op: &Instruction, host: &mut dyn VmHost)
                 if amount as usize > length_limit {
                     return Err(DbError::new(ResultCode::TOOBIG, "string or blob too big"));
                 }
-                let bound = cursor.max_record_size(tree, guard)? as u64;
-                let reader = RowPayload {
-                    tree,
-                    guard,
-                    cursor: RefCell::new(cursor),
-                    bound,
-                };
+                let reader = CursorPayloadReader::for_owned_read(tree, guard, cursor)?;
                 registers[output].from_btree(&reader, 0, amount)
             })?;
         }
@@ -605,14 +571,7 @@ fn cursor_value(vm: &mut Execution<'_>, op: &Instruction, host: &mut dyn VmHost)
                     let (tree, guard) = host.btree(source)?;
                     if sqlite3_btree_cursor_has_moved(Some(cursor)) {
                         slot.execution.invalidate_column_cache();
-                        slot.null_row = sqlite3_btree_cursor_restore(
-                            tree,
-                            guard,
-                            cursor,
-                            get_and_init_page,
-                            None,
-                            None,
-                        )?;
+                        slot.null_row = cursor.restore(tree, guard, None)?;
                     }
                     if slot.null_row {
                         Ok(None)
@@ -1105,12 +1064,10 @@ fn index(
             slot.execution.invalidate_column_cache();
             let selected = with_index_source(host, source, |host| {
                 let access = host.index_access(source)?;
-                let order = seek_index(
+                let order = cursor.seek_index(
                     access.tree,
                     access.guard,
-                    cursor,
                     &mut key,
-                    get_and_init_page,
                     &mut |packed, key| compare_record(access.records, packed, key),
                 )?;
                 Ok(order == Ordering::Equal)
@@ -1149,13 +1106,7 @@ fn index(
                 if let Some(index) = new_key {
                     if !registers[index].is_null() {
                         let size = cursor.payload_size(tree, guard)?;
-                        let bound = cursor.max_record_size(tree, guard)? as u64;
-                        let reader = RowPayload {
-                            tree,
-                            guard,
-                            cursor: RefCell::new(cursor),
-                            bound,
-                        };
+                        let reader = CursorPayloadReader::for_owned_read(tree, guard, cursor)?;
                         if super::helpers::vdbe_index_key_compare(
                             &reader,
                             size,
@@ -1246,16 +1197,7 @@ fn deferred(
                     guard,
                     records,
                 } = host.index_access(source)?;
-                if with_index_ops(records, |ops| {
-                    sqlite3_btree_cursor_restore(
-                        tree,
-                        guard,
-                        cursor,
-                        get_and_init_page,
-                        Some(ops),
-                        None,
-                    )
-                })? {
+                if with_index_ops(records, |ops| cursor.restore(tree, guard, Some(ops)))? {
                     slot.null_row = true;
                 }
             }
@@ -2472,7 +2414,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let mut vm = vm(3, 2, 0, &[Instruction::new(Halt, 0, 0, 0)]);
+        let mut vm = vm(4, 2, 0, &[Instruction::new(Halt, 0, 0, 0)]);
         *vm.cursor_slot(CursorId(0)) = Some(index_slot(cursor, info));
         *vm.cursor_slot(CursorId(1)) = Some(CursorSlot {
             cursor: VmCursor::Btree {
@@ -2500,9 +2442,17 @@ mod tests {
                 .unwrap(),
             10
         );
-        let mut delete = Instruction::new(IdxDelete, 0, 1, 0);
+        assert!(matches!(
+            run(&mut vm, &Instruction::new(RowData, 0, 4, 0), &mut host).unwrap(),
+            Flow::Next
+        ));
+        let mut delete = Instruction::new(IdxDelete, 0, 1, 4);
         delete.p4 = find.p4.clone();
         delete.p5 = 3;
+        assert!(matches!(run(&mut vm, &delete, &mut host).unwrap(), Flow::Next));
+        assert!(vm.register(Register(4)).is_null());
+        assert!(matches!(run(&mut vm, &find, &mut host).unwrap(), Flow::Next));
+        delete.p3 = Operand::Int(0);
         assert!(matches!(
             run(&mut vm, &delete, &mut host).unwrap(),
             Flow::Next

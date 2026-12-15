@@ -1149,6 +1149,18 @@ pub fn insert(
     hint: InsertHint,
     index_ops: Option<IndexRecordOps<'_>>,
 ) -> DbResult<()> {
+    insert_with_busy(tree, guard, handle, payload, hint, index_ops, None)
+}
+
+pub fn insert_with_busy(
+    tree: &mut Btree,
+    guard: &BtreeGuard<'_>,
+    handle: &mut BtCursor,
+    payload: &BtreePayload<'_>,
+    hint: InsertHint,
+    index_ops: Option<IndexRecordOps<'_>>,
+    busy: Option<&mut BusyHandler>,
+) -> DbResult<()> {
     let InsertHint {
         flags,
         seek: mut order,
@@ -1191,15 +1203,6 @@ pub fn insert(
                         order = Ordering::Equal;
                         (false, true)
                     } else {
-                        if order == Ordering::Equal {
-                            order = cursor::seek_table(
-                                &mut shared,
-                                &mut data,
-                                rowid,
-                                flags & BTREE_APPEND != 0,
-                                get_and_init_page,
-                            )?;
-                        }
                         (false, false)
                     }
                 }
@@ -1222,23 +1225,36 @@ pub fn insert(
             };
             order = seek_index_key(tree, guard, handle, encoded_key, unpacked_key, index_ops)?;
         }
-        let mut shared = tree.shared.state.lock().expect("B-tree data lock");
-        let mut data = handle.data.lock().expect("B-tree cursor lock");
-        require_write_cursor(tree, &shared, &data)?;
-        if !matches!(data.state, CursorState::Valid | CursorState::Invalid)
-            || (matches!(data.state, CursorState::Invalid) && current(&data)?.page.cell_count != 0)
-        {
-            return Err(corrupt_page(data.root, "invalid insertion cursor position"));
-        }
-        insert_positioned(
-            &mut shared,
-            handle,
-            &mut data,
-            payload,
-            flags,
-            order,
-            overwrite_table,
-        )
+        with_pager_busy(tree, guard, busy, |shared| {
+            let mut data = handle.data.lock().expect("B-tree cursor lock");
+            require_write_cursor(tree, shared, &data)?;
+            if let BtreePayload::Table { rowid, .. } = *payload {
+                if !overwrite_table && order == Ordering::Equal {
+                    order = cursor::seek_table(
+                        shared,
+                        &mut data,
+                        rowid,
+                        flags & BTREE_APPEND != 0,
+                        get_and_init_page,
+                    )?;
+                }
+            }
+            if !matches!(data.state, CursorState::Valid | CursorState::Invalid)
+                || (matches!(data.state, CursorState::Invalid)
+                    && current(&data)?.page.cell_count != 0)
+            {
+                return Err(corrupt_page(data.root, "invalid insertion cursor position"));
+            }
+            insert_positioned(
+                shared,
+                handle,
+                &mut data,
+                payload,
+                flags,
+                order,
+                overwrite_table,
+            )
+        })
     })
 }
 

@@ -8,7 +8,7 @@ use core::sqliteint::{
 };
 use core::vdbemem::FunctionHost;
 use storage::btmutex::{BtreeGuard, BtreeId};
-use storage::btree::{BtCursor, Btree};
+use storage::btree::{mutation, BtCursor, Btree, BtreePayload};
 
 use crate::exec::exit::AbortError;
 use crate::exec::sorter_index_schema::{IndexAccess, SorterIndexSchemaHost};
@@ -281,6 +281,19 @@ pub trait VmHost {
         Err(missing("B-tree access with busy handler"))
     }
 
+    /// Insert under the current admission. Hosts with a registered busy handler
+    /// must lend it for the pager operation.
+    fn insert_table_row(
+        &mut self,
+        source: BtreeSource,
+        cursor: &mut BtCursor,
+        payload: &BtreePayload<'_>,
+        hint: mutation::InsertHint,
+    ) -> DbResult<()> {
+        let (tree, guard) = self.btree(source)?;
+        mutation::insert(tree, guard, cursor, payload, hint, None)
+    }
+
     /// Access an index and its record callbacks in the current B-tree scope.
     fn column_index_access(&mut self, source: BtreeSource) -> DbResult<IndexAccess<'_>> {
         self.sorter_index_schema_host()?.index_access(source)
@@ -480,6 +493,10 @@ pub trait VmHost {
 
     fn function_context(&mut self) -> DbResult<&mut dyn FunctionContext> {
         Err(missing("function context"))
+    }
+
+    fn random_bytes(&mut self, output: &mut [u8]) -> DbResult<()> {
+        self.function_context()?.random_bytes(output)
     }
 
     /// Invoke an internal scalar in the VM's current admission scope.

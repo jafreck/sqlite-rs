@@ -23,7 +23,7 @@ use core::vdbemem::{value_from_expr, ValueEnvironment, ValueSettings};
 use storage::btmutex::BtreeGuard;
 use storage::btree::{
     mutation::{mark_incremental_blob, write_payload},
-    page::{get_and_init_page, sqlite3_btree_cursor_has_moved, sqlite3_btree_cursor_restore},
+    page::sqlite3_btree_cursor_has_moved,
     BtCursor, Btree,
 };
 use vm::vdbe::BtreeSource;
@@ -679,8 +679,7 @@ fn blob_payload(
     match io {
         BlobIo::Read(bytes) => {
             if sqlite3_btree_cursor_has_moved(Some(cursor)) {
-                if sqlite3_btree_cursor_restore(tree, guard, cursor, get_and_init_page, None, None)?
-                {
+                if cursor.restore(tree, guard, None)? {
                     return Err(error(ResultCode::ABORT));
                 }
                 return cursor.integer_key(tree, guard).map(PayloadResult::Moved);
@@ -690,14 +689,7 @@ fn blob_payload(
         BlobIo::Write(bytes) => {
             if let Some(preupdate) = preupdate {
                 let moved = sqlite3_btree_cursor_has_moved(Some(cursor))
-                    && sqlite3_btree_cursor_restore(
-                        tree,
-                        guard,
-                        cursor,
-                        get_and_init_page,
-                        None,
-                        None,
-                    )?;
+                    && cursor.restore(tree, guard, None)?;
                 if !moved {
                     let rowid = cursor.integer_key(tree, guard)?;
                     preupdate.invoke(tree, guard, cursor, rowid, column)?;

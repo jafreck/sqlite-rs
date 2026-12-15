@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// The page-format implementation acquires and initializes the requested pin.
-pub type LoadPage = fn(&mut BtSharedState, Pgno, u8) -> DbResult<MemPage>;
+pub(super) type LoadPage = fn(&mut BtSharedState, Pgno, u8) -> DbResult<MemPage>;
 
 /// The record implementation compares a packed cell against the unpacked key,
 /// updating `equality_seen` even when a prefix match returns `default_order`.
@@ -807,7 +807,7 @@ fn move_to_rightmost(
     Ok(CursorPosition::Row)
 }
 
-pub fn first(
+pub(super) fn first(
     shared: &mut BtSharedState,
     cursor: &mut CursorData,
     load: LoadPage,
@@ -818,7 +818,7 @@ pub fn first(
     }
 }
 
-pub fn is_empty(
+pub(super) fn is_empty(
     shared: &mut BtSharedState,
     cursor: &mut CursorData,
     load: LoadPage,
@@ -826,7 +826,7 @@ pub fn is_empty(
     Ok(!is_valid(cursor) && move_to_root(shared, cursor, load)? == CursorPosition::End)
 }
 
-pub fn last(
+fn last(
     shared: &mut BtSharedState,
     cursor: &mut CursorData,
     load: LoadPage,
@@ -866,7 +866,7 @@ fn step_start(
     }
 }
 
-pub fn next(
+fn next(
     shared: &mut BtSharedState,
     cursor: &mut CursorData,
     _flags: u8,
@@ -915,7 +915,7 @@ pub fn next(
     }
 }
 
-pub fn previous(
+pub(super) fn previous(
     shared: &mut BtSharedState,
     cursor: &mut CursorData,
     _flags: u8,
@@ -992,7 +992,7 @@ fn search_page(
     }
 }
 
-pub fn seek_table(
+pub(super) fn seek_table(
     shared: &mut BtSharedState,
     cursor: &mut CursorData,
     rowid: i64,
@@ -1282,7 +1282,7 @@ pub fn overwrite_payload(
     access_payload(shared, cursor, offset, Payload::Write(input))
 }
 
-pub fn read_payload_checked(
+fn read_payload_checked(
     shared: &mut BtSharedState,
     cursor: &mut CursorData,
     offset: u32,
@@ -1355,6 +1355,24 @@ impl<'a> CursorPayloadReader<'a> {
             guard,
             bound,
             local,
+            cursor: RefCell::new(cursor),
+        })
+    }
+
+    /// Read into an owned value without copying the on-page prefix first.
+    pub fn for_owned_read(
+        tree: &'a Btree,
+        guard: &'a BtreeGuard<'a>,
+        cursor: &'a mut BtCursor,
+    ) -> DbResult<Self> {
+        let bound = cursor.with_positioned_state(tree, guard, |shared, _| {
+            Ok(max_record_size(shared) as u64)
+        })?;
+        Ok(Self {
+            tree,
+            guard,
+            bound,
+            local: Vec::new(),
             cursor: RefCell::new(cursor),
         })
     }
@@ -1476,7 +1494,7 @@ fn cursor_on_last_page(cursor: &CursorData) -> bool {
 
 /// Seek an opaque index cursor under logical admission, without keeping data
 /// guards across a record comparison.
-pub fn seek_index(
+pub(super) fn seek_index(
     tree: &Btree,
     guard: &BtreeGuard<'_>,
     cursor: &mut BtCursor,
@@ -2272,19 +2290,12 @@ mod tests {
         };
         let mut middle = index_key(&info, &[Value::Integer(5)]);
         assert_eq!(
-            seek_index(
-                &tree, &guard, &mut cursor, &mut middle, get_and_init_page, &mut compare,
-            )
-            .unwrap(),
+            cursor.seek_index(&tree, &guard, &mut middle, &mut compare).unwrap(),
             Ordering::Equal
         );
         let mut last = index_key(&info, &[Value::Integer(9)]);
         assert_eq!(
-            seek_index(
-                &tree, &guard, &mut cursor, &mut last, get_and_init_page, &mut compare,
-            )
-            .unwrap_err()
-            .code,
+            cursor.seek_index(&tree, &guard, &mut last, &mut compare).unwrap_err().code,
             ResultCode::CORRUPT
         );
     }
@@ -2350,6 +2361,14 @@ mod tests {
             Ordering::Equal
         );
         assert!(key.equality_seen);
+        let reader = CursorPayloadReader::for_owned_read(&tree, &guard, &mut cursor).unwrap();
+        let mut actual = vec![0; record.len()];
+        reader.read_payload(0, &mut actual).unwrap();
+        assert_eq!(actual, record);
+        assert_eq!(
+            reader.read_payload(1, &mut actual).unwrap_err().code,
+            ResultCode::CORRUPT
+        );
         assert_eq!(key.error, None);
     }
 

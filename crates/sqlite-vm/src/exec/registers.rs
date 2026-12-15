@@ -10,9 +10,7 @@ use core::sqliteint::{
 use core::sqlitelimit::SQLITE_MAX_LENGTH;
 use core::util::{atoi64, get_varint32, put_varint, varint_len};
 use core::vdbemem::{real_same_as_int, real_to_i64, Mem, ValueRef};
-use storage::btree::page::{
-    get_and_init_page, sqlite3_btree_cursor_has_moved, sqlite3_btree_cursor_restore,
-};
+use storage::btree::page::sqlite3_btree_cursor_has_moved;
 
 use crate::exec::helpers::{
     apply_affinity, move_deephemeralized, numeric_type, out2_prerelease, vdbe_column_from_overflow,
@@ -1439,25 +1437,11 @@ fn column(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> DbResult
                         let moved = if exec.key.is_some() {
                             let access = host.column_index_access(source)?;
                             with_index_ops(access.records, |ops| {
-                                sqlite3_btree_cursor_restore(
-                                    access.tree,
-                                    access.guard,
-                                    cursor,
-                                    get_and_init_page,
-                                    Some(ops),
-                                    None,
-                                )
+                                cursor.restore(access.tree, access.guard, Some(ops))
                             })?
                         } else {
                             let (tree, guard) = host.btree(source)?;
-                            sqlite3_btree_cursor_restore(
-                                tree,
-                                guard,
-                                cursor,
-                                get_and_init_page,
-                                None,
-                                None,
-                            )?
+                            cursor.restore(tree, guard, None)?
                         };
                         *null_row |= moved;
                     }

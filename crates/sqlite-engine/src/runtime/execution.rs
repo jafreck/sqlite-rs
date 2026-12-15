@@ -19,7 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 use storage::btmutex::{BtreeAdmission, BtreeGuard, BtreeId};
-use storage::btree::{mutation, transaction, BtCursor, Btree, TransactionRequest};
+use storage::btree::{mutation, transaction, BtCursor, Btree, BtreePayload, TransactionRequest};
 use storage::pager::{ClosePolicy, PagerFilenames, PAGER_SYNCHRONOUS_OFF};
 use vfs::os::{self, Access, OpenFlags, OsFile, SyncFlags, Vfs};
 use vm::exec::exit::AbortError;
@@ -526,6 +526,12 @@ impl VmHost for NativeVm<'_, '_> {
     fn capture_system_error(&mut self, code: ResultCode) {
         self.runtime.system_error(code);
     }
+    fn protect_corrupt_transaction(&mut self) {
+        self.sync_transaction();
+        if !self.runtime.db.auto_commit {
+            self.runtime.db.flags.insert(ConnectionFlags::CORRUPT_READONLY);
+        }
+    }
     fn make_cell(&self) -> Mem<'static> {
         Mem::with_connection_length_limit(
             self.runtime.value_settings(),
@@ -536,6 +542,9 @@ impl VmHost for NativeVm<'_, '_> {
     }
     fn register_encoding(&self) -> Encoding {
         self.runtime.db.collations.encoding()
+    }
+    fn typecheck_expired(&self) -> bool {
+        self.expired()
     }
     fn strict_table(&self, id: TableId) -> DbResult<&Table> {
         self.runtime.table(id)
@@ -663,6 +672,17 @@ impl VmHost for NativeVm<'_, '_> {
             .and_then(Option::as_mut)
             .ok_or_else(|| unsupported("database has no B-tree"))?;
         Ok((tree, self.scope.guard(), Some(&mut conn.busy)))
+    }
+
+    fn insert_table_row(
+        &mut self,
+        source: BtreeSource,
+        cursor: &mut BtCursor,
+        payload: &BtreePayload<'_>,
+        hint: mutation::InsertHint,
+    ) -> DbResult<()> {
+        let (tree, guard, busy) = self.btree_with_busy(source)?;
+        mutation::insert_with_busy(tree, guard, cursor, payload, hint, None, busy)
     }
 
     fn set_journal_file_version(&mut self, db: DbId, version: u8) -> DbResult<()> {
@@ -897,6 +917,10 @@ impl VmHost for NativeVm<'_, '_> {
             return Ok((Some(resolved), None, clock));
         }
         Ok((None, Some(db as &mut dyn FunctionHost), clock))
+    }
+
+    fn random_bytes(&mut self, output: &mut [u8]) -> DbResult<()> {
+        self.runtime.db.random_bytes(output)
     }
 
     fn invoke_internal_scalar(

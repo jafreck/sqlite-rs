@@ -11,9 +11,7 @@ use core::sqliteint::{
 use core::util::get_varint32;
 use core::vdbemem::{Mem, ValueSettings};
 use storage::btmutex::BtreeGuard;
-use storage::btree::page::{
-    get_and_init_page, sqlite3_btree_cursor_has_moved, sqlite3_btree_cursor_restore, IndexRecordOps,
-};
+use storage::btree::page::{sqlite3_btree_cursor_has_moved, IndexRecordOps};
 use storage::btree::{BtCursor, Btree, CursorPosition};
 use storage::pager::Pgno;
 
@@ -626,8 +624,7 @@ pub fn cursor_restore(
     cache: CursorCache<'_>,
 ) -> DbResult<()> {
     if sqlite3_btree_cursor_has_moved(Some(cursor)) {
-        let restored =
-            sqlite3_btree_cursor_restore(tree, guard, cursor, get_and_init_page, index, None);
+        let restored = cursor.restore(tree, guard, index);
         *cache.record_status = CACHE_STALE;
         if let Some(column_status) = cache.column_status {
             *column_status = CACHE_STALE;

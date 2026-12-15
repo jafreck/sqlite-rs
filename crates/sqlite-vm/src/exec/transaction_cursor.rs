@@ -22,9 +22,9 @@ use core::util::stricmp;
 use core::vdbemem::{real_to_i64, Mem};
 use storage::btmutex::BtreeGuard;
 use storage::btree::{
-    cursor::{open_cursor_locked, seek_index},
+    cursor::open_cursor_locked,
     mutation::{self, InsertHint},
-    page::{get_and_init_page, sqlite3_btree_cursor_has_moved},
+    page::sqlite3_btree_cursor_has_moved,
     BtCursor, Btree, BtreePayload, CursorPosition, TransactionRequest, BTREE_BLOBKEY,
     BTREE_FILE_FORMAT, BTREE_OMIT_JOURNAL, BTREE_SCHEMA_VERSION, BTREE_SEEK_EQ, BTREE_SINGLE,
     BTREE_UNORDERED, BTREE_WRCSR, SQLITE_N_BTREE_META,
@@ -1282,12 +1282,10 @@ fn range_seek(
         let (source, cursor) = btree_cursor(&mut slot(frame, id)?.cursor)?;
         with_source(host, source, |host| {
             let access = host.column_index_access(source)?;
-            let order = seek_index(
+            let order = cursor.seek_index(
                 access.tree,
                 access.guard,
-                cursor,
                 &mut unpacked,
-                get_and_init_page,
                 &mut |bytes, key| access.records.compare(bytes, key),
             )?;
             if eq_only && !unpacked.equality_seen {
@@ -1367,12 +1365,10 @@ fn find_index(
     let mut key = unpacked(&info, &fields, Ordering::Equal);
     let order = with_source(host, source, |host| {
         let access = host.column_index_access(source)?;
-        seek_index(
+        cursor.seek_index(
             access.tree,
             access.guard,
-            cursor,
             &mut key,
-            get_and_init_page,
             &mut |bytes, key| access.records.compare(bytes, key),
         )
     })?;
@@ -1512,7 +1508,7 @@ fn new_rowid(
         rowid = with_source(host, source, |host| {
             for _ in 0..100 {
                 let mut bytes = [0; 8];
-                host.function_context()?.random_bytes(&mut bytes)?;
+                host.random_bytes(&mut bytes)?;
                 let candidate = (i64::from_ne_bytes(bytes) & (i64::MAX >> 1)) + 1;
                 let (tree, guard) = host.btree(source)?;
                 if cursor.seek_table(tree, guard, candidate, false)? != Ordering::Equal {
@@ -1708,8 +1704,7 @@ fn insert(
         },
     };
     let result = with_source(host, source, |host| {
-        let (tree, guard) = host.btree(source)?;
-        mutation::insert(tree, guard, cursor, &payload, hint, None)
+        host.insert_table_row(source, cursor, &payload, hint)
     });
     slot.execution.invalidate_position();
     result?;

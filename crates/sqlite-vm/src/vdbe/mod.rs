@@ -1350,7 +1350,7 @@ impl VmState {
             }
             Ok(HaltOutcome::Complete) => {}
             Ok(retry @ (HaltOutcome::Retry(_) | HaltOutcome::RetryWithMessage(_))) => {
-                let (busy, import) = match retry {
+                let (mut busy, import) = match retry {
                     HaltOutcome::Retry(error) => (error, false),
                     HaltOutcome::RetryWithMessage(error) => (error, true),
                     _ => unreachable!(),
@@ -1363,8 +1363,15 @@ impl VmState {
                 }
                 if import {
                     self.record_statement_message(busy.clone());
-                } else if let Some(AbortError::Diagnostic(error)) = error {
-                    self.record_statement_message(error);
+                } else {
+                    if let Some(AbortError::Diagnostic(error)) = error {
+                        self.record_statement_message(error);
+                    }
+                    // A retry without a new xSync message does not clear the previous one.
+                    if let Some(retained) = &self.statement_diagnostic {
+                        busy = retained.clone();
+                        busy.code = ResultCode::BUSY;
+                    }
                 }
                 return Exit::Busy(self.suspend(busy, action, self.frame.pc));
             }
