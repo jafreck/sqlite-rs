@@ -1187,7 +1187,7 @@ pub fn insert_with_busy(
             })?;
         }
         let (search_index, overwrite_table) = {
-            let mut shared = tree.shared.state.lock()?;
+            let shared = tree.shared.state.lock()?;
             if let BtreePayload::Table { rowid, .. } = *payload {
                 if tree.state.has_incrblob_cursor {
                     invalidate_incrblob_cursors(&shared, &mut tree.state, root, rowid, false)?;
@@ -1199,7 +1199,13 @@ pub fn insert_with_busy(
             }
             let reposition = matches!(data.state, CursorState::RequireSeek { .. });
             if reposition {
-                reset_cursor(&mut shared, &mut data)?;
+                drop(data);
+                drop(shared);
+                with_pager_busy(tree, guard, busy.as_deref_mut(), |shared| {
+                    let mut data = handle.data.lock().expect("B-tree cursor lock");
+                    reset_cursor(shared, &mut data).map(drop)
+                })?;
+                data = handle.data.lock().expect("B-tree cursor lock");
                 order = Ordering::Equal;
             }
             match *payload {

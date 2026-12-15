@@ -3263,6 +3263,96 @@ mod tests {
     }
 
     #[test]
+    fn saved_insert_cursor_retries_the_root_fetch_spill() {
+        if !isolated("saved_insert_cursor_retries_the_root_fetch_spill") {
+            return;
+        }
+        let directory = TestDb::new();
+        let name = directory.name();
+        let contention = Contention::new(LockLevel::Exclusive, false);
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(&mut locks, contention.vfs(), Some(&name), 0, WRITE_FLAGS).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        set_page_size(&tree, &guard, 512, None, false).unwrap();
+        set_pager_flags(&tree, &guard, PAGER_CACHESPILL | PAGER_SYNCHRONOUS_NORMAL).unwrap();
+        begin(&mut tree, &guard, TransactionRequest::Write);
+        let root = mutation::create_table(&tree, &guard, BTREE_INTKEY).unwrap();
+        let dirty_root = mutation::create_table(&tree, &guard, BTREE_INTKEY).unwrap();
+        for pgno in [root, dirty_root] {
+            let mut cursor =
+                cursor::open_cursor_locked(&tree, &guard, pgno, BTREE_WRCSR, None).unwrap();
+            insert_row(&mut tree, &guard, &mut cursor, 1, b"old");
+            cursor::close_cursor(&tree, &guard, cursor).unwrap();
+        }
+        commit_all(&mut tree, &guard);
+
+        let read_spill_page = || {
+            let file = fs::read(Path::new(OsStr::from_bytes(&name.path))).unwrap();
+            let offset = (dirty_root as usize - 1) * 512;
+            file[offset..offset + 512].to_vec()
+        };
+        let original = read_spill_page();
+        begin(&mut tree, &guard, TransactionRequest::Write);
+        let mut writer =
+            cursor::open_cursor_locked(&tree, &guard, root, BTREE_WRCSR, None).unwrap();
+        seek_row(&tree, &writer, 1);
+        with_shared(&tree, &guard, |shared| {
+            let mut data = writer.data.lock().unwrap();
+            page::save_cursor_position(shared, &mut data)?;
+            assert!(matches!(data.state, CursorState::RequireSeek { .. }));
+            assert!(data.path.pages().is_empty());
+            Ok(())
+        })
+        .unwrap();
+        shrink_cache(&tree, &guard).unwrap();
+
+        let mut other =
+            cursor::open_cursor_locked(&tree, &guard, dirty_root, BTREE_WRCSR, None).unwrap();
+        insert_row(&mut tree, &guard, &mut other, 1, b"new");
+        cursor::close_cursor(&tree, &guard, other).unwrap();
+        set_cache_size(&tree, &guard, 1).unwrap();
+        set_spill_size(&tree, &guard, 1).unwrap();
+        with_shared(&tree, &guard, |shared| {
+            assert!(shared.pager.lookup(root).is_none());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read_spill_page(), original);
+
+        contention.blocked.store(true, AtomicOrdering::Relaxed);
+        let mut busy = BusyHandler::new(Some(Box::new(move |count| {
+            assert_eq!(count, 0);
+            assert!(contention.pending.load(AtomicOrdering::Relaxed));
+            contention.blocked.store(false, AtomicOrdering::Relaxed);
+            true
+        })));
+        // An in-place overwrite needs no further cache miss after loading the saved root.
+        mutation::insert_with_busy(
+            &mut tree,
+            &guard,
+            &mut writer,
+            &BtreePayload::Table {
+                rowid: 1,
+                data: b"new",
+                zero_tail: 0,
+            },
+            mutation::InsertHint {
+                flags: 0,
+                seek: Ordering::Equal,
+            },
+            None,
+            Some(&mut busy),
+        )
+        .unwrap();
+        assert_eq!(busy.count, 1);
+        assert_ne!(read_spill_page(), original);
+        cursor::close_cursor(&tree, &guard, writer).unwrap();
+        commit_all(&mut tree, &guard);
+        drop(guard);
+        close_tree(&mut locks, tree);
+    }
+
+    #[test]
     fn write_only_rollback_faults_writers_and_saves_the_reader_position() {
         if !isolated("write_only_rollback_faults_writers_and_saves_the_reader_position") {
             return;

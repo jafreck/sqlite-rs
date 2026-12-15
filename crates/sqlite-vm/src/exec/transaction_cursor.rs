@@ -2055,6 +2055,10 @@ mod tests {
             self.abort_logs.push(error.code);
         }
 
+        fn protect_corrupt_transaction(&mut self) {
+            self.state.corrupt_readonly |= !self.state.autocommit;
+        }
+
         fn virtual_transaction(&mut self, transaction: VirtualTransaction) -> DbResult<()> {
             let VirtualTransaction::Savepoint { operation, index } = transaction else {
                 return Err(invalid("expected a virtual-table savepoint"));
@@ -2904,6 +2908,65 @@ mod tests {
         assert!(!host.state.autocommit);
         assert!(host.state.transaction_savepoint);
         assert_eq!(&*host.state.savepoints[0].name, b"outer");
+    }
+
+    #[test]
+    fn corrupt_outer_release_logs_one_statement_abort() {
+        use core::global::SQLITE3_CONFIG;
+
+        // The global log sink is used by other tests in this binary.
+        const WORKER: &str = "SQLITE_VM_CORRUPT_RELEASE_LOG_TEST";
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::corrupt_outer_release_logs_one_statement_abort");
+        if std::env::var_os(WORKER).as_deref() != Some(test.as_ref()) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(WORKER, &test)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = Arc::clone(&events);
+        SQLITE3_CONFIG.write().unwrap().log = Some(Arc::new(move |code, message| {
+            received.lock().unwrap().push((code, message.to_vec()));
+        }));
+        let error = corrupt("database disk image is malformed");
+        for outcome in [
+            HaltOutcome::ReplaceError(error.clone()),
+            HaltOutcome::ReplaceErrorPreservingMessage(error.clone()),
+        ] {
+            let mut host = Host::default();
+            savepoint(&savepoint_op(SavepointOp::Begin, b"outer"), &mut host).unwrap();
+            host.finish_once = Some(outcome);
+            let mut program = ProgramBuilder::new(ProgramLayout::default());
+            program.metadata.sql = Some(Arc::from(&b"RELEASE outer"[..]));
+            program
+                .emit(savepoint_op(SavepointOp::Release, b"outer"))
+                .unwrap();
+            let mut release = VmState::new(Arc::new(program.finish().unwrap()), &host).unwrap();
+
+            assert!(matches!(release.step(&mut host), Err(returned) if returned == error));
+            assert_eq!(host.halted_with, [None]);
+            assert!(!host.state.autocommit);
+            assert!(host.state.corrupt_readonly);
+            assert!(host.abort_logs.is_empty(), "unexpected raw log events");
+            assert_eq!(
+                std::mem::take(&mut *events.lock().unwrap()),
+                [(
+                    ResultCode::CORRUPT,
+                    b"statement aborts at 0: database disk image is malformed; [RELEASE outer]"
+                        .to_vec(),
+                )]
+            );
+        }
     }
 
     #[test]

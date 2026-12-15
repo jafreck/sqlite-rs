@@ -124,6 +124,20 @@ pub fn abort_execution<T>(
     reset_schema_on_fault: Option<DbId>,
     finalize: impl FnOnce(&mut dyn VmHost, DbError) -> (T, bool),
 ) -> AbortReturn<T> {
+    abort_execution_with(host, site, error, reset_schema_on_fault, |host, error| {
+        report_execution_abort(host, site, &error);
+        finalize(host, error)
+    })
+}
+
+/// Run the same abort effects with caller-supplied reporting and finalization.
+pub(crate) fn abort_execution_with<T>(
+    host: &mut dyn VmHost,
+    site: VmSite,
+    error: impl Into<AbortError>,
+    reset_schema_on_fault: Option<DbId>,
+    report_and_finalize: impl FnOnce(&mut dyn VmHost, DbError) -> (T, bool),
+) -> AbortReturn<T> {
     let error = prepare_error(host, error.into());
     let code = error.code;
     if code != ResultCode::IOERR_NOMEM
@@ -131,9 +145,7 @@ pub fn abort_execution<T>(
     {
         host.capture_system_error(code);
     }
-    report_execution_abort(host, site, &error);
-
-    let (outcome, reached_halt) = finalize(host, error);
+    let (outcome, reached_halt) = report_and_finalize(host, error);
     // Halt must see the I/O error before the OOM fault is recorded.
     let mut pending = AbortEffects {
         oom_fault: code == ResultCode::IOERR_NOMEM,

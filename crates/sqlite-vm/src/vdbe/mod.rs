@@ -28,7 +28,7 @@ use core::sqliteint::{
 use core::util::VList;
 use storage::btree::BtCursor;
 
-use crate::exec::exit::{abort_execution, AbortEffects, AbortError, Progress};
+use crate::exec::exit::{abort_execution_with, AbortEffects, AbortError, Progress};
 use crate::exec::helpers::FrameOverflowCaches;
 use crate::exec::sorter_index_schema::{
     self, Execution, ParentFrameView, ParentFrames, StatementExecution,
@@ -1087,11 +1087,18 @@ impl VmState {
                 return Ok(Some(self.halt(host, site, error.map(Into::into), action)));
             }
             Flow::HaltForSavepointRelease => {
-                let outcome = self.halt(host, site, None, ConflictAction::None);
+                let outcome =
+                    self.halt_with_replacement_log(host, site, None, ConflictAction::None, false);
                 return Ok(Some(match outcome {
                     // The host has restored autocommit. Run the abort effects
-                    // on the failed release without finalizing it a second time.
-                    Exit::Failure(error, _) => self.abort(host, site, error),
+                    // and log the statement once, without another halt.
+                    Exit::Failure(error, _) => self.finish_abort_with_log(
+                        host,
+                        site,
+                        error,
+                        ConflictAction::Abort,
+                        Self::log_global_abort,
+                    ),
                     outcome => outcome,
                 }));
             }
@@ -1195,6 +1202,17 @@ impl VmState {
         error: impl Into<AbortError>,
         action: ConflictAction,
     ) -> Exit {
+        self.finish_abort_with_log(host, site, error, action, Self::log_statement_abort)
+    }
+
+    fn finish_abort_with_log(
+        &mut self,
+        host: &mut dyn VmHost,
+        site: VmSite,
+        error: impl Into<AbortError>,
+        action: ConflictAction,
+        report: impl FnOnce(&Self, &mut dyn VmHost, VmSite, &DbError),
+    ) -> Exit {
         let error = match (error.into(), self.statement_diagnostic.take()) {
             (AbortError::Code(code), Some(mut diagnostic)) => {
                 diagnostic.code = code;
@@ -1202,14 +1220,14 @@ impl VmState {
             }
             (error, _) => error,
         };
-        let result = abort_execution(
+        let result = abort_execution_with(
             host,
             site,
             error,
             self.reset_schema_on_fault.take(),
             |host, error| {
                 if crate::exec::exit::should_report_abort(site, &error) {
-                    self.log_global_abort(host, site, &error);
+                    report(self, host, site, &error);
                 }
                 let outcome = if self.is_active() {
                     self.halt(host, site, Some(error.into()), action)
@@ -1288,7 +1306,18 @@ impl VmState {
         error: Option<AbortError>,
         action: ConflictAction,
     ) -> Exit {
-        let outcome = self.halt_admitted(host, site, error, action);
+        self.halt_with_replacement_log(host, site, error, action, true)
+    }
+
+    fn halt_with_replacement_log(
+        &mut self,
+        host: &mut dyn VmHost,
+        site: VmSite,
+        error: Option<AbortError>,
+        action: ConflictAction,
+        report_replacement: bool,
+    ) -> Exit {
+        let outcome = self.halt_admitted(host, site, error, action, report_replacement);
         if !matches!(self.status, Status::CleaningUp { .. }) {
             mem::take(&mut self.pending_abort_effects).finish(host);
         }
@@ -1301,6 +1330,7 @@ impl VmState {
         site: VmSite,
         mut error: Option<AbortError>,
         mut action: ConflictAction,
+        report_replacement: bool,
     ) -> Exit {
         apply_sticky_oom(host, &mut error);
         if !self.close_all_frames(host, site, &mut error, close_virtual) {
@@ -1386,7 +1416,9 @@ impl VmState {
                 return Exit::Busy(self.suspend(busy, action, self.frame.pc));
             }
             Ok(HaltOutcome::ReplaceError(replacement)) => {
-                host.report_abort(site, &replacement);
+                if report_replacement {
+                    host.report_abort(site, &replacement);
+                }
                 error = Some(replacement.into());
             }
             Ok(HaltOutcome::ReplaceErrorPreservingMessage(fallback)) => {
@@ -1396,7 +1428,9 @@ impl VmState {
                     _ => self.statement_diagnostic.take().unwrap_or(fallback),
                 };
                 replacement.code = code;
-                host.report_abort(site, &replacement);
+                if report_replacement {
+                    host.report_abort(site, &replacement);
+                }
                 error = Some(replacement.into());
             }
             Ok(HaltOutcome::ReplaceMessage(message)) => {
