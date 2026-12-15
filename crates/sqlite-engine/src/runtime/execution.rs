@@ -690,14 +690,32 @@ impl VmHost for NativeVm<'_, '_> {
         invoke_alter_scalar(self, options, function, args)
     }
 
-    fn invoke_scoped_scalar(&mut self, call: &mut dyn FnMut() -> DbResult<()>) -> DbResult<()> {
+    fn invoke_scoped_function(&mut self, call: &mut dyn FnMut() -> DbResult<()>) -> DbResult<()> {
         let invoke = self
             .runtime
-            .scoped_scalar
+            .scoped_function
             .clone()
-            .ok_or_else(|| DbError::new(ResultCode::INTERNAL, "scoped scalar adapter is not installed"))?;
+            .ok_or_else(|| DbError::new(ResultCode::INTERNAL, "scoped function adapter is not installed"))?;
         self.sync_transaction();
         self.with_released_btrees(|runtime| invoke(runtime, call))
+    }
+
+    fn invoke_load_extension(&mut self, args: &[FunctionValue<'_>]) -> DbResult<()> {
+        self.sync_transaction();
+        self.with_released_btrees(|runtime| {
+            functions::func::load_extension_with(
+                args,
+                runtime.db.extension_loading_allowed(),
+                |file, entry| match runtime.scoped_extension.clone() {
+                    Some(invoke) => {
+                        let pending = runtime.begin_extension_load(file, entry)?;
+                        let completed = invoke(runtime, pending);
+                        runtime.finish_extension_load(completed)
+                    }
+                    None => runtime.db.load_extension(file, entry),
+                },
+            )
+        })
     }
 
     fn virtual_transaction(&mut self, effect: VirtualTransaction) -> DbResult<()> {

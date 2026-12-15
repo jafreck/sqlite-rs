@@ -1,19 +1,29 @@
 //! C connection ownership and connection-level entry points.
 
-use crate::library::{c_bytes, code, initialize_platform, log, misuse, sqlite3_errstr};
+use crate::library::{
+    alloc_string, c_bytes, c_utf16, code, initialize_platform, log, misuse, sqlite3_errstr,
+    terminated, CallbackArg,
+};
+use crate::mutex::CMutex;
 use crate::sqlite3::{
-    sqlite3, SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE,
-    SQLITE_FCNTL_MMAP_SIZE, SQLITE_FCNTL_RESERVE_BYTES, SQLITE_FCNTL_RESET_CACHE,
-    SQLITE_FCNTL_SIZE_LIMIT, SQLITE_OPEN_CREATE, SQLITE_OPEN_READWRITE,
+    sqlite3, sqlite3_mutex, SQLITE_FCNTL_CHUNK_SIZE, SQLITE_FCNTL_DATA_VERSION,
+    SQLITE_FCNTL_EXTERNAL_READER, SQLITE_FCNTL_GET_LOCKPROXYFILE, SQLITE_FCNTL_HAS_MOVED,
+    SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_MMAP_SIZE,
+    SQLITE_FCNTL_PERSIST_WAL, SQLITE_FCNTL_POWERSAFE_OVERWRITE, SQLITE_FCNTL_PRAGMA,
+    SQLITE_FCNTL_RESERVE_BYTES, SQLITE_FCNTL_RESET_CACHE, SQLITE_FCNTL_SET_LOCKPROXYFILE,
+    SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_SIZE_LIMIT, SQLITE_FCNTL_TEMPFILENAME, SQLITE_FCNTL_VFSNAME,
+    SQLITE_OPEN_CREATE, SQLITE_OPEN_READWRITE,
 };
 use core::mutex::{MutexGuard as AdmissionGuard, MutexHandle};
-use core::sqliteint::{InterruptFlag, ResultCode};
+use core::sqliteint::{DbResult, InterruptFlag, ResultCode};
 use engine::main::part_01 as main;
 use engine::main::part_02::{self, FileControlRequest};
-use engine::{ConnectionRuntime, RuntimeOpenOutcome};
+use engine::{ConnectionRuntime, PragmaFileControl, RuntimeOpening, RuntimeOpenOutcome};
 use std::cell::{Cell, RefCell, RefMut};
-use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::ffi::{c_char, c_int, c_uint, c_void, OsStr};
 use std::ops::{Deref, DerefMut};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,7 +34,8 @@ pub(super) struct Handle {
     opening: AtomicBool,
     pub(super) hooks: Mutex<crate::hooks::HookArgs>,
     error_message: Mutex<Vec<u8>>,
-    admission: Option<MutexHandle>,
+    lock_proxy_path: Mutex<Vec<u8>>,
+    admission: Option<CMutex>,
     interrupt: Arc<InterruptFlag>,
     changes: main::ChangeCount,
 }
@@ -101,7 +112,10 @@ impl Handle {
             opening: AtomicBool::new(opening),
             hooks: Mutex::default(),
             error_message: Mutex::default(),
-            admission: main::sqlite3_db_mutex(runtime.connection()).cloned(),
+            lock_proxy_path: Mutex::default(),
+            admission: main::sqlite3_db_mutex(runtime.connection())
+                .cloned()
+                .map(CMutex::borrowed),
             interrupt: Arc::clone(&runtime.connection().interrupt),
             changes: runtime.connection().changes.clone(),
         }
@@ -113,7 +127,7 @@ impl Handle {
     }
 
     pub(super) fn admit(&self) -> Option<AdmissionGuard<'_>> {
-        self.admission.as_ref().map(MutexHandle::lock)
+        self.admission.as_ref().map(CMutex::lock).map(MutexHandle::lock)
     }
 
     pub(super) fn lock(&self) -> LockedState<'_> {
@@ -145,37 +159,49 @@ impl Handle {
             Arc::from_raw(ptr)
         }
     }
+
+    fn lock_proxy_path(&self, path: Option<&Path>) -> DbResult<*const c_char> {
+        let Some(path) = path else {
+            return Ok(ptr::null());
+        };
+        let mut buffer = self.lock_proxy_path.lock().expect("lock proxy path");
+        let path = path.as_os_str().as_bytes();
+        if buffer.strip_suffix(&[0]) != Some(path) {
+            *buffer = terminated(path)?;
+        }
+        Ok(buffer.as_ptr().cast())
+    }
 }
 
-fn opened(filename: Option<&[u8]>, flags: u32, vfs: Option<&[u8]>) -> (c_int, *mut sqlite3) {
+fn opened(begin: impl FnOnce() -> RuntimeOpening) -> (c_int, *mut sqlite3) {
     if let Err(error) = initialize_platform() {
         log(error.code, error.message_bytes());
         return (error.code.0, ptr::null_mut());
     }
-    let outcome = if crate::extensions::has_auto_extensions() {
-        let mut opening = ConnectionRuntime::begin_open_v2(filename, flags, vfs, None);
-        if let Some(runtime) = opening.connection_mut() {
-            let handle = Arc::new(Handle::new(runtime, true));
-            let db = Arc::into_raw(Arc::clone(&handle)).cast_mut().cast();
-            let _admission = handle.admit();
-            let result = unsafe {
-                with_callback_runtime(db, runtime, || crate::extensions::run_auto_extensions(db))
-            };
-            let RuntimeOpenOutcome { code, connection } = opening.complete(result);
-            if let Some(runtime) = connection {
-                *handle.runtime.lock().expect("C connection state") = Some(runtime);
-                handle.opening.store(false, Ordering::Release);
-                return (code.0, db);
-            }
-            // Close cannot consume the raw owner until the open is complete.
-            drop(unsafe { Arc::from_raw(db.cast::<Handle>()) });
-            return (code.0, ptr::null_mut());
+    let mut opening = begin();
+    if let Some(runtime) = opening.connection_mut() {
+        let handle = Arc::new(Handle::new(runtime, true));
+        let db = Arc::into_raw(Arc::clone(&handle)).cast_mut().cast::<sqlite3>();
+        let address = CallbackArg(db.cast());
+        runtime.set_scoped_function_invoker(move |runtime, call| unsafe {
+            with_callback_runtime(address.get().cast(), runtime, call)
+        });
+        crate::extensions::set_sql_extension_invoker(db, runtime);
+        let _admission = handle.admit();
+        let result = unsafe {
+            with_callback_runtime(db, runtime, || crate::extensions::run_auto_extensions(db))
+        };
+        let RuntimeOpenOutcome { code, connection } = opening.complete(result);
+        if let Some(runtime) = connection {
+            *handle.runtime.lock().expect("C connection state") = Some(runtime);
+            handle.opening.store(false, Ordering::Release);
+            return (code.0, db);
         }
-        opening.complete(Ok(()))
-    } else {
-        ConnectionRuntime::open_v2(filename, flags, vfs)
-    };
-    let RuntimeOpenOutcome { code, connection } = outcome;
+        // Close cannot consume the raw owner until the open is complete.
+        drop(unsafe { Arc::from_raw(db.cast::<Handle>()) });
+        return (code.0, ptr::null_mut());
+    }
+    let RuntimeOpenOutcome { code, connection } = opening.complete(Ok(()));
     let db = connection.map_or(ptr::null_mut(), |runtime| {
         let mut handle = Handle::new(&runtime, false);
         *handle.runtime.get_mut().expect("C connection state") = Some(runtime);
@@ -189,11 +215,14 @@ pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, db: *mut *mut sql
     if db.is_null() {
         return misuse("open requires a connection output pointer");
     }
-    let (rc, handle) = opened(
-        unsafe { c_bytes(filename) },
-        (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) as u32,
-        None,
-    );
+    let (rc, handle) = opened(|| {
+        ConnectionRuntime::begin_open_v2(
+            unsafe { c_bytes(filename) },
+            (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) as u32,
+            None,
+            None,
+        )
+    });
     unsafe { db.write(handle) };
     rc
 }
@@ -208,7 +237,24 @@ pub unsafe extern "C" fn sqlite3_open_v2(
     if db.is_null() {
         return misuse("open requires a connection output pointer");
     }
-    let (rc, handle) = opened(unsafe { c_bytes(filename) }, flags as u32, unsafe { c_bytes(vfs) });
+    let (rc, handle) = opened(|| {
+        ConnectionRuntime::begin_open_v2(
+            unsafe { c_bytes(filename) },
+            flags as u32,
+            unsafe { c_bytes(vfs) },
+            None,
+        )
+    });
+    unsafe { db.write(handle) };
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_open16(filename: *const c_void, db: *mut *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return misuse("open16 requires a connection output pointer");
+    }
+    let (rc, handle) = opened(|| ConnectionRuntime::begin_open16(unsafe { c_utf16(filename) }, None));
     unsafe { db.write(handle) };
     rc
 }
@@ -320,6 +366,21 @@ counter_api!(sqlite3_total_changes64, i64);
 counter_api!(sqlite3_last_insert_rowid, i64);
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        return misuse("get_autocommit requires a connection");
+    };
+    c_int::from(handle.lock().runtime.connection().auto_commit)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_mutex(db: *mut sqlite3) -> *mut sqlite3_mutex {
+    unsafe { Handle::get(db) }
+        .and_then(|handle| handle.admission.as_ref())
+        .map_or(ptr::null_mut(), |mutex| ptr::from_ref(mutex).cast_mut().cast())
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, limit: c_int, value: c_int) -> c_int {
     let Some(handle) = (unsafe { Handle::get(db) }) else {
         misuse("limit requires a connection");
@@ -366,45 +427,152 @@ pub unsafe extern "C" fn sqlite3_file_control(
     let mut state = db.lock();
     let connection = state.runtime.connection_mut();
     let schema = unsafe { c_bytes(schema) };
+    if part_02::db_name_to_btree(connection, schema).is_none() {
+        return ResultCode::ERROR.0;
+    }
     if matches!(
         op,
-        SQLITE_FCNTL_LOCKSTATE
+        SQLITE_FCNTL_CHUNK_SIZE
+            | SQLITE_FCNTL_EXTERNAL_READER
+            | SQLITE_FCNTL_GET_LOCKPROXYFILE
+            | SQLITE_FCNTL_HAS_MOVED
+            | SQLITE_FCNTL_LOCKSTATE
             | SQLITE_FCNTL_LAST_ERRNO
             | SQLITE_FCNTL_MMAP_SIZE
+            | SQLITE_FCNTL_PERSIST_WAL
+            | SQLITE_FCNTL_POWERSAFE_OVERWRITE
+            | SQLITE_FCNTL_PRAGMA
             | SQLITE_FCNTL_DATA_VERSION
+            | SQLITE_FCNTL_SIZE_HINT
             | SQLITE_FCNTL_SIZE_LIMIT
             | SQLITE_FCNTL_RESERVE_BYTES
+            | SQLITE_FCNTL_TEMPFILENAME
+            | SQLITE_FCNTL_VFSNAME
     ) && arg.is_null()
     {
         return misuse("file_control requires an argument for this operation");
     }
     let mut lock = LockLevel::None;
     let mut version = 0;
-    let mut errno = 0;
+    let mut output_int = 0;
+    let mut name = Vec::<u8>::new();
+    let mut path = None;
+    let mut ignored = ();
     let request = match op {
         SQLITE_FCNTL_LOCKSTATE => FileControlRequest::Vfs(FileControl::LockState(&mut lock)),
-        SQLITE_FCNTL_LAST_ERRNO => FileControlRequest::Vfs(FileControl::LastErrno(&mut errno)),
+        SQLITE_FCNTL_LAST_ERRNO => FileControlRequest::Vfs(FileControl::LastErrno(&mut output_int)),
         SQLITE_FCNTL_MMAP_SIZE => {
             FileControlRequest::Vfs(FileControl::MmapSize(unsafe { &mut *arg.cast::<i64>() }))
         }
         SQLITE_FCNTL_DATA_VERSION => FileControlRequest::DataVersion(&mut version),
-        SQLITE_FCNTL_SIZE_LIMIT => FileControlRequest::Vfs(FileControl::Custom {
+        SQLITE_FCNTL_SIZE_HINT | SQLITE_FCNTL_SIZE_LIMIT => {
+            FileControlRequest::Vfs(FileControl::Custom {
+                opcode: op,
+                argument: unsafe { &mut *arg.cast::<i64>() },
+            })
+        }
+        SQLITE_FCNTL_CHUNK_SIZE
+        | SQLITE_FCNTL_PERSIST_WAL
+        | SQLITE_FCNTL_POWERSAFE_OVERWRITE => FileControlRequest::Vfs(FileControl::Custom {
             opcode: op,
-            argument: unsafe { &mut *arg.cast::<i64>() },
+            argument: unsafe { &mut *arg.cast::<c_int>() },
         }),
+        SQLITE_FCNTL_EXTERNAL_READER | SQLITE_FCNTL_HAS_MOVED => {
+            FileControlRequest::Vfs(FileControl::Custom {
+                opcode: op,
+                argument: &mut output_int,
+            })
+        }
+        SQLITE_FCNTL_VFSNAME => FileControlRequest::Vfs(FileControl::Custom {
+            opcode: op,
+            argument: &mut name,
+        }),
+        SQLITE_FCNTL_TEMPFILENAME => FileControlRequest::Vfs(FileControl::Custom {
+            opcode: op,
+            argument: &mut path,
+        }),
+        SQLITE_FCNTL_GET_LOCKPROXYFILE => {
+            FileControlRequest::Vfs(FileControl::GetLockProxyFile(&mut path))
+        }
+        SQLITE_FCNTL_SET_LOCKPROXYFILE => {
+            let path = unsafe { c_bytes(arg.cast()) }.map(|bytes| Path::new(OsStr::from_bytes(bytes)));
+            FileControlRequest::Vfs(FileControl::SetLockProxyFile(path))
+        }
+        SQLITE_FCNTL_PRAGMA => {
+            let args = arg.cast::<*const c_char>();
+            let Some(name) = (unsafe { c_bytes(args.add(1).read()) }) else {
+                return misuse("file_control PRAGMA requires a name");
+            };
+            let copy = |bytes: &[u8]| {
+                let mut value = Vec::new();
+                value.try_reserve_exact(bytes.len())?;
+                value.extend_from_slice(bytes);
+                Ok::<_, std::collections::TryReserveError>(value.into_boxed_slice())
+            };
+            let Ok((name, argument)) = copy(name).and_then(|name| {
+                let argument = unsafe { c_bytes(args.add(2).read()) }.map(copy).transpose()?;
+                Ok((name, argument))
+            }) else {
+                return ResultCode::NOMEM.0;
+            };
+            let mut pragma = PragmaFileControl {
+                name,
+                argument,
+                result: None,
+            };
+            let result = part_02::sqlite3_file_control(
+                connection,
+                schema,
+                FileControlRequest::Vfs(FileControl::Custom {
+                    opcode: op,
+                    argument: &mut pragma,
+                }),
+            );
+            if let Some(text) = pragma.result {
+                let output = alloc_string(&text);
+                unsafe { arg.cast::<*mut c_char>().write(output) };
+                if output.is_null() {
+                    return ResultCode::NOMEM.0;
+                }
+            }
+            return code(result);
+        }
         SQLITE_FCNTL_RESERVE_BYTES => {
             FileControlRequest::ReserveBytes(unsafe { &mut *arg.cast::<c_int>() })
         }
         SQLITE_FCNTL_RESET_CACHE => FileControlRequest::ResetCache,
-        _ => return ResultCode::NOTFOUND.0,
+        vfs::os::SQLITE_FCNTL_DB_UNCHANGED => FileControlRequest::Vfs(FileControl::DbUnchanged),
+        _ => FileControlRequest::Vfs(FileControl::Custom {
+            opcode: op,
+            argument: &mut ignored,
+        }),
     };
     let result = part_02::sqlite3_file_control(connection, schema, request);
     if result.is_ok() {
         unsafe {
             match op {
                 SQLITE_FCNTL_LOCKSTATE => arg.cast::<c_int>().write(lock as c_int),
-                SQLITE_FCNTL_LAST_ERRNO => arg.cast::<c_int>().write(errno),
+                SQLITE_FCNTL_LAST_ERRNO | SQLITE_FCNTL_EXTERNAL_READER | SQLITE_FCNTL_HAS_MOVED => {
+                    arg.cast::<c_int>().write(output_int);
+                }
                 SQLITE_FCNTL_DATA_VERSION => arg.cast::<c_uint>().write(version),
+                SQLITE_FCNTL_GET_LOCKPROXYFILE => {
+                    let output = match db.lock_proxy_path(path.as_deref()) {
+                        Ok(output) => output,
+                        Err(error) => return error.code.0,
+                    };
+                    arg.cast::<*const c_char>().write(output);
+                }
+                SQLITE_FCNTL_VFSNAME | SQLITE_FCNTL_TEMPFILENAME => {
+                    let bytes = path
+                        .as_deref()
+                        .map_or(name.as_slice(), |p| p.as_os_str().as_bytes());
+                    let output = alloc_string(bytes);
+                    arg.cast::<*mut c_char>().write(output);
+                    if output.is_null() {
+                        return ResultCode::NOMEM.0;
+                    }
+                }
                 _ => {}
             }
         }

@@ -1,4 +1,4 @@
-use crate::connection::{with_callback_runtime, Handle};
+use crate::connection::Handle;
 use crate::library::{c_bytes, log, misuse, sqlite3_free, sqlite3_malloc64, CallbackArg};
 use crate::sqlite3::{
     sqlite3, sqlite3_context, sqlite3_destructor_type, sqlite3_value, Destructor, DestructorCallback,
@@ -6,8 +6,9 @@ use crate::sqlite3::{
     SQLITE_UTF8_ZT,
 };
 use core::sqliteint::{
-    DbError, DbResult, Encoding, FuncDestructor, FunctionContext, MutableFunctionContext,
-    MutableFunctionStep, ResultCode, Value, SQLITE_FUNC_ADAPTER_SCOPED, SQLITE_UTF16NATIVE,
+    DbError, DbResult, Encoding, FuncDestructor, FunctionContext, FunctionFinal, FunctionStep,
+    MutableFunctionContext, MutableFunctionStep, ResultCode, Value, WindowCallbacks,
+    SQLITE_FUNC_ADAPTER_SCOPED, SQLITE_UTF16NATIVE,
 };
 use core::vdbemem::Mem;
 use engine::main::part_01::{self as main, FunctionCallbacks};
@@ -30,8 +31,8 @@ unsafe fn context<'a>(ctx: *mut sqlite3_context) -> &'a mut Context<'a> {
 fn function_step(
     callback: unsafe extern "C" fn(*mut sqlite3_context, c_int, *mut *mut sqlite3_value),
     arg: CallbackArg,
-) -> MutableFunctionStep {
-    Arc::new(move |ctx: &mut dyn MutableFunctionContext<'_>| {
+) -> FunctionStep {
+    let step: MutableFunctionStep = Arc::new(move |ctx: &mut dyn MutableFunctionContext<'_>| {
         let count = ctx.arguments().len();
         let mut argv = Vec::new();
         if argv.try_reserve_exact(count).is_err() {
@@ -52,6 +53,17 @@ fn function_step(
                 argv.as_mut_ptr(),
             );
         }
+    });
+    Arc::new(move |ctx, _| ctx.request_mutable_step(&step))
+}
+
+fn function_final(
+    callback: unsafe extern "C" fn(*mut sqlite3_context),
+    arg: CallbackArg,
+) -> FunctionFinal {
+    Arc::new(move |native| {
+        let mut context = Context { native, arg };
+        unsafe { callback(ptr::from_mut(&mut context).cast()) };
     })
 }
 
@@ -88,38 +100,79 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
         return misuse("create_function requires a connection and name");
     };
     let callbacks = match (scalar, step, finalize) {
-        (Some(scalar), None, None) => FunctionCallbacks::ScalarMut(function_step(scalar, arg)),
-        (None, Some(step), Some(finalize)) => FunctionCallbacks::AggregateMut {
+        (Some(scalar), None, None) => FunctionCallbacks::Scalar(function_step(scalar, arg)),
+        (None, Some(step), Some(finalize)) => FunctionCallbacks::Aggregate {
             step: function_step(step, arg),
-            finalize: Arc::new(move |native| {
-                let mut context = Context { native, arg };
-                unsafe { finalize(ptr::from_mut(&mut context).cast()) };
-            }),
+            finalize: function_final(finalize, arg),
         },
         (None, None, None) => FunctionCallbacks::Remove,
         _ => return misuse("invalid scalar or aggregate callback combination"),
     };
     let mut state = handle.lock();
-    let scoped = if scalar.is_some() {
+    let scoped = if scalar.is_some() || step.is_some() {
         SQLITE_FUNC_ADAPTER_SCOPED
     } else {
         0
     };
-    let rc = main::sqlite3_create_function_v2(
+    main::sqlite3_create_function_v2(
         state.runtime.connection_mut(),
         name,
         argc,
         (encoding as u32 & !SQLITE_FUNC_ADAPTER_SCOPED) | scoped,
         callbacks,
         destructor,
-    );
-    if rc == ResultCode::OK && scoped != 0 {
-        let db = CallbackArg(db.cast());
-        state.runtime.set_scoped_scalar_invoker(move |runtime, call| unsafe {
-            with_callback_runtime(db.get().cast(), runtime, call)
-        });
-    }
-    rc.0
+    )
+    .0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_create_window_function(
+    db: *mut sqlite3,
+    name: *const c_char,
+    argc: c_int,
+    encoding: c_int,
+    arg: *mut c_void,
+    step: SqlFunction,
+    finalize: SqlFinal,
+    value: SqlFinal,
+    inverse: SqlFunction,
+    destroy: Option<DestructorCallback>,
+) -> c_int {
+    let arg = CallbackArg(arg);
+    let destructor =
+        destroy.map(|destroy| FuncDestructor::new(move || unsafe { destroy(arg.get()) }));
+    let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
+        return misuse("create_window_function requires a connection and name");
+    };
+    let callbacks = match (step, finalize, value, inverse) {
+        (Some(step), Some(finalize), Some(value), Some(inverse)) => Some((
+            function_step(step, arg),
+            function_final(finalize, arg),
+            Some(WindowCallbacks {
+                value: function_final(value, arg),
+                inverse: function_step(inverse, arg),
+            }),
+        )),
+        (Some(step), Some(finalize), None, None) => {
+            Some((function_step(step, arg), function_final(finalize, arg), None))
+        }
+        (None, None, None, None) => None,
+        _ => return misuse("invalid window callback combination"),
+    };
+    let scoped = if callbacks.is_some() {
+        SQLITE_FUNC_ADAPTER_SCOPED
+    } else {
+        0
+    };
+    main::sqlite3_create_window_function(
+        handle.lock().runtime.connection_mut(),
+        name,
+        argc,
+        (encoding as u32 & !SQLITE_FUNC_ADAPTER_SCOPED) | scoped,
+        callbacks,
+        destructor,
+    )
+    .0
 }
 
 #[unsafe(no_mangle)]

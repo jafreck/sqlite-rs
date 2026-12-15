@@ -6,7 +6,8 @@ use std::sync::Arc;
 use core::sqliteint::{
     ArgumentAuxDataStore, CheckpointMode, ConflictAction, CursorId, DbError, DbResult, Encoding,
     FuncDef, FunctionImplementation, NameFlags, Pc, Register, ResultCode, Value, VirtualTableId,
-    OPFLAG_NOCHNG, SQLITE_FUNC_INTERNAL, SQLITE_FUNC_NEEDCOLL, SQLITE_MAX_DB,
+    OPFLAG_NOCHNG, SQLITE_FUNC_ADAPTER_SCOPED, SQLITE_FUNC_BUILTIN, SQLITE_FUNC_INTERNAL,
+    SQLITE_FUNC_NEEDCOLL, SQLITE_MAX_DB,
 };
 use core::util::get_varint32;
 use core::vdbemem::{DeterminismRequirement, FunctionHost, Mem, ScalarInvocation, ValueRef};
@@ -78,7 +79,7 @@ pub(crate) fn run(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> 
     use Opcode::*;
     match op.opcode {
         AggInverse | AggStep | AggStep1 => aggregate_step(vm, op, host),
-        AggValue | AggFinal => aggregate_result(vm, op, host.register_encoding()),
+        AggValue | AggFinal => aggregate_result(vm, op, host),
         Checkpoint => checkpoint(vm, op, host),
         JournalMode => journal_mode(vm, op, host),
         Vacuum => {
@@ -253,15 +254,24 @@ fn function_collation<'a>(
 fn scalar(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> DbResult<Flow> {
     let (function, argc) = op.scalar_call()?;
     let mask = op.p1.as_i32()? as u32;
-    if function.flags & SQLITE_FUNC_INTERNAL != 0
-        && matches!(function.implementation, FunctionImplementation::Scalar(_))
+    let builtin_load =
+        function.flags & SQLITE_FUNC_BUILTIN != 0 && function.name.as_ref() == b"load_extension";
+    if builtin_load
+        || (function.flags & SQLITE_FUNC_INTERNAL != 0
+            && matches!(function.implementation, FunctionImplementation::Scalar(_)))
     {
         let handled = vm.with_function_frame(|frame, _, _, _| -> DbResult<bool> {
             let (output, args) = callback_registers(frame.registers, op, argc as usize)?;
             let mut views = Vec::new();
             views.try_reserve_exact(args.len())?;
             views.extend(args.iter().map(Mem::callback_value));
-            let Some(value) = host.invoke_internal_scalar(function, &views)? else {
+            let value = if builtin_load {
+                host.invoke_load_extension(&views)?;
+                Some(Value::Null)
+            } else {
+                host.invoke_internal_scalar(function, &views)?
+            };
+            let Some(value) = value else {
                 return Ok(false);
             };
             output.call_scoped_callback(
@@ -282,8 +292,8 @@ fn scalar(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> DbResult
         }
     }
 
-    if function.flags & core::sqliteint::SQLITE_FUNC_ADAPTER_SCOPED != 0 {
-        host.invoke_scoped_scalar(&mut || {
+    if function.flags & SQLITE_FUNC_ADAPTER_SCOPED != 0 {
+        host.invoke_scoped_function(&mut || {
             run_scalar(vm, op, function, argc, mask, (None, None, None))
         })?;
     } else {
@@ -400,29 +410,52 @@ fn aggregate_step(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> 
         specialized.p1 = Operand::Int(i32::from(inverse));
         vm.rewrite_active_instruction(specialized)?;
     }
-    let (collation, function_host, _) =
-        host.function_services(function_collation(vm, function)?)?;
-    let outcome = vm.with_function_frame(|frame, _, _, _| {
-        let (accumulator, args) = callback_registers(frame.registers, op, usize::from(op.p5))?;
-        Ok::<_, DbError>(accumulator.call_aggregate_step_mut(
-            callback,
-            args,
-            collation,
-            function_host,
-        ))
-    })?;
-    if outcome.skip_accumulator_load {
-        let skip = preceding_coll_seq(vm)?.p1;
-        if skip.as_i32()? != 0 {
-            vm.register_mut(skip.as_register()?)?.set_int64(1);
+    let run = |vm: &mut VmState, collation, function_host| {
+        let outcome = vm.with_function_frame(|frame, _, _, _| {
+            let (accumulator, args) = callback_registers(frame.registers, op, usize::from(op.p5))?;
+            Ok::<_, DbError>(accumulator.call_aggregate_step_mut(
+                callback,
+                args,
+                collation,
+                function_host,
+            ))
+        })?;
+        if outcome.skip_accumulator_load {
+            let skip = preceding_coll_seq(vm)?.p1;
+            if skip.as_i32()? != 0 {
+                vm.register_mut(skip.as_register()?)?.set_int64(1);
+            }
         }
+        outcome.result
+    };
+    if function.flags & SQLITE_FUNC_ADAPTER_SCOPED != 0 {
+        host.invoke_scoped_function(&mut || run(vm, None, None))?;
+    } else {
+        let (collation, function_host, _) =
+            host.function_services(function_collation(vm, function)?)?;
+        run(vm, collation, function_host)?;
     }
-    outcome.result?;
     Ok(Flow::Next)
 }
 
-fn aggregate_result(vm: &mut VmState, op: &Instruction, encoding: Encoding) -> DbResult<Flow> {
+fn aggregate_result(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> DbResult<Flow> {
     let function = aggregate_function(&op.p4)?;
+    let encoding = host.register_encoding();
+    let mut run = || run_aggregate_result(vm, op, function, encoding);
+    if function.flags & SQLITE_FUNC_ADAPTER_SCOPED != 0 {
+        host.invoke_scoped_function(&mut run)?;
+    } else {
+        run()?;
+    }
+    Ok(Flow::Next)
+}
+
+fn run_aggregate_result(
+    vm: &mut VmState,
+    op: &Instruction,
+    function: &FuncDef,
+    encoding: Encoding,
+) -> DbResult<()> {
     if op.p3.as_i32()? == 0 {
         let accumulator = vm.register_mut(op.p1.as_register()?)?;
         accumulator.finalize(function)?;
@@ -439,7 +472,7 @@ fn aggregate_result(vm: &mut VmState, op: &Instruction, encoding: Encoding) -> D
             output.change_encoding(encoding)
         })?;
     }
-    Ok(Flow::Next)
+    Ok(())
 }
 
 fn two_registers<T>(registers: &mut [T], a: usize, b: usize) -> DbResult<(&mut T, &mut T)> {

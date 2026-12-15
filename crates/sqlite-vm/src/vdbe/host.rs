@@ -504,8 +504,12 @@ pub trait VmHost {
         Ok((collation, None, None))
     }
 
-    fn invoke_scoped_scalar(&mut self, _call: &mut dyn FnMut() -> DbResult<()>) -> DbResult<()> {
-        Err(missing("scoped scalar invocation"))
+    fn invoke_scoped_function(&mut self, _call: &mut dyn FnMut() -> DbResult<()>) -> DbResult<()> {
+        Err(missing("scoped function invocation"))
+    }
+
+    fn invoke_load_extension(&mut self, _args: &[FunctionValue<'_>]) -> DbResult<()> {
+        Err(missing("SQL extension loading"))
     }
 
     fn virtual_transaction(&mut self, _effect: VirtualTransaction) -> DbResult<()> {

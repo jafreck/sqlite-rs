@@ -326,10 +326,19 @@ impl Frame {
         self.uninstalled_virtual_cursor.is_some() || self.cursors.iter().any(Option::is_some)
     }
 
-    fn release_registers(&mut self) {
+    fn release_registers(&mut self, host: &mut (impl VmHost + ?Sized)) -> DbResult<()> {
         for register in &mut self.registers {
-            register.release();
-            register.set_null();
+            let scoped = register.has_scoped_aggregate_finalizer();
+            let mut release = || {
+                register.release();
+                register.set_null();
+                Ok(())
+            };
+            if scoped {
+                host.invoke_scoped_function(&mut release)?;
+            } else {
+                release()?;
+            }
         }
         // Releasing OP_Program's P3 registers queues frames in ascending
         // register order. The newest queued frame (including any nested
@@ -342,10 +351,12 @@ impl Frame {
                 .and_then(|op| op.p3.as_register().ok());
             (owner, *pc)
         });
-        while let Some((_, mut child)) = self.children.pop() {
-            child.release_registers();
+        while let Some((_, child)) = self.children.last_mut() {
+            child.release_registers(host)?;
             child.aux_data.clear();
+            self.children.pop();
         }
+        Ok(())
     }
 
     fn buffer_bytes(&self) -> usize {
@@ -1249,7 +1260,13 @@ impl VmState {
             }
             self.restored_root_counters = false;
         }
-        self.frame.release_registers();
+        if let Err(cleanup) = self.frame.release_registers(host) {
+            host.report_abort(site, &cleanup);
+            if error.is_none() {
+                *error = Some(cleanup.into());
+            }
+            return false;
+        }
         self.frame.aux_data.clear();
         true
     }

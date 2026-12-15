@@ -1,10 +1,11 @@
 use crate::connection::Handle;
-use crate::library::{alloc_string, c_bytes, misuse, terminated};
+use crate::library::{alloc_string, c_bytes, misuse, sqlite3_free, sqlite3_malloc64, terminated};
 use crate::sqlite3::{sqlite3, sqlite3_callback};
 use crate::statement::HandleStmt;
 use core::sqliteint::{DbError, DbResult, ResultCode, StatementId, StepOutcome};
 use engine::legacy::{sqlite3_exec_fallible, ExecHost, ExecValues};
 use engine::main::part_01::sqlite3_set_errmsg;
+use engine::table::{self, GetTableOutcome};
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
@@ -176,4 +177,103 @@ pub unsafe extern "C" fn sqlite3_exec(
         unsafe { error.write(message) };
     }
     failure.code.0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_get_table(
+    db: *mut sqlite3,
+    sql: *const c_char,
+    result: *mut *mut *mut c_char,
+    rows: *mut c_int,
+    columns: *mut c_int,
+    error: *mut *mut c_char,
+) -> c_int {
+    if result.is_null() {
+        return misuse("get_table requires a result pointer");
+    }
+    unsafe {
+        result.write(ptr::null_mut());
+        if !rows.is_null() {
+            rows.write(0);
+        }
+        if !columns.is_null() {
+            columns.write(0);
+        }
+        if !error.is_null() {
+            error.write(ptr::null_mut());
+        }
+    }
+    if db.is_null() {
+        return misuse("get_table requires a connection");
+    }
+    let db = unsafe { Handle::retain(db) };
+    let _admission = db.admit();
+    let mut exec = Exec { db: &db, column: Vec::new(), statement: None };
+    let table = match table::sqlite3_get_table(&mut exec, unsafe { c_bytes(sql) }) {
+        Ok(GetTableOutcome::Table(table)) => table,
+        outcome => {
+            let (rc, diagnostic) = match outcome {
+                Ok(GetTableOutcome::Aborted { diagnostic }) => (ResultCode::OK, diagnostic),
+                Err(error) => (error.code, error),
+                Ok(GetTableOutcome::Table(_)) => unreachable!(),
+            };
+            if !error.is_null() {
+                let message = alloc_string(diagnostic.message_bytes());
+                if message.is_null() {
+                    sqlite3_set_errmsg(db.lock().runtime.connection_mut(), ResultCode::NOMEM, None);
+                    return ResultCode::NOMEM.0;
+                }
+                unsafe { error.write(message) };
+            }
+            return rc.0;
+        }
+    };
+    let sizes = || {
+        let rows = c_int::try_from(table.rows).ok()?;
+        let columns = c_int::try_from(table.columns).ok()?;
+        let pointers = table.cells.len().checked_add(1)?
+            .checked_mul(size_of::<*mut c_char>())?;
+        let total = table.cells.iter().flatten().try_fold(pointers, |size, cell| {
+            size.checked_add(cell.len())?.checked_add(1)
+        })?;
+        Some((rows, columns, pointers, total))
+    };
+    let output = sizes().and_then(|(rows, columns, pointers, total)| {
+        let result = sqlite3_malloc64(total as u64).cast::<*mut c_char>();
+        (!result.is_null()).then_some((result, rows, columns, pointers))
+    });
+    let Some((output, row_count, column_count, pointers)) = output else {
+        sqlite3_set_errmsg(db.lock().runtime.connection_mut(), ResultCode::NOMEM, None);
+        return ResultCode::NOMEM.0;
+    };
+    unsafe {
+        let mut next = output.cast::<c_char>().add(pointers);
+        for (index, cell) in table.cells.iter().enumerate() {
+            let text = if let Some(bytes) = cell {
+                let text = next;
+                ptr::copy_nonoverlapping(bytes.as_ptr().cast(), text, bytes.len());
+                next = text.add(bytes.len());
+                next.write(0);
+                next = next.add(1);
+                text
+            } else {
+                ptr::null_mut()
+            };
+            output.add(index).write(text);
+        }
+        output.add(table.cells.len()).write(ptr::null_mut());
+        result.write(output);
+        if !rows.is_null() {
+            rows.write(row_count);
+        }
+        if !columns.is_null() {
+            columns.write(column_count);
+        }
+    }
+    ResultCode::OK.0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_free_table(result: *mut *mut c_char) {
+    unsafe { sqlite3_free(result.cast()) };
 }

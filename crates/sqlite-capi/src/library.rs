@@ -7,7 +7,7 @@ use core::sqliteint::{DbResult, ResultCode};
 use core::{status, util};
 use engine::main::{part_01 as main, part_02};
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void, CStr, OsStr};
+use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
@@ -59,6 +59,17 @@ pub(super) fn initialize_platform() -> DbResult<()> {
             fn fsync(fd: c_int) -> c_int;
         }
 
+        #[unsafe(no_mangle)]
+        pub extern "C" fn sqlite3_os_init() -> c_int {
+            code(initialize_platform().and_then(|()| vfs::os::sqlite3_os_init()))
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn sqlite3_os_end() -> c_int {
+            vfs::os::sqlite3_os_end();
+            ResultCode::OK.0
+        }
+
         fn sync(file: &File, full: bool) -> io::Result<()> {
             // Both Rust std sync methods use F_FULLFSYNC on Darwin.
             if full && file.sync_all().is_ok() {
@@ -88,6 +99,36 @@ pub(super) unsafe fn c_bytes<'a>(text: *const c_char) -> Option<&'a [u8]> {
     } else {
         Some(unsafe { CStr::from_ptr(text) }.to_bytes())
     }
+}
+
+pub(super) unsafe fn c_utf16<'a>(text: *const c_void) -> Option<&'a [u8]> {
+    if text.is_null() {
+        return None;
+    }
+    let mut units = 0;
+    let text = text.cast::<u16>();
+    while unsafe { text.add(units).read_unaligned() } != 0 {
+        units += 1;
+    }
+    Some(unsafe { std::slice::from_raw_parts(text.cast(), units * 2) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_compileoption_used(option: *const c_char) -> c_int {
+    c_int::from(unsafe { c_bytes(option) }.is_some_and(part_02::sqlite3_compileoption_used))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_compileoption_get(index: c_int) -> *const c_char {
+    static OPTIONS: LazyLock<Vec<CString>> = LazyLock::new(|| {
+        core::ctime::compile_options()
+            .iter()
+            .map(|&name| CString::new(name).expect("compile option has no NUL bytes"))
+            .collect()
+    });
+    usize::try_from(index).ok()
+        .and_then(|index| OPTIONS.get(index))
+        .map_or(ptr::null(), |option| option.as_ptr())
 }
 
 pub(super) fn terminated(bytes: &[u8]) -> DbResult<Vec<u8>> {

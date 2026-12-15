@@ -1,7 +1,7 @@
 //! C statement handles retain their native connection through finalization.
 
 use super::connection::Handle;
-use super::library::{c_bytes, code, misuse, terminated, CallbackArg};
+use super::library::{c_bytes, c_utf16, code, misuse, terminated, CallbackArg};
 use super::sqlite3::{
     sqlite3, sqlite3_destructor_type, sqlite3_stmt, Destructor, SQLITE_DONE, SQLITE_NULL,
     SQLITE_OK, SQLITE_ROW, SQLITE_UTF16, SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_UTF8,
@@ -146,6 +146,18 @@ unsafe fn prepare(
     stmt: *mut *mut sqlite3_stmt,
     tail: *mut *const c_char,
 ) -> c_int {
+    unsafe { prepare_encoded(db, sql.cast(), size, flags, stmt, tail.cast(), false) }
+}
+
+unsafe fn prepare_encoded(
+    db: *mut sqlite3,
+    sql: *const c_void,
+    size: c_int,
+    flags: Option<c_uint>,
+    stmt: *mut *mut sqlite3_stmt,
+    tail: *mut *const c_void,
+    utf16: bool,
+) -> c_int {
     if stmt.is_null() {
         return misuse("prepare requires a statement output pointer");
     }
@@ -155,15 +167,19 @@ unsafe fn prepare(
     };
     let bytes = if sql.is_null() {
         None
-    } else if size < 0 {
-        unsafe { c_bytes(sql) }
-    } else {
+    } else if size >= 0 {
         Some(unsafe { slice::from_raw_parts(sql.cast(), size as usize) })
+    } else if utf16 {
+        unsafe { c_utf16(sql) }
+    } else {
+        unsafe { c_bytes(sql.cast()) }
     };
     let mut state = handle.lock();
-    let result = match flags {
-        None => state.runtime.prepare(bytes, size),
-        Some(flags) => state.runtime.prepare_v3(bytes, size, flags),
+    let result = match (utf16, flags) {
+        (false, None) => state.runtime.prepare(bytes, size),
+        (false, Some(flags)) => state.runtime.prepare_v3(bytes, size, flags),
+        (true, None) => state.runtime.prepare16(bytes, size),
+        (true, Some(flags)) => state.runtime.prepare16_v3(bytes, size, flags),
     };
     let offset = match &result {
         Ok(prepared) => Some(prepared.tail),
@@ -172,7 +188,7 @@ unsafe fn prepare(
     if !tail.is_null() && !sql.is_null() {
         if let Some(offset) = offset {
             debug_assert!(bytes.is_some_and(|bytes| offset <= bytes.len()));
-            unsafe { tail.write(sql.add(offset)) };
+            unsafe { tail.write(sql.cast::<u8>().add(offset).cast()) };
         }
     }
     match result {
@@ -226,6 +242,40 @@ pub unsafe extern "C" fn sqlite3_prepare_v3(
     tail: *mut *const c_char,
 ) -> c_int {
     unsafe { prepare(db, sql, size, Some(flags), stmt, tail) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare16(
+    db: *mut sqlite3,
+    sql: *const c_void,
+    size: c_int,
+    stmt: *mut *mut sqlite3_stmt,
+    tail: *mut *const c_void,
+) -> c_int {
+    unsafe { prepare_encoded(db, sql, size, None, stmt, tail, true) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare16_v2(
+    db: *mut sqlite3,
+    sql: *const c_void,
+    size: c_int,
+    stmt: *mut *mut sqlite3_stmt,
+    tail: *mut *const c_void,
+) -> c_int {
+    unsafe { sqlite3_prepare16_v3(db, sql, size, 0, stmt, tail) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare16_v3(
+    db: *mut sqlite3,
+    sql: *const c_void,
+    size: c_int,
+    flags: c_uint,
+    stmt: *mut *mut sqlite3_stmt,
+    tail: *mut *const c_void,
+) -> c_int {
+    unsafe { prepare_encoded(db, sql, size, Some(flags), stmt, tail, true) }
 }
 
 #[unsafe(no_mangle)]

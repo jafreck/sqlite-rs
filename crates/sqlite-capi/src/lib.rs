@@ -11,6 +11,7 @@ mod functions;
 mod hooks;
 mod image;
 mod library;
+mod mutex;
 mod rtree;
 mod statement;
 mod variadic;

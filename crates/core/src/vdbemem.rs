@@ -2485,14 +2485,21 @@ struct Aggregate {
     state: Option<Box<dyn Any + Send>>,
     finalize: Option<FunctionFinal>,
     connection: ValueConnection,
+    scoped: bool,
 }
 
 impl Aggregate {
-    fn new(mem: &Mem<'_>, finalize: &FunctionFinal, state: Option<Box<dyn Any + Send>>) -> Self {
+    fn new(
+        mem: &Mem<'_>,
+        finalize: &FunctionFinal,
+        state: Option<Box<dyn Any + Send>>,
+        function: &FuncDef,
+    ) -> Self {
         Self {
             state,
             finalize: Some(finalize.clone()),
             connection: mem.connection.clone(),
+            scoped: function.flags & crate::sqliteint::SQLITE_FUNC_ADAPTER_SCOPED != 0,
         }
     }
 
@@ -2755,7 +2762,7 @@ impl Mem<'_> {
         };
         self.set_null();
         self.cell = Cell::Resource(CellResource::Aggregate(Aggregate::new(
-            self, finalize, None,
+            self, finalize, None, function,
         )));
         Ok(())
     }
@@ -2766,6 +2773,11 @@ impl Mem<'_> {
         } else {
             None
         }
+    }
+
+    pub fn has_scoped_aggregate_finalizer(&self) -> bool {
+        matches!(&self.cell, Cell::Resource(CellResource::Aggregate(aggregate))
+            if aggregate.scoped && aggregate.finalize.is_some())
     }
 
     /// Run xStep and expose its skip signal separately from any callback error.
@@ -2809,7 +2821,7 @@ impl Mem<'_> {
         if self.is_null() {
             self.set_null();
             self.cell = Cell::Resource(CellResource::Aggregate(Aggregate::new(
-                self, finalize, None,
+                self, finalize, None, function,
             )));
         }
         let Cell::Resource(CellResource::Aggregate(aggregate)) = &mut self.cell else {
@@ -2864,7 +2876,7 @@ impl Mem<'_> {
         let result = ctx.finish();
         if empty.is_some() {
             self.cell = Cell::Resource(CellResource::Aggregate(Aggregate::new(
-                self, finalize, empty,
+                self, finalize, empty, function,
             )));
         }
         result

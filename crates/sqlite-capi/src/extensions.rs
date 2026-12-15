@@ -1,12 +1,15 @@
 //! Foreign extension entry points. The engine owns authorization and library
 //! lifetime; only the C adapter converts symbols and supplies the thunk table.
 
-use crate::connection::Handle;
-use crate::library::{alloc_string, c_bytes, log, misuse, sqlite3_free, sqlite3_initialize};
+use crate::connection::{with_callback_runtime, Handle};
+use crate::library::{
+    alloc_string, c_bytes, log, misuse, sqlite3_free, sqlite3_initialize, CallbackArg,
+};
 use crate::sqlite3::{sqlite3, sqlite3_syscall_ptr, SQLITE_OK_LOAD_PERMANENTLY};
 use crate::sqlite3ext::{sqlite3_api_routines, sqlite3_loadext_entry, SQLITE3_APIS};
 use core::sqliteint::{DbError, DbResult, ResultCode};
-use engine::loadext::{ExtensionEntry, ExtensionLifetime};
+use engine::loadext::{ExtensionCompletion, ExtensionEntry, ExtensionLifetime, PendingExtension};
+use engine::ConnectionRuntime;
 use std::any::Any;
 use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -21,13 +24,6 @@ type Entry =
     unsafe extern "C" fn(*mut sqlite3, *mut *mut c_char, *const sqlite3_api_routines) -> c_int;
 
 static AUTO_EXTENSIONS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-
-pub(super) fn has_auto_extensions() -> bool {
-    !AUTO_EXTENSIONS
-        .lock()
-        .expect("auto extension registry")
-        .is_empty()
-}
 
 pub(super) fn run_auto_extensions(db: *mut sqlite3) -> DbResult<()> {
     for index in 0.. {
@@ -126,6 +122,25 @@ thread_local! {
     static LOADING_DB: Cell<*mut sqlite3> = const { Cell::new(ptr::null_mut()) };
 }
 
+fn initialize_extension(db: *mut sqlite3, pending: PendingExtension) -> ExtensionCompletion {
+    struct Restore(*mut sqlite3);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOADING_DB.set(self.0);
+        }
+    }
+    let _restore = Restore(LOADING_DB.replace(db));
+    pending.initialize()
+}
+
+pub(super) fn set_sql_extension_invoker(db: *mut sqlite3, runtime: &mut ConnectionRuntime) {
+    let db = CallbackArg(db.cast());
+    runtime.set_scoped_extension_invoker(move |runtime, pending| {
+        let db = db.get().cast();
+        unsafe { with_callback_runtime(db, runtime, || initialize_extension(db, pending)) }
+    });
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_load_extension(
     db: *mut sqlite3,
@@ -148,14 +163,7 @@ pub unsafe extern "C" fn sqlite3_load_extension(
         .runtime
         .begin_extension_load(file, unsafe { c_bytes(entry) });
     let result = pending.and_then(|pending| {
-        struct Restore(*mut sqlite3);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                LOADING_DB.set(self.0);
-            }
-        }
-        let _restore = Restore(LOADING_DB.replace(db));
-        let completed = pending.initialize();
+        let completed = initialize_extension(db, pending);
         handle.lock().runtime.finish_extension_load(completed)
     });
     match result {

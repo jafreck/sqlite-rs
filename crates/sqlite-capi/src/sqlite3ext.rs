@@ -14,7 +14,7 @@ use super::sqlite3::{
     sqlite3_value, sqlite3_vfs, DestructorCallback, SqlFinal, SqlFunction, VaList,
 };
 use crate::{
-    backup, blob, connection, exec, extensions, functions, hooks, image, library,
+    backup, blob, connection, exec, extensions, functions, hooks, image, library, mutex,
     sqlite3 as public_abi, statement, variadic,
 };
 use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void};
@@ -413,21 +413,26 @@ implemented_slots! {
         changes64 => sqlite3_changes64,
         close => sqlite3_close,
         close_v2 => sqlite3_close_v2,
+        db_mutex => sqlite3_db_mutex,
         errcode => sqlite3_errcode,
         errmsg => sqlite3_errmsg,
         error_offset => sqlite3_error_offset,
         extended_errcode => sqlite3_extended_errcode,
         file_control => sqlite3_file_control,
+        get_autocommit => sqlite3_get_autocommit,
         interruptx => sqlite3_interrupt,
         last_insert_rowid => sqlite3_last_insert_rowid,
         limit => sqlite3_limit,
         open => sqlite3_open,
+        open16 => sqlite3_open16,
         open_v2 => sqlite3_open_v2,
         total_changes => sqlite3_total_changes,
         total_changes64 => sqlite3_total_changes64,
     }
     exec {
         exec => sqlite3_exec,
+        free_table => sqlite3_free_table,
+        get_table => sqlite3_get_table,
     }
     extensions {
         auto_extension => sqlite3_auto_extension,
@@ -439,6 +444,7 @@ implemented_slots! {
         aggregate_context => sqlite3_aggregate_context,
         create_function => sqlite3_create_function,
         create_function_v2 => sqlite3_create_function_v2,
+        create_window_function => sqlite3_create_window_function,
         result_blob64 => sqlite3_result_blob64,
         result_double => sqlite3_result_double,
         result_error => sqlite3_result_error,
@@ -479,6 +485,8 @@ implemented_slots! {
     }
     library {
         complete => sqlite3_complete,
+        compileoption_get => sqlite3_compileoption_get,
+        compileoption_used => sqlite3_compileoption_used,
         errstr => sqlite3_errstr,
         free => sqlite3_free,
         hard_heap_limit64 => sqlite3_hard_heap_limit64,
@@ -495,6 +503,13 @@ implemented_slots! {
         status64 => sqlite3_status64,
         stricmp => sqlite3_stricmp,
         xthreadsafe => sqlite3_threadsafe,
+    }
+    mutex {
+        mutex_alloc => sqlite3_mutex_alloc,
+        mutex_enter => sqlite3_mutex_enter,
+        mutex_free => sqlite3_mutex_free,
+        mutex_leave => sqlite3_mutex_leave,
+        mutex_try => sqlite3_mutex_try,
     }
     statement {
         bind_blob => sqlite3_bind_blob,
@@ -522,6 +537,9 @@ implemented_slots! {
         db_handle => sqlite3_db_handle,
         finalize => sqlite3_finalize,
         prepare => sqlite3_prepare,
+        prepare16 => sqlite3_prepare16,
+        prepare16_v2 => sqlite3_prepare16_v2,
+        prepare16_v3 => sqlite3_prepare16_v3,
         prepare_v2 => sqlite3_prepare_v2,
         prepare_v3 => sqlite3_prepare_v3,
         reset => sqlite3_reset,

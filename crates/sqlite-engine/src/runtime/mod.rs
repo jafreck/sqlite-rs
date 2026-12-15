@@ -127,8 +127,13 @@ struct StatementSlot {
 }
 
 type ScopedProgress = Arc<dyn Fn(&mut ConnectionRuntime) -> bool + Send + Sync>;
-type ScopedScalar = Arc<
+type ScopedFunction = Arc<
     dyn Fn(&mut ConnectionRuntime, &mut dyn FnMut() -> DbResult<()>) -> DbResult<()> + Send + Sync,
+>;
+type ScopedExtension = Arc<
+    dyn Fn(&mut ConnectionRuntime, crate::loadext::PendingExtension) -> crate::loadext::ExtensionCompletion
+        + Send
+        + Sync,
 >;
 
 /// One connection and its native statement continuations. Keep the handle
@@ -144,7 +149,8 @@ pub struct ConnectionRuntime {
     execution_depth: u32,
     internal_sql_exec: bool,
     scoped_progress: Option<(NonZeroU32, ScopedProgress)>,
-    scoped_scalar: Option<ScopedScalar>,
+    scoped_function: Option<ScopedFunction>,
+    scoped_extension: Option<ScopedExtension>,
     prepare_admission_error: Option<DbError>,
     vtabs: RuntimeVtabs,
     sql_blobs: blob::SqlBlobs,
@@ -173,7 +179,8 @@ impl ConnectionRuntime {
                 execution_depth: 0,
                 internal_sql_exec: false,
                 scoped_progress: None,
-                scoped_scalar: None,
+                scoped_function: None,
+                scoped_extension: None,
                 prepare_admission_error: None,
                 vtabs: RuntimeVtabs::default(),
                 sql_blobs: blob::SqlBlobs::default(),
@@ -210,14 +217,24 @@ impl ConnectionRuntime {
             .map(|(interval, callback)| (interval, Arc::new(callback) as ScopedProgress));
     }
 
-    pub fn set_scoped_scalar_invoker(
+    pub fn set_scoped_function_invoker(
         &mut self,
         invoke: impl Fn(&mut Self, &mut dyn FnMut() -> DbResult<()>) -> DbResult<()>
             + Send
             + Sync
             + 'static,
     ) {
-        self.scoped_scalar = Some(Arc::new(invoke));
+        self.scoped_function = Some(Arc::new(invoke));
+    }
+
+    pub fn set_scoped_extension_invoker(
+        &mut self,
+        invoke: impl Fn(&mut Self, crate::loadext::PendingExtension) -> crate::loadext::ExtensionCompletion
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        self.scoped_extension = Some(Arc::new(invoke));
     }
 
     fn progress_interval(&self) -> Option<NonZeroU32> {

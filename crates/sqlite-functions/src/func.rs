@@ -489,9 +489,19 @@ fn random_blob(ctx: &mut Context<'_>, args: &Args<'_>) -> DbResult<()> {
 }
 
 fn load_extension(ctx: &mut Context<'_>, args: &Args<'_>) -> DbResult<()> {
+    load_extension_with(args, ctx.extension_loading_allowed(), |file, entry| {
+        ctx.load_extension(file, entry)
+    })
+}
+
+pub fn load_extension_with(
+    args: &[FunctionValue<'_>],
+    allowed: bool,
+    load: impl FnOnce(&[u8], Option<&[u8]>) -> DbResult<()>,
+) -> DbResult<()> {
     let mut file = args[0].copy_cell()?;
     let file = file.value_text(Encoding::Utf8)?;
-    if !ctx.extension_loading_allowed() {
+    if !allowed {
         return Err(sql_error("not authorized"));
     }
     let mut entry_cell = args.get(1).map(|arg| arg.copy_cell()).transpose()?;
@@ -500,7 +510,7 @@ fn load_extension(ctx: &mut Context<'_>, args: &Args<'_>) -> DbResult<()> {
         None => None,
     };
     if let Some(file) = file {
-        ctx.load_extension(c_bytes(file), entry)?;
+        load(c_bytes(file), entry)?;
     }
     Ok(())
 }

@@ -5,11 +5,13 @@
 #undef SQLITE_CORE
 
 #include <assert.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static void check_memory_api(void) {
     sqlite3_int64 current, highwater;
@@ -573,6 +575,153 @@ static int read_int(sqlite3 *db, const char *sql) {
     return result;
 }
 
+struct aggregate_probe {
+    sqlite3 *db;
+    int steps;
+    int finals;
+};
+
+static void nested_sum_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    struct aggregate_probe *probe = sqlite3_user_data(ctx);
+    ++probe->steps;
+    assert(argc == 1);
+    sqlite3_int64 *sum = sqlite3_aggregate_context(ctx, sizeof(*sum));
+    assert(sum != NULL);
+    *sum += sqlite3_value_int64(argv[0]) + read_int(probe->db, "SELECT 2");
+}
+
+static void nested_sum_final(sqlite3_context *ctx) {
+    struct aggregate_probe *probe = sqlite3_user_data(ctx);
+    ++probe->finals;
+    sqlite3_int64 *sum = sqlite3_aggregate_context(ctx, 0);
+    sqlite3_result_int64(ctx, (sum ? *sum : 0) + read_int(probe->db, "SELECT 4"));
+}
+
+static void check_reentrant_aggregate(void) {
+    struct aggregate_probe probe = {0};
+    assert(sqlite3_open(":memory:", &probe.db) == SQLITE_OK);
+    assert(sqlite3_create_function(probe.db, "nested_sum", 1, SQLITE_UTF8, &probe,
+                                   NULL, nested_sum_step, nested_sum_final) == SQLITE_OK);
+    assert(read_int(probe.db, "WITH t(n) AS (VALUES (7),(11)) SELECT nested_sum(n) FROM t") == 26);
+    assert(probe.steps == 2 && probe.finals == 1);
+    assert(sqlite3_exec(probe.db,
+        "WITH t(n) AS (VALUES(3),(-9223372036854775808)) SELECT nested_sum(abs(n)) FROM t",
+        NULL, NULL, NULL) == SQLITE_ERROR);
+    assert(probe.steps == 3 && probe.finals == 2);
+    assert(sqlite3_close(probe.db) == SQLITE_OK);
+}
+
+static void subtract_from_sum(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    assert(argc == 1);
+    sqlite3_int64 *sum = sqlite3_aggregate_context(ctx, 0);
+    assert(sum != NULL);
+    *sum -= sqlite3_value_int64(argv[0]);
+}
+
+static void check_additional_exports(void) {
+    const uint16_t name[] = {':','m','e','m','o','r','y',':',0};
+    const uint16_t sql[] = {'S','E','L','E','C','T',' ','4','2',';',' ','-', '-',0};
+    const void *tail = NULL;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    assert(sqlite3_open16(name, &db) == SQLITE_OK);
+    sqlite3_mutex *mutex = sqlite3_db_mutex(db);
+    assert(mutex != NULL);
+    assert(sqlite3_mutex_try(mutex) == SQLITE_OK);
+    assert(sqlite3_prepare16_v2(db, sql, -1, &stmt, &tail) == SQLITE_OK);
+    assert(tail == sql + 10);
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 42);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    sqlite3_mutex_leave(mutex);
+
+    assert(sqlite3_get_autocommit(db));
+    assert(sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK);
+    assert(!sqlite3_get_autocommit(db));
+    assert(sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_get_autocommit(db));
+
+    char **table = NULL;
+    int rows, cols;
+    assert(sqlite3_get_table(db, "SELECT 'x' AS a, NULL AS b UNION ALL SELECT '', 5",
+                             &table, &rows, &cols, NULL) == SQLITE_OK);
+    assert(rows == 2 && cols == 2);
+    assert(strcmp(table[0], "a") == 0 && strcmp(table[1], "b") == 0);
+    assert(strcmp(table[2], "x") == 0 && table[3] == NULL);
+    assert(strcmp(table[4], "") == 0 && strcmp(table[5], "5") == 0);
+    sqlite3_free_table(table);
+
+    assert(sqlite3_create_window_function(db, "moving_sum", 1, SQLITE_UTF8, NULL,
+               add_to_sum, finish_sum, finish_sum, subtract_from_sum, NULL) == SQLITE_OK);
+    assert(sqlite3_prepare_v2(db, "WITH t(n) AS (VALUES(3),(7),(11)) "
+           "SELECT moving_sum(n) OVER (ORDER BY n ROWS 1 PRECEDING) FROM t", -1, &stmt, NULL) == SQLITE_OK);
+    int expected[] = {3, 10, 18};
+    for (size_t i = 0; i < sizeof(expected) / sizeof(*expected); ++i) {
+        assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == expected[i]);
+    }
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    assert(sqlite3_compileoption_used("SQLITE_ENABLE_FTS5"));
+    assert(!sqlite3_compileoption_used("SQLITE_ENABLE_NORMALIZE"));
+    assert(sqlite3_compileoption_get(-1) == NULL);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
+static void check_file_control(const char *prefix) {
+    sqlite3 *db = NULL;
+    char *filename = sqlite3_mprintf("%s-db", prefix);
+    assert(filename != NULL);
+    int fd = open(filename, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    assert(sqlite3_open(filename, &db) == SQLITE_OK);
+    int persist = -1;
+    assert(sqlite3_file_control(db, NULL, SQLITE_FCNTL_PERSIST_WAL, &persist) == SQLITE_OK);
+    assert(persist == 0);
+    persist = 1;
+    assert(sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist) == SQLITE_OK);
+    persist = -1;
+    assert(sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist) == SQLITE_OK);
+    assert(persist == 1);
+    assert(sqlite3_file_control(db, "missing", SQLITE_FCNTL_PERSIST_WAL, &persist) == SQLITE_ERROR);
+    assert(sqlite3_file_control(db, "missing", 9999, NULL) == SQLITE_ERROR);
+    assert(sqlite3_file_control(db, "main", 9999, NULL) == SQLITE_NOTFOUND);
+    char *vfs = NULL;
+    assert(sqlite3_file_control(db, "main", SQLITE_FCNTL_VFSNAME, &vfs) == SQLITE_OK);
+    assert(vfs != NULL && vfs[0] != '\0');
+    sqlite3_free(vfs);
+    assert(sqlite3_close(db) == SQLITE_OK);
+    assert(remove(filename) == 0);
+    sqlite3_free(filename);
+}
+
+static void check_sql_extension(const char *path) {
+    sqlite3 *db = NULL;
+    char *error = NULL;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    char *sql = sqlite3_mprintf("SELECT load_extension(%Q)", path);
+    assert(sql != NULL);
+    assert(sqlite3_exec(db, sql, NULL, NULL, &error) == SQLITE_ERROR);
+    assert(error != NULL && strcmp(error, "not authorized") == 0);
+    sqlite3_free(error);
+    int enabled = 0;
+    assert(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, &enabled) == SQLITE_OK);
+    assert(enabled == 1);
+    assert(sqlite3_exec(db, sql, NULL, NULL, &error) == SQLITE_ERROR);
+    assert(error != NULL && strcmp(error, "not authorized") == 0);
+    sqlite3_free(error);
+    assert(sqlite3_enable_load_extension(db, 1) == SQLITE_OK);
+    char *rejected = sqlite3_mprintf("SELECT load_extension(%Q, 'abi_reject')", path);
+    assert(rejected != NULL);
+    assert(sqlite3_exec(db, rejected, NULL, NULL, &error) == SQLITE_ERROR);
+    assert(error != NULL && strcmp(error, "error during initialization: extension rejected: 17") == 0);
+    sqlite3_free(error);
+    sqlite3_free(rejected);
+    assert(sqlite3_exec(db, sql, NULL, NULL, &error) == SQLITE_OK && error == NULL);
+    sqlite3_free(sql);
+    assert(read_int(db, "SELECT abi_add_one(41)") == 42);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
 static void check_extensions(const char *path) {
     sqlite3 *db = NULL;
     char *error = NULL;
@@ -711,6 +860,9 @@ int main(int argc, char **argv) {
         fputs("sqlite3_sourceid() did not match SQLITE_SOURCE_ID\n", stderr);
         return 1;
     }
+    int cache_header_size = 0;
+    assert(sqlite3_config(SQLITE_CONFIG_PCACHE_HDRSZ, &cache_header_size) == SQLITE_OK);
+    assert(cache_header_size > 0);
     assert(sqlite3_initialize() == SQLITE_OK);
     check_memory_api();
     check_statement_api();
@@ -725,7 +877,11 @@ int main(int argc, char **argv) {
     check_variadic_api();
     check_connection_hooks();
     check_blob_and_image();
+    check_reentrant_aggregate();
+    check_additional_exports();
+    check_file_control(argv[1]);
     check_extensions(argv[1]);
+    check_sql_extension(argv[1]);
     check_preupdate();
     check_rtree_queries();
     assert(sqlite3_temp_directory == NULL && sqlite3_data_directory == NULL);

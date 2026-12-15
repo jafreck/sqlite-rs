@@ -2,7 +2,9 @@
 //! argument dispatch and formatting use the normal Rust implementations.
 
 use crate::connection::Handle;
-use crate::library::{c_bytes, code, log, misuse, register_allocation, take_allocation};
+use crate::library::{
+    c_bytes, code, log, misuse, register_allocation, take_allocation, terminated, CallbackArg,
+};
 use crate::sqlite3::*;
 use core::malloc::{LookasideBacking, LookasideBuffer};
 use core::printf::{self, FormattedString, NativePrintfArguments};
@@ -13,7 +15,7 @@ use engine::main::{
 };
 use std::arch::naked_asm;
 use std::ffi::{c_char, c_int, c_void};
-use std::{ptr, slice};
+use std::{ptr, slice, sync::Arc};
 
 #[cfg(all(unix, target_arch = "x86_64"))]
 type RawVaList = SysvVaList;
@@ -227,6 +229,13 @@ export_variadic!(
     "rdx"
 );
 export_variadic!(
+    sqlite3_config(op: c_int) -> c_int,
+    config,
+    1,
+    "x1",
+    "rsi"
+);
+export_variadic!(
     sqlite3_test_control(op: c_int) -> c_int,
     test_control,
     1,
@@ -325,6 +334,71 @@ impl LookasideBacking for Lookaside {
             remaining: size,
         }))
     }
+}
+
+unsafe extern "C" fn config(op: c_int, list: *mut RawVaList) -> c_int {
+    use main::LibraryConfig;
+    type Log = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
+    let mut args = unsafe { Arguments::new(list) };
+    let request = unsafe {
+        match op {
+            SQLITE_CONFIG_SINGLETHREAD => LibraryConfig::SingleThread,
+            SQLITE_CONFIG_MULTITHREAD => LibraryConfig::MultiThread,
+            SQLITE_CONFIG_SERIALIZED => LibraryConfig::Serialized,
+            SQLITE_CONFIG_MEMSTATUS => LibraryConfig::MemStatus(args.next::<c_int>(false) != 0),
+            SQLITE_CONFIG_SMALL_MALLOC => LibraryConfig::SmallMalloc(args.next::<c_int>(false) != 0),
+            SQLITE_CONFIG_URI => LibraryConfig::Uri(args.next::<c_int>(false) != 0),
+            SQLITE_CONFIG_COVERING_INDEX_SCAN => {
+                LibraryConfig::CoveringIndexScan(args.next::<c_int>(false) != 0)
+            }
+            SQLITE_CONFIG_LOOKASIDE => LibraryConfig::Lookaside(args.next(false), args.next(false)),
+            SQLITE_CONFIG_MMAP_SIZE => LibraryConfig::MmapSize(args.next(false), args.next(false)),
+            SQLITE_CONFIG_PMASZ => LibraryConfig::PmaSize(args.next(false)),
+            SQLITE_CONFIG_STMTJRNL_SPILL => LibraryConfig::StatementJournalSpill(args.next(false)),
+            SQLITE_CONFIG_MEMDB_MAXSIZE => LibraryConfig::MemdbMaxSize(args.next(false)),
+            SQLITE_CONFIG_PCACHE => LibraryConfig::LegacyPageCache,
+            SQLITE_CONFIG_GETPCACHE => LibraryConfig::GetLegacyPageCache,
+            SQLITE_CONFIG_PCACHE_HDRSZ | SQLITE_CONFIG_ROWID_IN_VIEW => {
+                let out = args.next::<*mut c_int>(false);
+                if out.is_null() {
+                    return misuse("sqlite3_config requires an output pointer for this option");
+                }
+                let mut value = 0;
+                let request = if op == SQLITE_CONFIG_PCACHE_HDRSZ {
+                    LibraryConfig::PageCacheHeaderSize(&mut value)
+                } else {
+                    LibraryConfig::RowidInView(&mut value)
+                };
+                let result = main::sqlite3_config(request);
+                if result.is_ok() {
+                    out.write(value);
+                }
+                return code(result);
+            }
+            SQLITE_CONFIG_PAGECACHE => {
+                let buffer = args.next::<*mut c_void>(false);
+                let size = args.next(false);
+                let count = args.next(false);
+                if !buffer.is_null() {
+                    LibraryConfig::Unsupported
+                } else {
+                    LibraryConfig::PageCacheBuffer { buffer: None, size, count }
+                }
+            }
+            SQLITE_CONFIG_LOG => {
+                let callback = args.next::<Option<Log>>(false);
+                let arg = CallbackArg(args.next(false));
+                LibraryConfig::Log(callback.map(|callback| -> core::sqliteint::LogSink {
+                    Arc::new(move |code, message| match terminated(message) {
+                        Ok(bytes) => callback(arg.get(), code.0, bytes.as_ptr().cast()),
+                        Err(error) => callback(arg.get(), error.code.0, c"out of memory".as_ptr()),
+                    })
+                }))
+            }
+            _ => LibraryConfig::Unsupported,
+        }
+    };
+    code(main::sqlite3_config(request))
 }
 
 unsafe extern "C" fn db_config(db: *mut sqlite3, op: c_int, list: *mut RawVaList) -> c_int {
