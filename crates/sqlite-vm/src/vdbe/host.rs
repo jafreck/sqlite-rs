@@ -218,6 +218,15 @@ pub trait VmHost {
         None
     }
 
+    fn progress_interval(&mut self) -> Option<NonZeroU32> {
+        self.progress_hook().map(|(interval, _)| interval)
+    }
+
+    fn invoke_progress(&mut self) -> Option<(NonZeroU32, bool)> {
+        let (interval, callback) = self.progress_hook()?;
+        Some((interval, callback()))
+    }
+
     /// Enter the selected trees in storage lock order, invoke `run` once with
     /// a scoped host, and release admission before returning. Acquisition
     /// errors must be returned before invoking `run`.
@@ -493,6 +502,10 @@ pub trait VmHost {
             .map(|(name, encoding)| self.resolve_collation(name, encoding))
             .transpose()?;
         Ok((collation, None, None))
+    }
+
+    fn invoke_scoped_scalar(&mut self, _call: &mut dyn FnMut() -> DbResult<()>) -> DbResult<()> {
+        Err(missing("scoped scalar invocation"))
     }
 
     fn virtual_transaction(&mut self, _effect: VirtualTransaction) -> DbResult<()> {

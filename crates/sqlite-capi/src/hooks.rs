@@ -1,4 +1,4 @@
-use crate::connection::Handle;
+use crate::connection::{with_callback_runtime, Handle};
 use crate::library::{c_bytes, code, misuse, terminated, CallbackArg};
 use crate::sqlite3::{
     sqlite3, DestructorCallback, SQLITE_CHECKPOINT_PASSIVE, SQLITE_DELETE, SQLITE_INSERT,
@@ -64,14 +64,17 @@ pub unsafe extern "C" fn sqlite3_progress_handler(
     callback: Progress,
     arg: *mut c_void,
 ) {
-    let Some(db) = (unsafe { Handle::get(db) }) else {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
         misuse("progress_handler requires a connection");
         return;
     };
-    main::sqlite3_progress_handler(
-        db.lock().runtime.connection_mut(),
+    let db = CallbackArg(db.cast());
+    let arg = CallbackArg(arg);
+    handle.lock().runtime.set_scoped_progress_handler(
         instructions,
-        progress(callback, CallbackArg(arg)),
+        callback.map(|callback| move |runtime: &mut engine::ConnectionRuntime| unsafe {
+            with_callback_runtime(db.get().cast(), runtime, || callback(arg.get()) != 0)
+        }),
     );
 }
 
@@ -92,7 +95,7 @@ pub unsafe extern "C" fn sqlite3_commit_hook(
     let arg = CallbackArg(arg);
     let mut state = db.lock();
     main::sqlite3_commit_hook(state.runtime.connection_mut(), progress(callback, arg));
-    replace_arg(&mut state.hooks.commit, arg)
+    replace_arg(&mut db.hooks.lock().expect("C hook arguments").commit, arg)
 }
 
 #[unsafe(no_mangle)]
@@ -112,7 +115,7 @@ pub unsafe extern "C" fn sqlite3_rollback_hook(
         callback
             .map(|callback| Arc::new(move || unsafe { callback(arg.get()) }) as main::RollbackHook),
     );
-    replace_arg(&mut state.hooks.rollback, arg)
+    replace_arg(&mut db.hooks.lock().expect("C hook arguments").rollback, arg)
 }
 
 #[unsafe(no_mangle)]
@@ -156,7 +159,7 @@ pub unsafe extern "C" fn sqlite3_update_hook(
             }) as core::sqliteint::UpdateHook
         }),
     );
-    replace_arg(&mut state.hooks.update, arg)
+    replace_arg(&mut db.hooks.lock().expect("C hook arguments").update, arg)
 }
 
 fn with_sql_string(sql: &[u8], run: impl FnOnce(*const c_char)) {
@@ -186,7 +189,7 @@ pub unsafe extern "C" fn sqlite3_trace(
             }) as main::LegacyTraceHook
         }),
     );
-    replace_arg(&mut state.hooks.trace, arg)
+    replace_arg(&mut db.hooks.lock().expect("C hook arguments").trace, arg)
 }
 
 #[unsafe(no_mangle)]
@@ -239,7 +242,7 @@ pub unsafe extern "C" fn sqlite3_trace_v2(
             }) as TraceHook
         }),
     );
-    state.hooks.trace = Some(arg);
+    handle.hooks.lock().expect("C hook arguments").trace = Some(arg);
     ResultCode::OK.0
 }
 
@@ -273,8 +276,10 @@ pub unsafe extern "C" fn sqlite3_wal_hook(
         }),
     );
     let new_version = main::wal_hook_version(state.runtime.connection());
-    let old_arg = state
+    let old_arg = handle
         .hooks
+        .lock()
+        .expect("C hook arguments")
         .wal
         .replace((new_version, arg))
         .filter(|(prior, _)| *prior == version)
@@ -292,7 +297,7 @@ pub unsafe extern "C" fn sqlite3_wal_autocheckpoint(db: *mut sqlite3, frames: c_
     };
     let mut state = db.lock();
     main::sqlite3_wal_autocheckpoint(state.runtime.connection_mut(), frames);
-    state.hooks.wal = None;
+    db.hooks.lock().expect("C hook arguments").wal = None;
     ResultCode::OK.0
 }
 
@@ -359,7 +364,7 @@ pub unsafe extern "C" fn sqlite3_profile(
             }) as main::ProfileHook
         }),
     );
-    replace_arg(&mut state.hooks.profile, arg)
+    replace_arg(&mut db.hooks.lock().expect("C hook arguments").profile, arg)
 }
 
 #[unsafe(no_mangle)]
@@ -478,11 +483,165 @@ mod tests {
     use super::*;
     use crate::connection::{sqlite3_close, sqlite3_open};
     use crate::exec::sqlite3_exec;
-    use crate::sqlite3::SQLITE_CHECKPOINT_NOOP;
-    use crate::statement::{sqlite3_finalize, sqlite3_prepare_v2, sqlite3_reset, sqlite3_step};
+    use crate::functions::{
+        sqlite3_create_function, sqlite3_result_error, sqlite3_result_int64, sqlite3_user_data,
+    };
+    use crate::sqlite3::{sqlite3_context, sqlite3_value, SQLITE_CHECKPOINT_NOOP, SQLITE_UTF8};
+    use crate::statement::{
+        sqlite3_column_int64, sqlite3_finalize, sqlite3_prepare_v2, sqlite3_reset, sqlite3_step,
+    };
     use std::ffi::CString;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn progress_hook_can_unregister_and_query_the_running_connection() {
+        struct Hook {
+            db: *mut sqlite3,
+            nested_count: i64,
+        }
+
+        unsafe extern "C" fn query(arg: *mut c_void) -> c_int {
+            let hook = unsafe { &mut *arg.cast::<Hook>() };
+            let mut statement = ptr::null_mut();
+            unsafe {
+                sqlite3_progress_handler(hook.db, 0, None, ptr::null_mut());
+                if sqlite3_prepare_v2(
+                    hook.db,
+                    c"SELECT count(*) FROM t".as_ptr(),
+                    -1,
+                    &mut statement,
+                    ptr::null_mut(),
+                ) != ResultCode::OK.0
+                {
+                    return 1;
+                }
+                if sqlite3_step(statement) == ResultCode::ROW.0 {
+                    hook.nested_count = sqlite3_column_int64(statement, 0);
+                }
+                c_int::from(sqlite3_finalize(statement) != ResultCode::OK.0)
+            }
+        }
+
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || unsafe {
+            let mut db = ptr::null_mut();
+            let mut statement = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), ResultCode::OK.0);
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3)".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                ResultCode::OK.0,
+            );
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT sum(a) FROM t".as_ptr(),
+                    -1,
+                    &mut statement,
+                    ptr::null_mut(),
+                ),
+                ResultCode::OK.0,
+            );
+            let mut hook = Hook { db, nested_count: -1 };
+            sqlite3_progress_handler(db, 1, Some(query), ptr::from_mut(&mut hook).cast());
+            assert_eq!(sqlite3_step(statement), ResultCode::ROW.0);
+            assert_eq!(sqlite3_column_int64(statement, 0), 6);
+            assert_eq!(hook.nested_count, 3);
+            assert_eq!(sqlite3_step(statement), ResultCode::DONE.0);
+            assert_eq!(sqlite3_finalize(statement), ResultCode::OK.0);
+            assert_eq!(sqlite3_close(db), ResultCode::OK.0);
+            send.send(()).unwrap();
+        });
+        receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("progress hook did not finish");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn scalar_callback_can_run_nested_sql_on_the_same_connection() {
+        unsafe extern "C" fn sum(
+            ctx: *mut sqlite3_context,
+            _: c_int,
+            _: *mut *mut sqlite3_value,
+        ) {
+            unsafe {
+                let db = sqlite3_user_data(ctx).cast();
+                let mut statement = ptr::null_mut();
+                let rc = sqlite3_prepare_v2(
+                    db,
+                    c"SELECT sum(a) FROM t".as_ptr(),
+                    -1,
+                    &mut statement,
+                    ptr::null_mut(),
+                );
+                if rc == ResultCode::OK.0 && sqlite3_step(statement) == ResultCode::ROW.0 {
+                    sqlite3_result_int64(ctx, sqlite3_column_int64(statement, 0));
+                } else {
+                    sqlite3_result_error(ctx, c"nested query failed".as_ptr(), -1);
+                }
+                sqlite3_finalize(statement);
+            }
+        }
+
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || unsafe {
+            let mut db = ptr::null_mut();
+            let mut statement = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), ResultCode::OK.0);
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3)".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                ResultCode::OK.0,
+            );
+            assert_eq!(
+                sqlite3_create_function(
+                    db,
+                    c"nested_sum".as_ptr(),
+                    0,
+                    SQLITE_UTF8,
+                    db.cast(),
+                    Some(sum),
+                    None,
+                    None,
+                ),
+                ResultCode::OK.0,
+            );
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT nested_sum() + a FROM t ORDER BY a".as_ptr(),
+                    -1,
+                    &mut statement,
+                    ptr::null_mut(),
+                ),
+                ResultCode::OK.0,
+            );
+            for value in [7, 8, 9] {
+                assert_eq!(sqlite3_step(statement), ResultCode::ROW.0);
+                assert_eq!(sqlite3_column_int64(statement, 0), value);
+            }
+            assert_eq!(sqlite3_step(statement), ResultCode::DONE.0);
+            assert_eq!(sqlite3_finalize(statement), ResultCode::OK.0);
+            assert_eq!(sqlite3_close(db), ResultCode::OK.0);
+            send.send(()).unwrap();
+        });
+        receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("scalar callback did not finish");
+        worker.join().unwrap();
+    }
 
     #[test]
     fn wal_hook_can_checkpoint_on_the_committing_connection() {

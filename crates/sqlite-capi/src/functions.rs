@@ -1,4 +1,4 @@
-use crate::connection::Handle;
+use crate::connection::{with_callback_runtime, Handle};
 use crate::library::{c_bytes, log, misuse, sqlite3_free, sqlite3_malloc64, CallbackArg};
 use crate::sqlite3::{
     sqlite3, sqlite3_context, sqlite3_destructor_type, sqlite3_value, Destructor, SqlFinal,
@@ -7,7 +7,7 @@ use crate::sqlite3::{
 };
 use core::sqliteint::{
     DbError, DbResult, Encoding, FuncDestructor, FunctionContext, MutableFunctionContext,
-    MutableFunctionStep, ResultCode, Value, SQLITE_UTF16NATIVE,
+    MutableFunctionStep, ResultCode, Value, SQLITE_FUNC_ADAPTER_SCOPED, SQLITE_UTF16NATIVE,
 };
 use core::vdbemem::Mem;
 use engine::main::part_01::{self as main, FunctionCallbacks};
@@ -66,7 +66,7 @@ pub unsafe extern "C" fn sqlite3_create_function(
     step: SqlFunction,
     finalize: SqlFinal,
 ) -> c_int {
-    let (Some(db), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
+    let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
         return misuse("create_function requires a connection and name");
     };
     let arg = CallbackArg(arg);
@@ -82,14 +82,26 @@ pub unsafe extern "C" fn sqlite3_create_function(
         (None, None, None) => FunctionCallbacks::Remove,
         _ => return misuse("invalid scalar or aggregate callback combination"),
     };
-    main::sqlite3_create_function(
-        db.lock().runtime.connection_mut(),
+    let mut state = handle.lock();
+    let scoped = if scalar.is_some() {
+        SQLITE_FUNC_ADAPTER_SCOPED
+    } else {
+        0
+    };
+    let rc = main::sqlite3_create_function(
+        state.runtime.connection_mut(),
         name,
         argc,
-        encoding as u32,
+        (encoding as u32 & !SQLITE_FUNC_ADAPTER_SCOPED) | scoped,
         callbacks,
-    )
-    .0
+    );
+    if rc == ResultCode::OK && scoped != 0 {
+        let db = CallbackArg(db.cast());
+        state.runtime.set_scoped_scalar_invoker(move |runtime, call| unsafe {
+            with_callback_runtime(db.get().cast(), runtime, call)
+        });
+    }
+    rc.0
 }
 
 #[unsafe(no_mangle)]

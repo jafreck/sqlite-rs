@@ -998,6 +998,8 @@ pub const SQLITE_FUNC_INLINE: u32 = 0x0040_0000;
 pub const SQLITE_FUNC_BUILTIN: u32 = 0x0080_0000;
 pub const SQLITE_RESULT_SUBTYPE: u32 = 0x0100_0000;
 pub const SQLITE_FUNC_ANYORDER: u32 = 0x0800_0000;
+/// The adapter invokes this scalar with a scoped loan of the live connection.
+pub const SQLITE_FUNC_ADAPTER_SCOPED: u32 = 0x1000_0000;
 pub const SQLITE_SELFORDER1: u32 = 0x0200_0000;
 pub const SQLITE_FUNC_HASH_SZ: usize = 23;
 
@@ -1738,7 +1740,8 @@ impl FunctionRegistry {
                 | SQLITE_SUBTYPE
                 | SQLITE_FUNC_UNSAFE
                 | SQLITE_RESULT_SUBTYPE
-                | SQLITE_SELFORDER1))
+                | SQLITE_SELFORDER1
+                | SQLITE_FUNC_ADAPTER_SCOPED))
             ^ SQLITE_FUNC_UNSAFE;
         self.create_builtin_override(
             builtins,

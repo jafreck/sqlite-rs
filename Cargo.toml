@@ -18,3 +18,8 @@ members = [
 
 [workspace.package]
 edition = "2021"
+
+# Keep debug assertions and symbols for verification, but optimize the
+# interpreter and storage hot paths used by the differential oracle.
+[profile.dev]
+opt-level = 2

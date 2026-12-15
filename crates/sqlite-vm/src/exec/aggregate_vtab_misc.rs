@@ -282,8 +282,25 @@ fn scalar(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> DbResult
         }
     }
 
-    let (collation, mut function_host, mut clock) =
-        host.function_services(function_collation(vm, function)?)?;
+    if function.flags & core::sqliteint::SQLITE_FUNC_ADAPTER_SCOPED != 0 {
+        host.invoke_scoped_scalar(&mut || {
+            run_scalar(vm, op, function, argc, mask, (None, None, None))
+        })?;
+    } else {
+        let services = host.function_services(function_collation(vm, function)?)?;
+        run_scalar(vm, op, function, argc, mask, services)?;
+    }
+    Ok(Flow::Next)
+}
+
+fn run_scalar(
+    vm: &mut VmState,
+    op: &Instruction,
+    function: &FuncDef,
+    argc: u32,
+    mask: u32,
+    (collation, mut function_host, mut clock): crate::vdbe::FunctionServices<'_>,
+) -> DbResult<()> {
     let flags = NameFlags(u32::from(op.p5));
     let determinism = (op.opcode == Opcode::PureFunc).then(|| {
         if flags.contains(NameFlags::IS_CHECK) {
@@ -332,8 +349,7 @@ fn scalar(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> DbResult
         );
         aux.retain_mask(mask);
         result
-    })?;
-    Ok(Flow::Next)
+    })
 }
 
 fn aggregate_function(p4: &P4) -> DbResult<&FuncDef> {

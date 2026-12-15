@@ -33,6 +33,7 @@ use execution::{NativeVm, TreeScope};
 use extensions::Lifecycle;
 use fts3_fts4::fts3_tokenizer::TokenizerSqlHost;
 pub use session::RuntimeSessionScope;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use storage::btmutex::BtreeLocks;
 use storage::btree::Btree;
@@ -125,6 +126,11 @@ struct StatementSlot {
     journal_deferred: Option<(i64, i64)>,
 }
 
+type ScopedProgress = Arc<dyn Fn(&mut ConnectionRuntime) -> bool + Send + Sync>;
+type ScopedScalar = Arc<
+    dyn Fn(&mut ConnectionRuntime, &mut dyn FnMut() -> DbResult<()>) -> DbResult<()> + Send + Sync,
+>;
+
 /// One connection and its native statement continuations. Keep the handle
 /// alive while `close_v2` is pending, and dispose of it once `is_closed()` is true.
 pub struct ConnectionRuntime {
@@ -137,6 +143,8 @@ pub struct ConnectionRuntime {
     reprepare: Option<(StatementId, Vec<Mem<'static>>)>,
     execution_depth: u32,
     internal_sql_exec: bool,
+    scoped_progress: Option<(NonZeroU32, ScopedProgress)>,
+    scoped_scalar: Option<ScopedScalar>,
     prepare_admission_error: Option<DbError>,
     vtabs: RuntimeVtabs,
     sql_blobs: blob::SqlBlobs,
@@ -164,6 +172,8 @@ impl ConnectionRuntime {
                 reprepare: None,
                 execution_depth: 0,
                 internal_sql_exec: false,
+                scoped_progress: None,
+                scoped_scalar: None,
                 prepare_admission_error: None,
                 vtabs: RuntimeVtabs::default(),
                 sql_blobs: blob::SqlBlobs::default(),
@@ -183,6 +193,50 @@ impl ConnectionRuntime {
             opened.connection = None;
         }
         opened
+    }
+
+    /// Install a progress handler that can borrow the live connection during
+    /// invocation. The C adapter uses this to admit nested API calls.
+    pub fn set_scoped_progress_handler(
+        &mut self,
+        instructions: i32,
+        callback: Option<impl Fn(&mut Self) -> bool + Send + Sync + 'static>,
+    ) {
+        self.db.hooks.progress_interrupt = None;
+        self.scoped_progress = u32::try_from(instructions)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .zip(callback)
+            .map(|(interval, callback)| (interval, Arc::new(callback) as ScopedProgress));
+    }
+
+    pub fn set_scoped_scalar_invoker(
+        &mut self,
+        invoke: impl Fn(&mut Self, &mut dyn FnMut() -> DbResult<()>) -> DbResult<()>
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        self.scoped_scalar = Some(Arc::new(invoke));
+    }
+
+    fn progress_interval(&self) -> Option<NonZeroU32> {
+        if let Some((interval, _)) = &self.scoped_progress {
+            return Some(*interval);
+        }
+        NonZeroU32::new(self.db.hooks.progress_interrupt.as_ref()?.0)
+    }
+
+    fn invoke_progress(&mut self) -> bool {
+        if let Some((_, callback)) = &self.scoped_progress {
+            let callback = Arc::clone(callback);
+            return callback(self);
+        }
+        self.db
+            .hooks
+            .progress_interrupt
+            .as_ref()
+            .is_some_and(|(_, callback)| callback())
     }
 
     pub fn open(filename: Option<&[u8]>) -> RuntimeOpenOutcome {

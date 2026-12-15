@@ -32,7 +32,7 @@ pub unsafe extern "C" fn sqlite3_blob_open(
     };
     let schema = unsafe { c_bytes(schema) };
     let mut state = handle.lock();
-    match vdbeblob::sqlite3_blob_open(&mut state.runtime, schema, table, column, rowid, flags) {
+    match vdbeblob::sqlite3_blob_open(&mut *state.runtime, schema, table, column, rowid, flags) {
         Ok(blob) => {
             let blob = Box::new(Blob {
                 db: unsafe { Handle::retain(db) },
@@ -53,7 +53,7 @@ pub unsafe extern "C" fn sqlite3_blob_close(blob: *mut sqlite3_blob) -> c_int {
     let blob = unsafe { Box::from_raw(blob.cast::<Blob>()) };
     let mut state = blob.db.lock();
     let mut value = blob.value.lock().expect("C BLOB state");
-    code(vdbeblob::sqlite3_blob_close(&mut state.runtime, &mut value))
+    code(vdbeblob::sqlite3_blob_close(&mut *state.runtime, &mut value))
 }
 
 #[unsafe(no_mangle)]
@@ -73,7 +73,7 @@ pub unsafe extern "C" fn sqlite3_blob_reopen(blob: *mut sqlite3_blob, rowid: i64
     let mut state = blob.db.lock();
     let mut value = blob.value.lock().expect("C BLOB state");
     code(vdbeblob::sqlite3_blob_reopen(
-        &mut state.runtime,
+        &mut *state.runtime,
         value.as_mut(),
         rowid,
     ))
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn sqlite3_blob_read(
         unsafe { slice::from_raw_parts_mut(out.cast(), len) }
     };
     code(vdbeblob::sqlite3_blob_read(
-        &mut state.runtime,
+        &mut *state.runtime,
         value.as_mut(),
         out,
         size,
@@ -140,7 +140,7 @@ pub unsafe extern "C" fn sqlite3_blob_write(
         unsafe { slice::from_raw_parts(data.cast(), len) }
     };
     code(vdbeblob::sqlite3_blob_write(
-        &mut state.runtime,
+        &mut *state.runtime,
         value.as_mut(),
         data,
         size,

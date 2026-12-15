@@ -18,7 +18,7 @@ impl Progress {
         Self {
             prior_steps,
             steps: 0,
-            next: host.progress_hook().map(|(interval, _)| {
+            next: host.progress_interval().map(|interval| {
                 let interval = interval.get();
                 u64::from(interval - prior_steps % interval)
             }),
@@ -43,11 +43,11 @@ impl Progress {
 
     fn check(&mut self, host: &mut dyn VmHost) -> bool {
         while let Some(next) = self.next.filter(|&next| self.steps >= next) {
-            let Some((interval, callback)) = host.progress_hook() else {
+            let Some((interval, interrupt)) = host.invoke_progress() else {
                 break;
             };
             self.next = next.checked_add(u64::from(interval.get()));
-            if callback() {
+            if interrupt {
                 self.next = None;
                 return true;
             }

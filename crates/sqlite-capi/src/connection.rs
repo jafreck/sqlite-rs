@@ -11,42 +11,85 @@ use core::sqliteint::{InterruptFlag, ResultCode};
 use engine::main::part_01 as main;
 use engine::main::part_02::{self, FileControlRequest};
 use engine::{ConnectionRuntime, RuntimeOpenOutcome};
+use std::cell::{Cell, RefCell, RefMut};
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::ops::{Deref, DerefMut};
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex, MutexGuard};
 use vfs::os::{FileControl, LockLevel};
 
 pub(super) struct Handle {
-    state: Mutex<State>,
+    runtime: Mutex<ConnectionRuntime>,
+    pub(super) hooks: Mutex<crate::hooks::HookArgs>,
+    error_message: Mutex<Vec<u8>>,
     admission: Option<MutexHandle>,
     interrupt: Arc<InterruptFlag>,
     changes: main::ChangeCount,
 }
 
-pub(super) struct State {
-    pub(super) runtime: ConnectionRuntime,
-    pub(super) hooks: crate::hooks::HookArgs,
-    error_message: Vec<u8>,
-}
-
 pub(super) struct LockedState<'a> {
-    state: MutexGuard<'a, State>,
+    pub(super) runtime: RuntimeAccess<'a>,
     _admission: Option<AdmissionGuard<'a>>,
 }
 
-impl Deref for LockedState<'_> {
-    type Target = State;
+pub(super) enum RuntimeAccess<'a> {
+    Locked(MutexGuard<'a, ConnectionRuntime>),
+    Callback(RefMut<'a, NonNull<ConnectionRuntime>>),
+}
 
-    fn deref(&self) -> &State {
-        &self.state
+impl Deref for RuntimeAccess<'_> {
+    type Target = ConnectionRuntime;
+
+    fn deref(&self) -> &ConnectionRuntime {
+        match self {
+            Self::Locked(runtime) => runtime,
+            Self::Callback(runtime) => unsafe { runtime.as_ref() },
+        }
     }
 }
 
-impl DerefMut for LockedState<'_> {
-    fn deref_mut(&mut self) -> &mut State {
-        &mut self.state
+impl DerefMut for RuntimeAccess<'_> {
+    fn deref_mut(&mut self) -> &mut ConnectionRuntime {
+        match self {
+            Self::Locked(runtime) => runtime,
+            Self::Callback(runtime) => unsafe { runtime.as_mut() },
+        }
     }
+}
+
+struct CallbackScope {
+    db: *mut sqlite3,
+    runtime: RefCell<NonNull<ConnectionRuntime>>,
+    previous: *const Self,
+}
+
+thread_local! {
+    static CALLBACK_SCOPE: Cell<*const CallbackScope> = const { Cell::new(ptr::null()) };
+}
+
+/// Loan the live runtime to synchronous C API calls without releasing the
+/// outer connection's admission or aliasing its outstanding mutable borrow.
+///
+/// The callback must not let any runtime borrow escape this call.
+pub(super) unsafe fn with_callback_runtime<T>(
+    db: *mut sqlite3,
+    runtime: &mut ConnectionRuntime,
+    callback: impl FnOnce() -> T,
+) -> T {
+    struct Restore(*const CallbackScope);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALLBACK_SCOPE.set(self.0);
+        }
+    }
+
+    let scope = CallbackScope {
+        db,
+        runtime: RefCell::new(NonNull::from(runtime)),
+        previous: CALLBACK_SCOPE.get(),
+    };
+    let _restore = Restore(CALLBACK_SCOPE.replace(&scope));
+    callback()
 }
 
 impl Handle {
@@ -61,8 +104,20 @@ impl Handle {
 
     pub(super) fn lock(&self) -> LockedState<'_> {
         let admission = self.admit();
+        let db = ptr::from_ref(self).cast_mut().cast();
+        let mut current = CALLBACK_SCOPE.get();
+        // Each stack node is live until its synchronous callback returns.
+        while let Some(scope) = unsafe { current.as_ref() } {
+            if scope.db == db {
+                return LockedState {
+                    runtime: RuntimeAccess::Callback(scope.runtime.borrow_mut()),
+                    _admission: admission,
+                };
+            }
+            current = scope.previous;
+        }
         LockedState {
-            state: self.state.lock().expect("C connection state"),
+            runtime: RuntimeAccess::Locked(self.runtime.lock().expect("C connection state")),
             _admission: admission,
         }
     }
@@ -89,11 +144,9 @@ fn opened(open: impl FnOnce() -> RuntimeOpenOutcome) -> (c_int, *mut sqlite3) {
         let admission = main::sqlite3_db_mutex(runtime.connection()).cloned();
         let changes = runtime.connection().changes.clone();
         Arc::into_raw(Arc::new(Handle {
-            state: Mutex::new(State {
-                runtime,
-                hooks: Default::default(),
-                error_message: Vec::new(),
-            }),
+            runtime: Mutex::new(runtime),
+            hooks: Mutex::default(),
+            error_message: Mutex::default(),
             admission,
             interrupt,
             changes,
@@ -184,11 +237,8 @@ pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
         return sqlite3_errstr(ResultCode::NOMEM.0);
     };
     let mut state = handle.lock();
-    let State {
-        runtime,
-        error_message,
-        ..
-    } = &mut *state;
+    let runtime = &mut state.runtime;
+    let mut error_message = handle.error_message.lock().expect("C error message");
     let connection = runtime.connection();
     let rc = main::sqlite3_extended_errcode(Some(connection));
     let message = main::sqlite3_errmsg(Some(connection));

@@ -1828,13 +1828,14 @@ impl DiagnosticHost for ConnectionRuntime {
     }
 
     fn progress_check(&mut self, parse: &mut Parse<'_>) -> DbResult<()> {
-        let Some((threshold, callback)) = &self.db.hooks.progress_interrupt else {
+        let Some(interval) = self.progress_interval() else {
             return util::progress_check(parse, &self.db.interrupt, None);
         };
+        let interrupt = Arc::clone(&self.db.interrupt);
         util::progress_check(
             parse,
-            &self.db.interrupt,
-            Some((*threshold, &mut || callback())),
+            &interrupt,
+            Some((interval.get(), &mut || self.invoke_progress())),
         )
     }
 

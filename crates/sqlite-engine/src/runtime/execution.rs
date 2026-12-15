@@ -29,7 +29,7 @@ use vm::exec::transaction_cursor::{
 use vm::vdbe::VmFinalizationHost;
 use vm::vdbe::{
     BtreeSource, FinalizationRun, FunctionServices, HaltContext, HaltOutcome, LockedRun,
-    ProgressHook, Trace, TransactionCursorHost, TriggerCounters, VirtualCursorId,
+    Trace, TransactionCursorHost, TriggerCounters, VirtualCursorId,
     VirtualTransaction, VmHost, VmSite,
 };
 use vm::vdbeapi::StatementHost;
@@ -53,7 +53,6 @@ pub(super) struct NativeVm<'a, 'guard> {
     transaction: Option<TransactionState>,
     auto_commit: Option<AutocommitChange>,
     clock: Option<Box<dyn FnMut() -> Option<i64>>>,
-    progress: Option<(NonZeroU32, Box<dyn FnMut() -> bool>)>,
 }
 
 pub(super) struct TreeScope<'a> {
@@ -123,18 +122,6 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
             Box::new(move || vfs::os::os_current_time_int64(vfs.as_ref()).ok())
                 as Box<dyn FnMut() -> _>
         });
-        let progress = runtime
-            .db
-            .hooks
-            .progress_interrupt
-            .as_ref()
-            .and_then(|(n, callback)| {
-                let callback = Arc::clone(callback);
-                Some((
-                    NonZeroU32::new(*n)?,
-                    Box::new(move || callback()) as Box<dyn FnMut() -> bool>,
-                ))
-            });
         Self {
             runtime,
             scope,
@@ -148,7 +135,6 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
             transaction: None,
             auto_commit: None,
             clock,
-            progress,
         }
     }
 
@@ -380,9 +366,15 @@ impl VmHost for NativeVm<'_, '_> {
     fn reset_busy_count(&mut self) {
         self.runtime.db.busy.count = 0;
     }
-    fn progress_hook(&mut self) -> Option<ProgressHook<'_>> {
-        let (n, callback) = self.progress.as_mut()?;
-        Some((*n, callback.as_mut()))
+    fn progress_interval(&mut self) -> Option<NonZeroU32> {
+        self.runtime.progress_interval()
+    }
+    fn invoke_progress(&mut self) -> Option<(NonZeroU32, bool)> {
+        let interval = self.runtime.progress_interval()?;
+        if self.runtime.scoped_progress.is_some() {
+            self.sync_transaction();
+        }
+        Some((interval, self.runtime.invoke_progress()))
     }
     fn with_btree_locks(&mut self, _: DbMask, run: &mut LockedRun<'_>) -> DbResult<()> {
         run(self);
@@ -696,6 +688,16 @@ impl VmHost for NativeVm<'_, '_> {
         let interrupt = self.runtime.prepare_interrupt();
         let options = prepare::parser_options(self.runtime, 0, interrupt.as_deref());
         invoke_alter_scalar(self, options, function, args)
+    }
+
+    fn invoke_scoped_scalar(&mut self, call: &mut dyn FnMut() -> DbResult<()>) -> DbResult<()> {
+        let invoke = self
+            .runtime
+            .scoped_scalar
+            .clone()
+            .ok_or_else(|| DbError::new(ResultCode::INTERNAL, "scoped scalar adapter is not installed"))?;
+        self.sync_transaction();
+        self.with_released_btrees(|runtime| invoke(runtime, call))
     }
 
     fn virtual_transaction(&mut self, effect: VirtualTransaction) -> DbResult<()> {
