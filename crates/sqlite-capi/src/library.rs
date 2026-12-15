@@ -298,6 +298,25 @@ pub unsafe extern "C" fn sqlite3_stricmp(left: *const c_char, right: *const c_ch
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_strnicmp(
+    left: *const c_char,
+    right: *const c_char,
+    size: c_int,
+) -> c_int {
+    if left.is_null() || right.is_null() {
+        return c_int::from(right.is_null()) - c_int::from(left.is_null());
+    }
+    for index in 0..size {
+        let left = core::global::to_lower(unsafe { left.add(index as usize).read() } as u8);
+        let right = core::global::to_lower(unsafe { right.add(index as usize).read() } as u8);
+        if left == 0 || left != right {
+            return c_int::from(left) - c_int::from(right);
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_strglob(pattern: *const c_char, text: *const c_char) -> c_int {
     functions::func::sqlite3_strglob(unsafe { c_bytes(pattern) }, unsafe { c_bytes(text) })
 }

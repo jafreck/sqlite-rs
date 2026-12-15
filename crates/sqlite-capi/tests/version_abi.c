@@ -49,6 +49,24 @@ static void check_extended_result_codes(void) {
     assert(sqlite3_close(db) == SQLITE_OK);
 }
 
+static void check_diagnostic_text(void) {
+    const char prefix[] = {'A', 'b'};
+    assert(sqlite3_strnicmp(prefix, "aBz", sizeof(prefix)) == 0);
+    assert(sqlite3_strnicmp("abc", "ABE", 3) < 0);
+    assert(sqlite3_strnicmp(NULL, "", 0) < 0);
+    assert(sqlite3_strnicmp("", NULL, 0) > 0);
+    assert(sqlite3_strnicmp("abc", "xyz", -1) == 0);
+
+    sqlite3 *db = NULL;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(sqlite3_set_errmsg(db, SQLITE_ERROR, "\xce\xbb\xf0\x9f\x99\x82") == SQLITE_OK);
+    const uint16_t expected[] = {0x03bb, 0xd83d, 0xde42, 0};
+    const void *actual = sqlite3_errmsg16(db);
+    assert(actual != NULL && memcmp(actual, expected, sizeof(expected)) == 0);
+    assert(sqlite3_errcode(db) == SQLITE_ERROR);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
 static void check_statement_api(void) {
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
@@ -817,6 +835,11 @@ static int forwarding_control(sqlite3_file *file, int op, void *arg) {
         struct FileControlCheck *check = arg;
         assert(sqlite3_errcode(check->db) == check->errcode);
         assert(strcmp(sqlite3_errmsg(check->db), check->errmsg) == 0);
+        const uint16_t *message = sqlite3_errmsg16(check->db);
+        assert(message != NULL);
+        for (size_t i = 0; i <= strlen(check->errmsg); i++) {
+            assert(message[i] == (unsigned char)check->errmsg[i]);
+        }
         assert(sqlite3_get_autocommit(check->db) == check->autocommit);
         assert(sqlite3_total_changes(check->db) == check->total);
         assert(sqlite3_total_changes64(check->db) == check->total);
@@ -1161,6 +1184,7 @@ int main(int argc, char **argv) {
     assert(sqlite3_initialize() == SQLITE_OK);
     check_memory_api();
     check_extended_result_codes();
+    check_diagnostic_text();
     check_statement_api();
     check_explain_and_client_data();
     check_compound_select_limit();

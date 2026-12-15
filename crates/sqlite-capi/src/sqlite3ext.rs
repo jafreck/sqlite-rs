@@ -421,6 +421,7 @@ implemented_slots! {
         db_release_memory => sqlite3_db_release_memory,
         errcode => sqlite3_errcode,
         errmsg => sqlite3_errmsg,
+        errmsg16 => sqlite3_errmsg16,
         error_offset => sqlite3_error_offset,
         extended_errcode => sqlite3_extended_errcode,
         extended_result_codes => sqlite3_extended_result_codes,
@@ -572,6 +573,7 @@ implemented_slots! {
         status64 => sqlite3_status64,
         strglob => sqlite3_strglob,
         stricmp => sqlite3_stricmp,
+        strnicmp => sqlite3_strnicmp,
         strlike => sqlite3_strlike,
         xthreadsafe => sqlite3_threadsafe,
     }

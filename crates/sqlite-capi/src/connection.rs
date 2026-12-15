@@ -15,10 +15,11 @@ use crate::sqlite3::{
     SQLITE_FCNTL_VFS_POINTER, SQLITE_OPEN_CREATE, SQLITE_OPEN_READWRITE,
 };
 use core::mutex::{MutexGuard as AdmissionGuard, MutexHandle};
-use core::sqliteint::{DbResult, FuncDestructor, InterruptFlag, ResultCode};
+use core::sqliteint::{DbResult, FuncDestructor, InterruptFlag, ResultCode, SQLITE_N_LIMIT};
 use engine::main::part_01 as main;
 use engine::main::part_02::{self, DatabaseLookup, FileControlRequest, TableColumnMetadata};
 use engine::{ConnectionRuntime, PragmaFileControl, RuntimeOpening, RuntimeOpenOutcome};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, OsStr};
@@ -49,6 +50,7 @@ pub(super) struct Handle {
     filenames: Mutex<filename::Cache>,
     schema_names: Mutex<HashMap<c_int, SchemaName>>,
     error_message: Mutex<Vec<u8>>,
+    error_message16: Mutex<Vec<u16>>,
     column_metadata: Mutex<[Option<Vec<u8>>; 2]>,
     lock_proxy_path: Mutex<Vec<u8>>,
     client_data: Arc<CClientData>,
@@ -138,6 +140,7 @@ struct FileControlSnapshot {
     auto_commit: bool,
     total_changes: i64,
     last_insert_rowid: i64,
+    limits: [i32; SQLITE_N_LIMIT],
     previous: *const Self,
 }
 
@@ -190,6 +193,7 @@ impl Handle {
             filenames: Mutex::default(),
             schema_names: Mutex::default(),
             error_message: Mutex::default(),
+            error_message16: Mutex::default(),
             column_metadata: Mutex::default(),
             lock_proxy_path: Mutex::default(),
             client_data: Arc::default(),
@@ -311,6 +315,7 @@ impl Handle {
             auto_commit: connection.auto_commit,
             total_changes: main::sqlite3_total_changes64(connection),
             last_insert_rowid: main::sqlite3_last_insert_rowid(connection),
+            limits: connection.limits,
             previous: FILE_CONTROL_STATE.get(),
         };
         let _restore = RestoreFileControlState(FILE_CONTROL_STATE.replace(&snapshot));
@@ -626,6 +631,50 @@ pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_errmsg16(db: *mut sqlite3) -> *const c_void {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        let Cow::Borrowed(message) = main::sqlite3_errmsg16(None).expect("static null-db message")
+        else {
+            unreachable!("null-db error text is static");
+        };
+        return message.as_ptr().cast();
+    };
+
+    let mut state;
+    let result = if let Some(snapshot) = handle.file_control_snapshot() {
+        let message = unsafe { c_bytes(snapshot.message) }.expect("terminated file-control error");
+        encode_callback_errmsg16(message).map(Cow::Owned)
+    } else {
+        state = handle.lock();
+        main::sqlite3_errmsg16(Some(state.runtime.connection_mut()))
+    };
+    match result {
+        Ok(Cow::Borrowed(message)) => message.as_ptr().cast(),
+        Ok(Cow::Owned(message)) => {
+            let mut buffer = handle.error_message16.lock().expect("C UTF-16 error message");
+            *buffer = message;
+            buffer.as_ptr().cast()
+        }
+        Err(_) => ptr::null(),
+    }
+}
+
+fn encode_callback_errmsg16(mut message: &[u8]) -> DbResult<Vec<u16>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(message.len() + 1)?;
+    while let Some(value) = core::utf::utf8_read(&mut message) {
+        if value <= 0xffff {
+            buffer.push(value as u16);
+        } else {
+            buffer.push(0xd800 | (((value - 0x10000) >> 10) & 0x3ff) as u16);
+            buffer.push(0xdc00 | (value & 0x3ff) as u16);
+        }
+    }
+    buffer.push(0);
+    Ok(buffer)
+}
+
 macro_rules! counter_api {
     ($name:ident, $field:ident) => {
         #[unsafe(no_mangle)]
@@ -699,6 +748,11 @@ pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, limit: c_int, value: c_
         misuse("limit requires a connection");
         return -1;
     };
+    if value < 0 {
+        if let Some(snapshot) = handle.file_control_snapshot() {
+            return snapshot.limits.get(limit as usize).copied().unwrap_or(-1);
+        }
+    }
     let mut state = handle.lock();
     let connection = state.runtime.connection_mut();
     let old = main::sqlite3_limit(connection, limit, value);
