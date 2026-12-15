@@ -46,13 +46,17 @@ impl SessionConnection {
     pub(super) fn with_rebase_savepoint<T>(&self, apply: impl FnOnce() -> DbResult<T>) -> DbResult<T> {
         const RELEASE: &[u8] = b"RELEASE changeset_apply";
         let _admission = self.db.admit();
-        if let Err(error) = self.execute(b"SAVEPOINT changeset_apply") {
-            self.set_apply_error(Some(&error));
-            return Err(error);
-        }
-
         *self.apply_error.lock().expect("changeset apply error") = ApplyError::Deferred(None);
-        let result = apply().and_then(|output| {
+        let result = match self.execute(b"SAVEPOINT changeset_apply") {
+            Ok(()) => apply(),
+            Err(error) => {
+                if let Err(cleanup) = self.execute(b"PRAGMA defer_foreign_keys = 0") {
+                    log(cleanup.code, cleanup.message_bytes());
+                }
+                Err(error)
+            }
+        };
+        let result = result.and_then(|output| {
             self.execute(RELEASE)?;
             Ok(output)
         });

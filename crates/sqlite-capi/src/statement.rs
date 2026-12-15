@@ -7,7 +7,10 @@ use super::library::{
 };
 use super::sqlite3::{
     sqlite3, sqlite3_destructor_type, sqlite3_stmt, sqlite3_value, Destructor, DestructorCallback,
-    SQLITE_DONE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW,
+    SQLITE_DONE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_STMTSTATUS_AUTOINDEX,
+    SQLITE_STMTSTATUS_FILTER_HIT, SQLITE_STMTSTATUS_FILTER_MISS, SQLITE_STMTSTATUS_FULLSCAN_STEP,
+    SQLITE_STMTSTATUS_MEMUSED, SQLITE_STMTSTATUS_REPREPARE, SQLITE_STMTSTATUS_RUN,
+    SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW,
     SQLITE_UTF16, SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_UTF8, SQLITE_UTF8_ZT,
 };
 use super::sqlite3ext::TraceV2;
@@ -289,7 +292,20 @@ pub(super) struct FileControlStatement {
     data_count: c_int,
     busy: bool,
     expanded: DbResult<Option<Vec<u8>>>,
+    counters: [c_int; FILE_CONTROL_COUNTERS.len()],
 }
+
+const FILE_CONTROL_COUNTERS: [c_int; 9] = [
+    SQLITE_STMTSTATUS_FULLSCAN_STEP,
+    SQLITE_STMTSTATUS_SORT,
+    SQLITE_STMTSTATUS_AUTOINDEX,
+    SQLITE_STMTSTATUS_VM_STEP,
+    SQLITE_STMTSTATUS_REPREPARE,
+    SQLITE_STMTSTATUS_RUN,
+    SQLITE_STMTSTATUS_FILTER_MISS,
+    SQLITE_STMTSTATUS_FILTER_HIT,
+    SQLITE_STMTSTATUS_MEMUSED,
+];
 
 enum StatementString {
     Utf8(Vec<u8>),
@@ -374,7 +390,7 @@ impl StatementStrings {
 
 pub(super) fn snapshot_file_control_statements(
     db: &Handle,
-    runtime: &ConnectionRuntime,
+    runtime: &mut ConnectionRuntime,
 ) -> DbResult<Vec<FileControlStatement>> {
     let handles = db.statements.lock().expect("C statement list");
     let length_limit = runtime.connection().limits[0] as u32;
@@ -384,7 +400,15 @@ pub(super) fn snapshot_file_control_statements(
         // The list guard keeps these handles alive through the snapshot.
         let stmt = unsafe { &*handle.get().cast::<HandleStmt>() };
         let mut strings = stmt.strings.lock().expect("C statement metadata");
-        if let Ok(native) = runtime.statement(stmt.id) {
+        if runtime.statement(stmt.id).is_ok() {
+            let counters = runtime.with_statement(stmt.id, |native, _| {
+                let mut counters = [0; FILE_CONTROL_COUNTERS.len()];
+                for (value, selector) in counters.iter_mut().zip(FILE_CONTROL_COUNTERS) {
+                    *value = native.status(selector, false)?;
+                }
+                Ok(counters)
+            })?;
+            let native = runtime.statement(stmt.id)?;
             let columns = native.column_count() as c_int;
             strings.cache_columns(native, columns)?;
             let data_count = if native.borrow_column_value(0).is_ok() {
@@ -408,6 +432,7 @@ pub(super) fn snapshot_file_control_statements(
                 data_count,
                 busy: native.busy(),
                 expanded: native.expanded_sql(0, length_limit),
+                counters,
             });
         }
     }
@@ -1419,6 +1444,24 @@ pub unsafe extern "C" fn sqlite3_stmt_status(
     op: c_int,
     reset: c_int,
 ) -> c_int {
+    if let Some(stmt) =
+        unsafe { HandleStmt::get(stmt) }.filter(|stmt| stmt.db.in_file_control_callback())
+    {
+        if reset != 0 && op != SQLITE_STMTSTATUS_MEMUSED && op != 0 {
+            misuse("cannot reset a statement counter inside xFileControl");
+            return 0;
+        }
+        if let Some(index) = FILE_CONTROL_COUNTERS.iter().position(|&selector| selector == op) {
+            return stmt
+                .db
+                .with_file_control_statement(stmt.id, |snapshot| snapshot.counters[index])
+                .unwrap_or(0);
+        }
+        if op != 0 {
+            misuse("invalid statement status counter");
+        }
+        return 0;
+    }
     unsafe {
         with_stmt(stmt, 0, |runtime, id| {
             runtime

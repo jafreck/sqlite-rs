@@ -29,7 +29,7 @@ use std::ffi::{c_char, c_int, c_uint, c_void, OsStr};
 use std::ops::{Deref, DerefMut};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::ptr::{self, NonNull};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use storage::pager::PagerFilenames;
@@ -43,6 +43,8 @@ pub(super) mod filename;
 mod tokenizer;
 #[path = "c_vfs.rs"]
 pub(super) mod c_vfs;
+#[path = "virtual_table.rs"]
+pub(super) mod virtual_table;
 use tokenizer::TokenizerHost;
 
 pub(super) struct Handle {
@@ -124,7 +126,7 @@ pub(super) struct LockedState<'a> {
 
 pub(super) enum RuntimeAccess<'a> {
     Locked(MutexGuard<'a, Option<ConnectionRuntime>>),
-    Callback(RefMut<'a, NonNull<ConnectionRuntime>>),
+    Callback(RefMut<'a, ConnectionRuntime>),
 }
 
 impl Deref for RuntimeAccess<'_> {
@@ -133,7 +135,7 @@ impl Deref for RuntimeAccess<'_> {
     fn deref(&self) -> &ConnectionRuntime {
         match self {
             Self::Locked(runtime) => runtime.as_ref().expect("published C connection"),
-            Self::Callback(runtime) => unsafe { runtime.as_ref() },
+            Self::Callback(runtime) => runtime,
         }
     }
 }
@@ -142,15 +144,25 @@ impl DerefMut for RuntimeAccess<'_> {
     fn deref_mut(&mut self) -> &mut ConnectionRuntime {
         match self {
             Self::Locked(runtime) => runtime.as_mut().expect("published C connection"),
-            Self::Callback(runtime) => unsafe { runtime.as_mut() },
+            Self::Callback(runtime) => runtime,
         }
     }
 }
 
-struct CallbackScope {
+pub(super) trait CallbackRuntime {
+    fn borrow_runtime(&self) -> RefMut<'_, ConnectionRuntime>;
+}
+
+impl CallbackRuntime for RefCell<&mut ConnectionRuntime> {
+    fn borrow_runtime(&self) -> RefMut<'_, ConnectionRuntime> {
+        RefMut::map(self.borrow_mut(), |runtime| &mut **runtime)
+    }
+}
+
+struct CallbackScope<'a> {
     db: *mut sqlite3,
-    runtime: RefCell<NonNull<ConnectionRuntime>>,
-    previous: *const Self,
+    runtime: &'a dyn CallbackRuntime,
+    previous: *const (),
 }
 
 #[derive(Clone, Copy)]
@@ -171,7 +183,7 @@ struct FileControlSnapshot {
 }
 
 thread_local! {
-    static CALLBACK_SCOPE: Cell<*const CallbackScope> = const { Cell::new(ptr::null()) };
+    static CALLBACK_SCOPE: Cell<*const ()> = const { Cell::new(ptr::null()) };
     static FILE_CONTROL_STATE: Cell<*const FileControlSnapshot> = const { Cell::new(ptr::null()) };
 }
 
@@ -192,7 +204,15 @@ pub(super) unsafe fn with_callback_runtime<T>(
     runtime: &mut ConnectionRuntime,
     callback: impl FnOnce() -> T,
 ) -> T {
-    struct Restore(*const CallbackScope);
+    unsafe { with_callback_access(db, &RefCell::new(runtime), callback) }
+}
+
+pub(super) unsafe fn with_callback_access<T>(
+    db: *mut sqlite3,
+    runtime: &dyn CallbackRuntime,
+    callback: impl FnOnce() -> T,
+) -> T {
+    struct Restore(*const ());
     impl Drop for Restore {
         fn drop(&mut self) {
             CALLBACK_SCOPE.set(self.0);
@@ -201,10 +221,10 @@ pub(super) unsafe fn with_callback_runtime<T>(
 
     let scope = CallbackScope {
         db,
-        runtime: RefCell::new(NonNull::from(runtime)),
+        runtime,
         previous: CALLBACK_SCOPE.get(),
     };
-    let _restore = Restore(CALLBACK_SCOPE.replace(&scope));
+    let _restore = Restore(CALLBACK_SCOPE.replace(ptr::from_ref(&scope).cast()));
     callback()
 }
 
@@ -256,10 +276,10 @@ impl Handle {
         let db = ptr::from_ref(self).cast_mut().cast();
         let mut current = CALLBACK_SCOPE.get();
         // Each stack node is live until its synchronous callback returns.
-        while let Some(scope) = unsafe { current.as_ref() } {
+        while let Some(scope) = unsafe { current.cast::<CallbackScope<'_>>().as_ref() } {
             if scope.db == db {
                 return LockedState {
-                    runtime: RuntimeAccess::Callback(scope.runtime.borrow_mut()),
+                    runtime: RuntimeAccess::Callback(scope.runtime.borrow_runtime()),
                     _admission: admission,
                 };
             }

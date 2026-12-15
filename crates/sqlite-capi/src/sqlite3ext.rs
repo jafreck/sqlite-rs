@@ -13,7 +13,7 @@ use super::sqlite3::{
     sqlite3_module, sqlite3_mutex, sqlite3_stmt, sqlite3_str, sqlite3_syscall_ptr, sqlite3_uint64,
     sqlite3_value, sqlite3_vfs, DestructorCallback, SqlFinal, SqlFunction, VaList,
 };
-use crate::connection::{c_vfs, filename};
+use crate::connection::{c_vfs, filename, virtual_table};
 use crate::{
     backup, blob, connection, exec, extensions, functions, hooks, image, library, mutex,
     sqlite3 as public_abi, statement, string, variadic,
@@ -525,8 +525,23 @@ implemented_slots! {
         value_text16be => sqlite3_value_text16be,
         value_text16le => sqlite3_value_text16le,
         value_type => sqlite3_value_type,
+        vtab_nochange => sqlite3_vtab_nochange,
+    }
+    virtual_table {
+        create_module => sqlite3_create_module,
+        create_module_v2 => sqlite3_create_module_v2,
+        declare_vtab => sqlite3_declare_vtab,
+        drop_modules => sqlite3_drop_modules,
+        vtab_collation => sqlite3_vtab_collation,
+        vtab_distinct => sqlite3_vtab_distinct,
+        vtab_in => sqlite3_vtab_in,
+        vtab_in_first => sqlite3_vtab_in_first,
+        vtab_in_next => sqlite3_vtab_in_next,
+        vtab_on_conflict => sqlite3_vtab_on_conflict,
+        vtab_rhs_value => sqlite3_vtab_rhs_value,
     }
     hooks {
+        autovacuum_pages => sqlite3_autovacuum_pages,
         busy_handler => sqlite3_busy_handler,
         collation_needed => sqlite3_collation_needed,
         collation_needed16 => sqlite3_collation_needed16,
@@ -669,6 +684,7 @@ implemented_slots! {
         mprintf => sqlite3_mprintf,
         str_appendf => sqlite3_str_appendf,
         test_control => sqlite3_test_control,
+        vtab_config => sqlite3_vtab_config,
         xsnprintf => sqlite3_snprintf,
     }
 }
@@ -701,6 +717,32 @@ mod tests {
 
     unsafe extern "C" fn legacy_version() -> c_int {
         3_053_000
+    }
+
+    #[test]
+    fn autovacuum_slot_transfers_callback_ownership() {
+        unsafe extern "C" fn callback(
+            _: *mut c_void, _: *const c_char, _: c_uint, pages: c_uint, _: c_uint,
+        ) -> c_uint {
+            pages
+        }
+
+        unsafe extern "C" fn destroy(arg: *mut c_void) {
+            unsafe { *arg.cast::<usize>() += 1 };
+        }
+
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(connection::sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let register = SQLITE3_APIS.autovacuum_pages.unwrap();
+            let (mut original, mut replacement) = (0usize, 0usize);
+            assert_eq!(register(db, Some(callback), ptr::from_mut(&mut original).cast(), Some(destroy)), SQLITE_OK);
+            assert_eq!(original, 0);
+            assert_eq!(register(db, None, ptr::from_mut(&mut replacement).cast(), Some(destroy)), SQLITE_OK);
+            assert_eq!((original, replacement), (1, 0));
+            assert_eq!(connection::sqlite3_close(db), SQLITE_OK);
+            assert_eq!((original, replacement), (1, 1));
+        }
     }
 
     unsafe extern "C" fn entry(

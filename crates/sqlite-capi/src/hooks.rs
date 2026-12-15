@@ -6,13 +6,14 @@ use crate::sqlite3::{
     SQLITE_TRACE_STMT, SQLITE_UPDATE,
 };
 use crate::sqlite3ext::{
-    Authorizer, BusyHandler, CollationNeeded, CollationNeeded16, Compare, Profile, Progress, Trace,
-    TraceV2, UpdateHook, WalHook,
+    Authorizer, AutovacuumPages, BusyHandler, CollationNeeded, CollationNeeded16, Compare, Profile,
+    Progress, Trace, TraceV2, UpdateHook, WalHook,
 };
 use crate::statement::{defer_trace_row, with_traced_statement};
 use core::sqliteint::{
-    AuthorizerDecision, AuthorizerRequest, ChangeOp, CollationComparator, DbError, DbResult,
-    Encoding, PreUpdate, ResultCode, TraceEvent, TraceHook, UpdateEvent, SQLITE_UTF16NATIVE,
+    AuthorizerDecision, AuthorizerRequest, AutoVacuumHook, ChangeOp, CollationComparator, DbError,
+    DbResult, Encoding, PreUpdate, ResultCode, TraceEvent, TraceHook, UpdateEvent,
+    SQLITE_UTF16NATIVE,
 };
 use core::vdbemem::Mem;
 use engine::main::{
@@ -84,6 +85,30 @@ pub unsafe extern "C" fn sqlite3_progress_handler(
 
 fn replace_arg(slot: &mut Option<CallbackArg>, arg: CallbackArg) -> *mut c_void {
     slot.replace(arg).map_or(ptr::null_mut(), CallbackArg::get)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_autovacuum_pages(
+    db: *mut sqlite3,
+    callback: AutovacuumPages,
+    arg: *mut c_void,
+    destroy: Option<DestructorCallback>,
+) -> c_int {
+    let arg = CallbackArg(arg);
+    let destructor = arg.destructor(destroy);
+    let Some(db) = (unsafe { Handle::get(db) }) else {
+        return misuse("autovacuum_pages requires a connection");
+    };
+    let hook = callback.map(|call| -> AutoVacuumHook {
+        Arc::new(move |schema, pages, free, page_size| match terminated(schema) {
+            Ok(schema) => unsafe { call(arg.get(), schema.as_ptr().cast(), pages, free, page_size) },
+            Err(error) => {
+                log(error.code, error.message_bytes());
+                0
+            }
+        })
+    });
+    main::sqlite3_autovacuum_pages(db.lock().runtime.connection_mut(), hook, destructor).0
 }
 
 #[unsafe(no_mangle)]

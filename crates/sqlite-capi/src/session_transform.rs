@@ -1042,6 +1042,54 @@ mod tests {
     const DELETE: &[u8] = b"T\x01\x01t\0\x09\0\x01\0\0\0\0\0\0\0\x2a";
 
     #[test]
+    fn denied_apply_savepoint_clears_foreign_key_deferral_without_publishing_rebase() {
+        unsafe extern "C" fn authorize(
+            arg: *mut c_void,
+            action: c_int,
+            operation: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+        ) -> c_int {
+            let calls = unsafe { &mut *arg.cast::<Vec<Vec<u8>>>() };
+            if matches!(action, abi::SQLITE_SAVEPOINT | abi::SQLITE_PRAGMA) {
+                calls.push(unsafe { c_bytes(operation) }.unwrap().to_vec());
+                if action == abi::SQLITE_SAVEPOINT && calls.last().unwrap() == b"BEGIN" {
+                    return abi::SQLITE_DENY;
+                }
+            }
+            SQLITE_OK
+        }
+
+        unsafe extern "C" fn omit(_: *mut c_void, _: c_int, _: *mut sqlite3_changeset_iter) -> c_int {
+            abi::SQLITE_CHANGESET_OMIT
+        }
+
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(abi::sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(abi::sqlite3_exec(db, c"BEGIN; PRAGMA defer_foreign_keys=ON".as_ptr(), None,
+                ptr::null_mut(), ptr::null_mut()), SQLITE_OK);
+            let mut calls = Vec::<Vec<u8>>::new();
+            let (mut size, mut output) = (-1, ptr::dangling_mut::<c_void>());
+            assert_eq!(abi::sqlite3_set_authorizer(db, Some(authorize), ptr::from_mut(&mut calls).cast()), SQLITE_OK);
+            assert_eq!(sqlite3changeset_apply_v2(db, INSERT.len() as c_int, INSERT.as_ptr().cast_mut().cast(),
+                None, Some(omit), ptr::null_mut(), &mut output, &mut size, 0), abi::SQLITE_AUTH);
+            assert_eq!(abi::sqlite3_errcode(db), abi::SQLITE_AUTH);
+            assert_eq!((size, output), (-1, ptr::dangling_mut()));
+            assert_eq!(calls, [b"BEGIN".as_slice(), b"defer_foreign_keys", b"ROLLBACK", b"RELEASE"]);
+            assert_eq!(abi::sqlite3_set_authorizer(db, None, ptr::null_mut()), SQLITE_OK);
+            let mut stmt = ptr::null_mut();
+            assert_eq!(abi::sqlite3_prepare_v2(db, c"PRAGMA defer_foreign_keys".as_ptr(), -1,
+                &mut stmt, ptr::null_mut()), SQLITE_OK);
+            assert_eq!(abi::sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(abi::sqlite3_column_int(stmt, 0), 0);
+            assert_eq!(abi::sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(abi::sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
     fn rebase_allocation_failure_rolls_back_changeset_apply() {
         unsafe extern "C" fn omit(_: *mut c_void, kind: c_int, _: *mut sqlite3_changeset_iter) -> c_int {
             assert_eq!(kind, abi::SQLITE_CHANGESET_CONFLICT);

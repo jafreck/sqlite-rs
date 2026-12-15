@@ -1421,7 +1421,7 @@ mod tests {
     use crate::sqlite3::{
         sqlite3, sqlite3_stmt, SQLITE_LIMIT_COLUMN, SQLITE_LIMIT_LENGTH, SQLITE_OK,
         SQLITE_OPEN_CREATE, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_READWRITE,
-        SQLITE_ROW,
+        SQLITE_ROW, SQLITE_STMTSTATUS_VM_STEP,
     };
     use crate::statement::{
         sqlite3_bind_int, sqlite3_bind_parameter_count, sqlite3_bind_parameter_index,
@@ -1429,6 +1429,7 @@ mod tests {
         sqlite3_column_int, sqlite3_column_name, sqlite3_column_text, sqlite3_data_count,
         sqlite3_expanded_sql, sqlite3_finalize,
         sqlite3_prepare_v2, sqlite3_reset, sqlite3_step, sqlite3_stmt_busy, sqlite3_stmt_explain,
+        sqlite3_stmt_status,
     };
     use std::ffi::{CStr, CString};
     use std::sync::mpsc;
@@ -1448,6 +1449,7 @@ mod tests {
         parameter_name: *const c_char,
         parameter_index: c_int,
         busy: c_int,
+        vm_steps: c_int,
         expanded_matches: bool,
         names: [*const c_char; 3],
         limits: [c_int; 3],
@@ -1492,6 +1494,7 @@ mod tests {
             queries.parameter_index =
                 unsafe { sqlite3_bind_parameter_index(queries.stmt, c":n".as_ptr()) };
             queries.busy = unsafe { sqlite3_stmt_busy(queries.stmt) };
+            queries.vm_steps = unsafe { sqlite3_stmt_status(queries.stmt, SQLITE_STMTSTATUS_VM_STEP, 0) };
             let expanded = unsafe { sqlite3_expanded_sql(queries.stmt) };
             queries.expanded_matches =
                 unsafe { c_bytes(expanded) } == Some(b"SELECT x AS first, 17 FROM t WHERE NULL IS NULL");
@@ -1658,6 +1661,7 @@ mod tests {
                     parameter_name: ptr::null(),
                     parameter_index: -1,
                     busy: -1,
+                    vm_steps: -1,
                     expanded_matches: false,
                     names: [ptr::null(); 3],
                     limits: [0; 3],
@@ -1665,6 +1669,8 @@ mod tests {
                     filenames: [ptr::null(); 3],
                 };
                 assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+                let vm_steps = sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_VM_STEP, 0);
+                assert!(vm_steps > 0);
                 let (mut used, mut peak) = (-1, -1);
                 assert_eq!(
                     sqlite3_db_status64(
@@ -1693,6 +1699,7 @@ mod tests {
                 assert_eq!(c_bytes(output.parameter_name), Some(&b"?3"[..]));
                 assert_eq!(output.parameter_index, 1);
                 assert_eq!(output.busy, 1);
+                assert_eq!(output.vm_steps, vm_steps);
                 assert!(output.expanded_matches);
                 assert!(sqlite3_bind_parameter_name(stmt, 2).is_null());
                 assert_eq!(c_bytes(output.column_name), Some(&b"first"[..]));
@@ -1715,6 +1722,7 @@ mod tests {
                 assert_eq!(output.integer, 0);
                 assert!(output.text.is_null());
                 assert_eq!(output.busy, 0);
+                assert_eq!(output.vm_steps, sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_VM_STEP, 0));
                 assert_eq!(output.parameter_name, sqlite3_bind_parameter_name(stmt, 3));
                 assert_eq!(c_bytes(output.column_name), Some(&b"addr"[..]));
                 assert!(output.decltype.is_null());

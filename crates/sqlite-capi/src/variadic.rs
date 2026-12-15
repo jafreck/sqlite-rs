@@ -249,6 +249,13 @@ export_variadic!(
     "rsi"
 );
 export_variadic!(
+    sqlite3_vtab_config(db: *mut sqlite3, op: c_int) -> c_int,
+    vtab_config,
+    2,
+    "x2",
+    "rdx"
+);
+export_variadic!(
     sqlite3_str_appendf(string: *mut sqlite3_str, format: *const c_char) -> (),
     str_appendf,
     2,
@@ -643,6 +650,23 @@ unsafe extern "C" fn config(op: c_int, list: *mut RawVaList) -> c_int {
         }
     };
     code(main::sqlite3_config(request))
+}
+
+unsafe extern "C" fn vtab_config(db: *mut sqlite3, op: c_int, list: *mut RawVaList) -> c_int {
+    use engine::vtab::VtabConfig;
+    let Some(db) = (unsafe { Handle::get(db) }) else {
+        return misuse("vtab_config requires a connection");
+    };
+    let request = match op {
+        SQLITE_VTAB_CONSTRAINT_SUPPORT => {
+            VtabConfig::ConstraintSupport(unsafe { Arguments::new(list).next(false) })
+        }
+        SQLITE_VTAB_INNOCUOUS => VtabConfig::Innocuous,
+        SQLITE_VTAB_DIRECTONLY => VtabConfig::DirectOnly,
+        SQLITE_VTAB_USES_ALL_SCHEMAS => VtabConfig::UsesAllSchemas,
+        _ => return ResultCode::ERROR.0,
+    };
+    code(db.lock().runtime.configure_virtual_table(request))
 }
 
 unsafe extern "C" fn db_config(db: *mut sqlite3, op: c_int, list: *mut RawVaList) -> c_int {

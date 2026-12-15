@@ -24,6 +24,7 @@ struct Context<'a> {
     db: CallbackArg,
     error: Option<ResultCode>,
     result: DbResult<Mem<'static>>,
+    no_change: bool,
 }
 
 impl Context<'_> {
@@ -79,7 +80,17 @@ pub(super) fn with_context<T>(
     db: CallbackArg,
     call: impl FnOnce(*mut sqlite3_context) -> T,
 ) -> T {
-    let mut context = Context { native, arg, db, error: None, result: Ok(Mem::default()) };
+    with_result_context(native, arg, db, false, call)
+}
+
+pub(super) fn with_result_context<T>(
+    native: &mut dyn FunctionContext,
+    arg: CallbackArg,
+    db: CallbackArg,
+    no_change: bool,
+    call: impl FnOnce(*mut sqlite3_context) -> T,
+) -> T {
+    let mut context = Context { native, arg, db, error: None, result: Ok(Mem::default()), no_change };
     let result = call(ptr::from_mut(&mut context).cast());
     if let Some(code) = context.error {
         let error = context.result.and_then(|mut cell| {
@@ -99,12 +110,17 @@ pub(super) fn with_context<T>(
     result
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_vtab_nochange(ctx: *mut sqlite3_context) -> c_int {
+    c_int::from(!ctx.is_null() && unsafe { context(ctx) }.no_change)
+}
+
 unsafe fn context<'a>(ctx: *mut sqlite3_context) -> &'a mut Context<'a> {
     // Only the callback may access this handle, while its invocation is active.
     unsafe { &mut *ctx.cast() }
 }
 
-fn function_step(
+pub(super) fn function_step(
     callback: unsafe extern "C" fn(*mut sqlite3_context, c_int, *mut *mut sqlite3_value),
     arg: CallbackArg,
     db: CallbackArg,

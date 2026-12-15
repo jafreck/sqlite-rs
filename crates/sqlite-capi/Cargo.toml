@@ -8,6 +8,7 @@ name = "sqlite3_capi"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+compiler = { path = "../sqlite-compiler" }
 core = { path = "../core" }
 vfs = { path = "../sqlite-vfs" }
 storage = { path = "../sqlite-storage" }
