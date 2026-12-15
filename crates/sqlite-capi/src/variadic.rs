@@ -287,11 +287,67 @@ unsafe extern "C" fn str_appendf(
     format: *const c_char,
     list: *mut RawVaList,
 ) {
-    if let Some(format) = unsafe { c_bytes(format) } {
-        let mut args = unsafe { Arguments::new(list) };
-        args.prefix = unsafe { crate::string::sqlite3_str_length(string) };
-        unsafe { crate::string::append_format(string, format, &mut args) };
+    use crate::string::{append_bytes, append_format, sqlite3_str_length};
+
+    let Some(mut format) = (unsafe { c_bytes(format) }) else {
+        return;
+    };
+    let mut args = unsafe { Arguments::new(list) };
+    // Let the native formatter render each field, but commit it and any
+    // preceding literal to the live accumulator before the next field.
+    while let Some(percent) = format.iter().position(|&byte| byte == b'%') {
+        let (literal, rest) = format.split_at(percent);
+        unsafe { append_bytes(string, literal) };
+        let (end, conversion) = printf_field(rest);
+        match conversion {
+            Some(b'n') => {
+                args.prefix = unsafe { sqlite3_str_length(string) };
+                // %n emits nothing, so even a failed builder needs no allocation
+                // to consume the arguments and store the current length.
+                printf::vsnprintf_native(&mut [0], &rest[..end], &mut args)
+                    .expect("count-only printf field");
+            }
+            Some(b'd' | b'i' | b'u' | b'x' | b'X' | b'p' | b'o' | b'r' | b'f' | b'e' | b'E'
+                | b'g' | b'G' | b'c' | b'%' | b'z' | b's' | b'q' | b'Q' | b'w' | b'j' | b'J') => {
+                unsafe { append_format(string, &rest[..end], &mut args) };
+            }
+            _ => {
+                // Unknown or incomplete fields terminate the native formatter.
+                unsafe { append_format(string, rest, &mut args) };
+                return;
+            }
+        }
+        format = &rest[end..];
     }
+    unsafe { append_bytes(string, format) };
+}
+
+fn printf_field(format: &[u8]) -> (usize, Option<u8>) {
+    let mut at = 1;
+    while matches!(format.get(at), Some(b'-' | b'+' | b' ' | b'#' | b'!' | b'0' | b',')) {
+        at += 1;
+    }
+    let skip_number = |at: &mut usize| {
+        if format.get(*at) == Some(&b'*') {
+            *at += 1;
+        } else {
+            while format.get(*at).is_some_and(u8::is_ascii_digit) {
+                *at += 1;
+            }
+        }
+    };
+    skip_number(&mut at);
+    if format.get(at) == Some(&b'.') {
+        at += 1;
+        skip_number(&mut at);
+    }
+    for _ in 0..2 {
+        if format.get(at) == Some(&b'l') {
+            at += 1;
+        }
+    }
+    let conversion = format.get(at).copied();
+    (at + usize::from(conversion.is_some()), conversion)
 }
 
 #[unsafe(no_mangle)]

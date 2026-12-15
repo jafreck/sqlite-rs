@@ -1419,8 +1419,11 @@ mod tests {
     };
     use crate::exec::sqlite3_exec;
     use crate::sqlite3::{
-        sqlite3, SQLITE_LIMIT_COLUMN, SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_OPEN_CREATE,
-        SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_READWRITE,
+        sqlite3, sqlite3_stmt, SQLITE_LIMIT_COLUMN, SQLITE_LIMIT_LENGTH, SQLITE_OK,
+        SQLITE_OPEN_CREATE, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_READWRITE,
+    };
+    use crate::statement::{
+        sqlite3_column_count, sqlite3_finalize, sqlite3_prepare_v2, sqlite3_stmt_explain,
     };
     use std::ffi::{CStr, CString};
     use std::sync::mpsc;
@@ -1428,6 +1431,8 @@ mod tests {
     const READ_SCHEMA_NAMES: c_int = 9999;
     struct ConnectionQueries {
         db: *mut sqlite3,
+        stmt: *mut sqlite3_stmt,
+        columns: c_int,
         names: [*const c_char; 3],
         limits: [c_int; 3],
         txn: [c_int; 3],
@@ -1453,6 +1458,7 @@ mod tests {
     unsafe extern "C" fn control(file: *mut sqlite3_file, op: c_int, arg: *mut c_void) -> c_int {
         if op == READ_SCHEMA_NAMES {
             let queries = unsafe { &mut *arg.cast::<ConnectionQueries>() };
+            queries.columns = unsafe { sqlite3_column_count(queries.stmt) };
             for (index, name) in [0, 2, -1].into_iter().zip(&mut queries.names) {
                 *name = unsafe { sqlite3_db_name(queries.db, index) };
             }
@@ -1586,8 +1592,15 @@ mod tests {
                 assert_eq!(exec(c"BEGIN IMMEDIATE"), SQLITE_OK);
                 let filename = sqlite3_db_filename(db, c"main".as_ptr());
                 assert!(!filename.is_null());
+                let mut stmt = ptr::null_mut();
+                assert_eq!(
+                    sqlite3_prepare_v2(db, c"SELECT 1, 2".as_ptr(), -1, &mut stmt, ptr::null_mut()),
+                    SQLITE_OK
+                );
                 let mut output = ConnectionQueries {
                     db,
+                    stmt,
+                    columns: -1,
                     names: [ptr::null(); 3],
                     limits: [0; 3],
                     txn: [0; 3],
@@ -1605,6 +1618,16 @@ mod tests {
                 assert_eq!(output.limits, [4096, 80, -1]);
                 assert_eq!(output.txn, [2, 2, -1]);
                 assert_eq!(output.filenames, [filename, filename, ptr::null()]);
+                assert_eq!(output.columns, 2);
+                assert_eq!(sqlite3_stmt_explain(stmt, 1), SQLITE_OK);
+                assert_eq!(
+                    sqlite3_file_control(
+                        db, ptr::null(), READ_SCHEMA_NAMES, ptr::from_mut(&mut output).cast(),
+                    ),
+                    SQLITE_OK
+                );
+                assert_eq!(output.columns, 8);
+                assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
                 assert_eq!(exec(c"ROLLBACK"), SQLITE_OK);
                 assert_eq!(sqlite3_close(db), SQLITE_OK);
                 std::fs::remove_file(path).unwrap();

@@ -35,6 +35,7 @@ pub(super) struct HandleStmt {
     pub(super) id: StatementId,
     sql: Option<Vec<u8>>,
     parameters: c_int,
+    columns: AtomicI32,
     readonly: AtomicBool,
     explain: AtomicI32,
     strings: Mutex<StatementStrings>,
@@ -57,6 +58,7 @@ impl OwnedStmt {
             id,
             sql,
             parameters,
+            columns: AtomicI32::new(statement.column_count() as c_int),
             readonly: AtomicBool::new(statement.readonly()),
             explain: AtomicI32::new(statement.is_explain()),
             strings: Mutex::default(),
@@ -200,6 +202,7 @@ pub(super) fn with_traced_statement(
                 .ok()
         }),
         parameters: 0,
+        columns: AtomicI32::new(0),
         readonly: AtomicBool::new(false),
         explain: AtomicI32::new(0),
         strings: Mutex::default(),
@@ -356,6 +359,8 @@ impl HandleStmt {
             run(&mut state.runtime)
         };
         if let Ok(stmt) = state.runtime.statement(self.id) {
+            self.columns
+                .store(stmt.column_count() as c_int, Ordering::Relaxed);
             self.readonly.store(stmt.readonly(), Ordering::Relaxed);
         }
         // ResultRow immediately yields to this caller. The live row, including
@@ -649,6 +654,8 @@ pub unsafe extern "C" fn sqlite3_stmt_explain(stmt: *mut sqlite3_stmt, mode: c_i
         native.explain(host, mode, include_triggers)?;
         if native.is_explain() != old_mode {
             stmt.explain.store(native.is_explain(), Ordering::Relaxed);
+            stmt.columns
+                .store(native.column_count() as c_int, Ordering::Relaxed);
             stmt.readonly.store(native.readonly(), Ordering::Relaxed);
             stmt.strings.lock().expect("C statement metadata").clear_columns();
         }
@@ -1067,10 +1074,9 @@ fn expanded_c_string(expanded: Result<&Option<Vec<u8>>, &DbError>) -> *mut c_cha
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int {
     unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| {
-        stmt.traced_metadata().map_or_else(
-            || inspect(stmt, |native| native.column_count() as c_int),
-            |(columns, _)| columns,
-        )
+        // A VFS callback can inspect this while its caller holds the runtime.
+        let _admission = stmt.db.admit();
+        stmt.columns.load(Ordering::Relaxed)
     })
 }
 

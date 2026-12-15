@@ -523,6 +523,24 @@ static void check_variadic_api(void) {
     assert(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, 0, NULL) == SQLITE_OK);
     assert(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, -1, &enabled) == SQLITE_OK);
     assert(enabled == 0);
+
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 64);
+    sqlite3_str *str = sqlite3_str_new(db);
+    char format[65 + sizeof("%n")];
+    memset(format, 'x', sizeof(format) - sizeof("%n"));
+    memcpy(format + sizeof(format) - sizeof("%n"), "%n", sizeof("%n"));
+    int after = -1;
+    sqlite3_str_appendf(str, format, &after);
+    assert(after == 0 && sqlite3_str_errcode(str) == SQLITE_TOOBIG);
+    assert(sqlite3_str_finish(str) == NULL);
+
+    str = sqlite3_str_new(db);
+    sqlite3_str_appendall(str, "pre");
+    int before = -1;
+    after = -1;
+    sqlite3_str_appendf(str, "%d%n%*s%.*n", 42, &before, 64, "", 3, &after);
+    assert(before == 5 && after == 0 && sqlite3_str_length(str) == 0);
+    assert(sqlite3_str_errcode(str) == SQLITE_TOOBIG && sqlite3_str_finish(str) == NULL);
     assert(sqlite3_close(db) == SQLITE_OK);
 }
 

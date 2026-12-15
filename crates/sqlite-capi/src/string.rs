@@ -56,8 +56,11 @@ impl Builder {
         if count == 0 || self.error != SQLITE_OK {
             return;
         }
-        let len = self.len + count;
-        let needed = len + 1;
+        let Some(needed) = self.len.checked_add(count).and_then(|len| len.checked_add(1)) else {
+            self.fail(SQLITE_TOOBIG);
+            return;
+        };
+        let len = needed - 1;
         if needed > self.capacity {
             if needed > self.limit {
                 self.fail(SQLITE_TOOBIG);
@@ -80,6 +83,12 @@ impl Builder {
         fill(unsafe { self.text.add(self.len) });
         unsafe { self.text.add(len).write(0) };
         self.len = len;
+    }
+
+    fn append_bytes(&mut self, bytes: &[u8]) {
+        self.append(bytes.len(), |out| unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast(), bytes.len());
+        });
     }
 }
 
@@ -210,14 +219,19 @@ pub(super) unsafe fn append_format(
     format: &[u8],
     arguments: &mut dyn core::printf::NativePrintfArguments,
 ) {
-    let Some(state) = (unsafe { builder(string) }).filter(|state| state.error == SQLITE_OK) else {
-        return;
-    };
-    match core::printf::vmprintf_native(format, arguments) {
-        Ok(text) => state.append(text.len(), |out| unsafe {
-            ptr::copy_nonoverlapping(text.as_ptr(), out.cast(), text.len())
-        }),
-        Err(error) => state.fail(error.code.0),
+    let result = core::printf::vmprintf_native(format, arguments);
+    if let Some(state) = unsafe { builder(string) } {
+        match result {
+            Ok(text) => state.append_bytes(&text),
+            Err(error) if state.error == SQLITE_OK => state.fail(error.code.0),
+            Err(_) => {} // Preserve the first accumulator error.
+        }
+    }
+}
+
+pub(super) unsafe fn append_bytes(string: *mut sqlite3_str, bytes: &[u8]) {
+    if let Some(state) = unsafe { builder(string) } {
+        state.append_bytes(bytes);
     }
 }
 
