@@ -1,5 +1,5 @@
 use crate::connection::Handle;
-use crate::library::{c_bytes, log, misuse, sqlite3_free, sqlite3_malloc64, CallbackArg};
+use crate::library::{c_bytes, c_utf16, log, misuse, sqlite3_free, sqlite3_malloc64, CallbackArg};
 use crate::sqlite3::{
     sqlite3, sqlite3_context, sqlite3_destructor_type, sqlite3_value, Destructor, DestructorCallback,
     SqlFinal, SqlFunction, SQLITE_NULL, SQLITE_UTF16, SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_UTF8,
@@ -12,7 +12,7 @@ use core::sqliteint::{
 };
 use core::vdbemem::Mem;
 use engine::main::part_01::{self as main, FunctionCallbacks};
-use std::ffi::{c_char, c_double, c_int, c_uchar, c_void};
+use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::Arc;
@@ -21,6 +21,22 @@ use vm::vdbeapi;
 struct Context<'a> {
     native: &'a mut dyn FunctionContext,
     arg: CallbackArg,
+    db: CallbackArg,
+    error: Option<DbError>,
+}
+
+pub(super) fn with_context<T>(
+    native: &mut dyn FunctionContext,
+    arg: CallbackArg,
+    db: CallbackArg,
+    call: impl FnOnce(*mut sqlite3_context) -> T,
+) -> T {
+    let mut context = Context { native, arg, db, error: None };
+    let result = call(ptr::from_mut(&mut context).cast());
+    if let Some(error) = context.error {
+        context.native.set_error(error);
+    }
+    result
 }
 
 unsafe fn context<'a>(ctx: *mut sqlite3_context) -> &'a mut Context<'a> {
@@ -31,6 +47,7 @@ unsafe fn context<'a>(ctx: *mut sqlite3_context) -> &'a mut Context<'a> {
 fn function_step(
     callback: unsafe extern "C" fn(*mut sqlite3_context, c_int, *mut *mut sqlite3_value),
     arg: CallbackArg,
+    db: CallbackArg,
 ) -> FunctionStep {
     let step: MutableFunctionStep = Arc::new(move |ctx: &mut dyn MutableFunctionContext<'_>| {
         let count = ctx.arguments().len();
@@ -44,15 +61,10 @@ fn function_step(
                 .iter_mut()
                 .map(|value| ptr::from_mut(value).cast()),
         );
-        let mut context = Context { native: ctx, arg };
         // The argument cells belong to the VM and outlive this entire invocation.
-        unsafe {
-            callback(
-                ptr::from_mut(&mut context).cast(),
-                count as c_int,
-                argv.as_mut_ptr(),
-            );
-        }
+        with_context(ctx, arg, db, |context| unsafe {
+            callback(context, count as c_int, argv.as_mut_ptr());
+        });
     });
     Arc::new(move |ctx, _| ctx.request_mutable_step(&step))
 }
@@ -60,10 +72,10 @@ fn function_step(
 fn function_final(
     callback: unsafe extern "C" fn(*mut sqlite3_context),
     arg: CallbackArg,
+    db: CallbackArg,
 ) -> FunctionFinal {
     Arc::new(move |native| {
-        let mut context = Context { native, arg };
-        unsafe { callback(ptr::from_mut(&mut context).cast()) };
+        with_context(native, arg, db, |context| unsafe { callback(context) });
     })
 }
 
@@ -99,11 +111,12 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
     let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
         return misuse("create_function requires a connection and name");
     };
+    let db = CallbackArg(db.cast());
     let callbacks = match (scalar, step, finalize) {
-        (Some(scalar), None, None) => FunctionCallbacks::Scalar(function_step(scalar, arg)),
+        (Some(scalar), None, None) => FunctionCallbacks::Scalar(function_step(scalar, arg, db)),
         (None, Some(step), Some(finalize)) => FunctionCallbacks::Aggregate {
-            step: function_step(step, arg),
-            finalize: function_final(finalize, arg),
+            step: function_step(step, arg, db),
+            finalize: function_final(finalize, arg, db),
         },
         (None, None, None) => FunctionCallbacks::Remove,
         _ => return misuse("invalid scalar or aggregate callback combination"),
@@ -144,17 +157,18 @@ pub unsafe extern "C" fn sqlite3_create_window_function(
     let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
         return misuse("create_window_function requires a connection and name");
     };
+    let db = CallbackArg(db.cast());
     let callbacks = match (step, finalize, value, inverse) {
         (Some(step), Some(finalize), Some(value), Some(inverse)) => Some((
-            function_step(step, arg),
-            function_final(finalize, arg),
+            function_step(step, arg, db),
+            function_final(finalize, arg, db),
             Some(WindowCallbacks {
-                value: function_final(value, arg),
-                inverse: function_step(inverse, arg),
+                value: function_final(value, arg, db),
+                inverse: function_step(inverse, arg, db),
             }),
         )),
         (Some(step), Some(finalize), None, None) => {
-            Some((function_step(step, arg), function_final(finalize, arg), None))
+            Some((function_step(step, arg, db), function_final(finalize, arg, db), None))
         }
         (None, None, None, None) => None,
         _ => return misuse("invalid window callback combination"),
@@ -178,6 +192,11 @@ pub unsafe extern "C" fn sqlite3_create_window_function(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_user_data(ctx: *mut sqlite3_context) -> *mut c_void {
     unsafe { context(ctx) }.arg.get()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_context_db_handle(ctx: *mut sqlite3_context) -> *mut sqlite3 {
+    unsafe { context(ctx) }.db.get().cast()
 }
 
 struct AggregateBuffer(NonNull<c_void>);
@@ -246,6 +265,9 @@ value_api!(sqlite3_value_int64, i64, 0, |value| Ok(
 value_api!(sqlite3_value_bytes, c_int, 0, |value| {
     vdbeapi::value_bytes(value, Encoding::Utf8).map(|n| n as c_int)
 });
+value_api!(sqlite3_value_bytes16, c_int, 0, |value| {
+    vdbeapi::value_bytes(value, SQLITE_UTF16NATIVE).map(|n| n as c_int)
+});
 value_api!(sqlite3_value_blob, *const c_void, ptr::null(), |value| {
     vdbeapi::value_blob(value).map(|bytes| bytes.map_or(ptr::null(), |bytes| bytes.as_ptr().cast()))
 });
@@ -259,6 +281,37 @@ value_api!(
             .map(|bytes| bytes.map_or(ptr::null(), <[u8]>::as_ptr))
     }
 );
+
+macro_rules! value_text16 {
+    ($api:ident, $encoding:expr) => {
+        value_api!($api, *const c_void, ptr::null(), |value: &mut Mem<'_>| {
+            value.terminated_text($encoding)
+                .map(|bytes| bytes.map_or(ptr::null(), |bytes| bytes.as_ptr().cast()))
+        });
+    };
+}
+value_text16!(sqlite3_value_text16, SQLITE_UTF16NATIVE);
+value_text16!(sqlite3_value_text16le, Encoding::Utf16Le);
+value_text16!(sqlite3_value_text16be, Encoding::Utf16Be);
+value_api!(sqlite3_value_encoding, c_int, 0, |value| {
+    Ok(vdbeapi::value_encoding(value) as c_int)
+});
+value_api!(sqlite3_value_subtype, c_uint, 0, |value| Ok(vdbeapi::value_subtype(value)));
+value_api!(sqlite3_value_frombind, c_int, 0, |value| Ok(vdbeapi::value_frombind(value).into()));
+value_api!(sqlite3_value_nochange, c_int, 0, |value| Ok(vdbeapi::value_nochange(value).into()));
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_dup(value: *const sqlite3_value) -> *mut sqlite3_value {
+    value_result(vdbeapi::value_dup(unsafe { value.cast::<Mem<'_>>().as_ref() }), None)
+        .map_or(ptr::null_mut(), |value| Box::into_raw(Box::new(value)).cast())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_free(value: *mut sqlite3_value) {
+    if let Some(value) = NonNull::new(value.cast::<Mem<'static>>()) {
+        drop(unsafe { Box::from_raw(value.as_ptr()) });
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_pointer(
@@ -287,6 +340,51 @@ result_value!(sqlite3_result_null, Value::Null);
 result_value!(sqlite3_result_int, Value::Integer(i64::from(value)), value: c_int);
 result_value!(sqlite3_result_int64, Value::Integer(value), value: i64);
 result_value!(sqlite3_result_double, Value::Real(value), value: c_double);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_value(ctx: *mut sqlite3_context, value: *mut sqlite3_value) {
+    let native = &mut *unsafe { context(ctx) }.native;
+    if let Some(value) = unsafe { value.cast::<Mem<'_>>().as_ref() } {
+        native.set_result_value(value.callback_value());
+    } else {
+        native.set_result(Value::Null);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_subtype(ctx: *mut sqlite3_context, subtype: c_uint) {
+    unsafe { context(ctx) }.native.set_result_subtype(subtype as u8);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_error_nomem(ctx: *mut sqlite3_context) {
+    let ctx = unsafe { context(ctx) };
+    ctx.error = None;
+    ctx.native.set_error_nomem();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_error_toobig(ctx: *mut sqlite3_context) {
+    let ctx = unsafe { context(ctx) };
+    ctx.error = None;
+    result_too_big(ctx.native);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_zeroblob64(ctx: *mut sqlite3_context, size: u64) -> c_int {
+    let native = &mut *unsafe { context(ctx) }.native;
+    if size > native.result_length_limit() as u64 {
+        unsafe { sqlite3_result_error_toobig(ctx) };
+        return ResultCode::TOOBIG.0;
+    }
+    native.set_result(Value::ZeroBlob(size));
+    ResultCode::OK.0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_zeroblob(ctx: *mut sqlite3_context, size: c_int) {
+    unsafe { sqlite3_result_zeroblob64(ctx, size.max(0) as u64) };
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_pointer(
@@ -318,9 +416,28 @@ pub unsafe extern "C" fn sqlite3_result_error(
     } else {
         unsafe { c_bytes(message) }.unwrap_or_default()
     };
-    unsafe { context(ctx) }
-        .native
-        .set_error(DbError::from_bytes(ResultCode::ERROR, text));
+    let ctx = unsafe { context(ctx) };
+    let mut owned = Vec::new();
+    if owned.try_reserve_exact(text.len()).is_err() {
+        ctx.native.set_error_nomem();
+        return;
+    }
+    owned.extend_from_slice(text);
+    ctx.error = Some(DbError::from_bytes(ResultCode::ERROR, owned));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_error_code(ctx: *mut sqlite3_context, code: c_int) {
+    let ctx = unsafe { context(ctx) };
+    if code <= 0 {
+        if let Some(error) = ctx.error.take() {
+            ctx.native.set_result_transient(error.message_bytes(), Some(Encoding::Utf8));
+        }
+    } else if let Some(error) = &mut ctx.error {
+        error.code = ResultCode(code);
+    } else {
+        ctx.error = Some(DbError::new(ResultCode(code), main::sqlite3_errstr(ResultCode(code))));
+    }
 }
 
 fn result_too_big(ctx: &mut dyn FunctionContext) {
@@ -438,6 +555,27 @@ pub unsafe extern "C" fn sqlite3_result_text64(
     };
     unsafe { result_bytes(ctx, text.cast(), size, Some(encoding), destroy) };
 }
+
+macro_rules! result_text16 {
+    ($api:ident, $encoding:expr) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $api(
+            ctx: *mut sqlite3_context,
+            text: *const c_void,
+            size: c_int,
+            destroy: sqlite3_destructor_type,
+        ) {
+            let size = usize::try_from(size).map_or_else(
+                |_| unsafe { c_utf16(text) }.map_or(0, <[u8]>::len),
+                |size| size & !1,
+            );
+            unsafe { result_bytes(ctx, text, size as u64, Some($encoding), destroy) };
+        }
+    };
+}
+result_text16!(sqlite3_result_text16, SQLITE_UTF16NATIVE);
+result_text16!(sqlite3_result_text16be, Encoding::Utf16Be);
+result_text16!(sqlite3_result_text16le, Encoding::Utf16Le);
 
 #[cfg(test)]
 mod tests {

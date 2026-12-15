@@ -1194,6 +1194,7 @@ pub struct Fts5ExtensionApi {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct fts5_tokenizer {
     pub xCreate: Fts5TokenizerCreate,
     pub xDelete: Option<unsafe extern "C" fn(*mut Fts5Tokenizer)>,
@@ -1210,6 +1211,7 @@ pub struct fts5_tokenizer {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct fts5_tokenizer_v2 {
     pub iVersion: c_int,
     pub xCreate: Fts5TokenizerCreate,

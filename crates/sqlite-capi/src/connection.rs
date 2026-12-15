@@ -26,9 +26,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use vfs::os::{FileControl, LockLevel};
 
+#[path = "fts5.rs"]
+mod fts5;
 #[path = "tokenizer.rs"]
 mod tokenizer;
 use tokenizer::TokenizerHost;
@@ -37,6 +39,7 @@ pub(super) struct Handle {
     runtime: Mutex<Option<ConnectionRuntime>>,
     opening: AtomicBool,
     pub(super) hooks: Mutex<crate::hooks::HookArgs>,
+    fts5: OnceLock<fts5::Api>,
     error_message: Mutex<Vec<u8>>,
     lock_proxy_path: Mutex<Vec<u8>>,
     admission: Option<CMutex>,
@@ -116,6 +119,7 @@ impl Handle {
             runtime: Mutex::new(None),
             opening: AtomicBool::new(opening),
             hooks: Mutex::default(),
+            fts5: OnceLock::new(),
             error_message: Mutex::default(),
             lock_proxy_path: Mutex::default(),
             admission: main::sqlite3_db_mutex(runtime.connection())
@@ -199,9 +203,9 @@ fn opened(begin: impl FnOnce(Arc<TokenizerHost>) -> RuntimeOpening) -> (c_int, *
         });
         crate::extensions::set_sql_extension_invoker(db, runtime);
         let _admission = handle.admit();
-        let result = unsafe {
+        let result = fts5::install(&handle, address, runtime).and_then(|()| unsafe {
             with_callback_runtime(db, runtime, || crate::extensions::run_auto_extensions(db))
-        };
+        });
         let RuntimeOpenOutcome { code, connection } = opening.complete(result);
         if let Some(runtime) = connection {
             *handle.runtime.lock().expect("C connection state") = Some(runtime);

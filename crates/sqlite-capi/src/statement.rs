@@ -1,13 +1,16 @@
 //! C statement handles retain their native connection through finalization.
 
 use super::connection::Handle;
-use super::library::{c_bytes, c_utf16, code, misuse, terminated, CallbackArg};
+use super::library::{alloc_string, c_bytes, c_utf16, code, log, misuse, terminated, CallbackArg};
 use super::sqlite3::{
     sqlite3, sqlite3_destructor_type, sqlite3_stmt, sqlite3_value, Destructor, DestructorCallback,
     SQLITE_DONE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW,
     SQLITE_UTF16, SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_UTF8, SQLITE_UTF8_ZT,
 };
-use core::sqliteint::{DbError, DbResult, Encoding, FuncDestructor, ResultCode, StatementId, StepOutcome};
+use core::sqliteint::{
+    DbError, DbResult, Encoding, FuncDestructor, ResultCode, StatementId, StepOutcome,
+    SQLITE_UTF16NATIVE,
+};
 use core::vdbemem::{ByteLength, ByteSource};
 use engine::main::part_01::sqlite3_set_errmsg;
 use engine::ConnectionRuntime;
@@ -24,6 +27,7 @@ pub(super) struct HandleStmt {
     db: Arc<Handle>,
     pub(super) id: StatementId,
     sql: Option<Vec<u8>>,
+    parameters: c_int,
     strings: Mutex<StatementStrings>,
     trace_only: bool,
 }
@@ -64,6 +68,7 @@ pub(super) fn with_traced_statement(
                 .inspect_err(|error| super::library::log(error.code, error.message_bytes()))
                 .ok()
         }),
+        parameters: 0,
         strings: Mutex::default(),
         trace_only: true,
     };
@@ -157,8 +162,11 @@ impl StatementStrings {
 
 impl HandleStmt {
     pub(super) fn new(db: Arc<Handle>, id: StatementId, runtime: &ConnectionRuntime) -> DbResult<Self> {
-        let sql = runtime.statement(id)?.sql().map(terminated).transpose()?;
-        Ok(Self { db, id, sql, strings: Mutex::default(), trace_only: false })
+        let statement = runtime.statement(id)?;
+        let sql = statement.sql().map(terminated).transpose()?;
+        // Reprepare recompiles the same SQL, so the parameter count is invariant.
+        let parameters = statement.parameter_count() as c_int;
+        Ok(Self { db, id, sql, parameters, strings: Mutex::default(), trace_only: false })
     }
 
     pub(super) fn with_trace<T>(&self, run: impl FnOnce(&mut ConnectionRuntime) -> T) -> T {
@@ -550,14 +558,25 @@ unsafe fn bind_data(
                             unsafe { slice::from_raw_parts(data.cast::<u8>(), n) }
                         }
                         ByteLength::NulTerminated => {
-                            let bytes = unsafe { CStr::from_ptr(data.cast()) }.to_bytes_with_nul();
-                            if bytes.len() - 1 > limit {
-                                return Err(DbError::new(
-                                    ResultCode::TOOBIG,
-                                    "string or blob too big",
-                                ));
+                            if matches!(text, Some(TextEncoding::Utf16Native)) {
+                                let len = unsafe { c_utf16(data) }.expect("non-null text").len();
+                                if len > limit {
+                                    return Err(DbError::new(
+                                        ResultCode::TOOBIG,
+                                        "string or blob too big",
+                                    ));
+                                }
+                                unsafe { slice::from_raw_parts(data.cast::<u8>(), len + 2) }
+                            } else {
+                                let bytes = unsafe { CStr::from_ptr(data.cast()) }.to_bytes_with_nul();
+                                if bytes.len() - 1 > limit {
+                                    return Err(DbError::new(
+                                        ResultCode::TOOBIG,
+                                        "string or blob too big",
+                                    ));
+                                }
+                                bytes
                             }
-                            bytes
                         }
                     };
                     // C lifetime promises cannot be represented by a Rust 'static
@@ -625,6 +644,19 @@ pub unsafe extern "C" fn sqlite3_bind_text(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_bind_text16(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    text: *const c_void,
+    length: c_int,
+    destroy: sqlite3_destructor_type,
+) -> c_int {
+    let length =
+        usize::try_from(length).map_or(ByteLength::NulTerminated, |n| ByteLength::Exact(n & !1));
+    unsafe { bind_data(stmt, index, text, length, Some(TextEncoding::Utf16Native), destroy) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_text64(
     stmt: *mut sqlite3_stmt,
     index: c_int,
@@ -669,9 +701,7 @@ fn inspect(stmt: &HandleStmt, read: impl FnOnce(&Statement) -> c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_parameter_count(stmt: *mut sqlite3_stmt) -> c_int {
-    unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| {
-        inspect(stmt, |native| native.parameter_count() as c_int)
-    })
+    unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| stmt.parameters)
 }
 
 #[unsafe(no_mangle)]
@@ -701,6 +731,31 @@ pub unsafe extern "C" fn sqlite3_sql(stmt: *mut sqlite3_stmt) -> *const c_char {
     unsafe { HandleStmt::get(stmt) }
         .and_then(|stmt| stmt.sql.as_ref())
         .map_or(ptr::null(), |sql| sql.as_ptr().cast())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_expanded_sql(stmt: *mut sqlite3_stmt) -> *mut c_char {
+    let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+        return ptr::null_mut();
+    };
+    if stmt.trace_only || stmt.traced_metadata().is_some() {
+        misuse("expanded_sql cannot borrow the running statement from a trace callback");
+        return ptr::null_mut();
+    }
+    let expanded = {
+        let state = stmt.db.lock();
+        let runtime = &state.runtime;
+        let length_limit = runtime.connection().limits[0] as u32;
+        runtime.statement(stmt.id).and_then(|native| native.expanded_sql(0, length_limit))
+    };
+    match expanded {
+        Ok(Some(sql)) => alloc_string(&sql),
+        Ok(None) => ptr::null_mut(),
+        Err(error) => {
+            log(error.code, error.message_bytes());
+            ptr::null_mut()
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -788,6 +843,14 @@ column_result!(
     Encoding::Utf8
 );
 column_result!(
+    sqlite3_column_bytes16,
+    column_bytes,
+    c_int,
+    0,
+    |n| n as c_int,
+    SQLITE_UTF16NATIVE
+);
+column_result!(
     sqlite3_column_blob,
     column_blob,
     *const c_void,
@@ -803,6 +866,14 @@ column_result!(
     ptr::null(),
     |data: Option<&[u8]>| data.map_or(ptr::null(), <[u8]>::as_ptr),
     Encoding::Utf8
+);
+column_result!(
+    sqlite3_column_text16,
+    column_terminated_text,
+    *const c_void,
+    ptr::null(),
+    |data: Option<&[u8]>| data.map_or(ptr::null(), |bytes| bytes.as_ptr().cast()),
+    SQLITE_UTF16NATIVE
 );
 
 #[unsafe(no_mangle)]

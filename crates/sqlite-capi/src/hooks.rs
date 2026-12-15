@@ -670,13 +670,15 @@ mod tests {
     #[test]
     fn trace_v2_reports_outer_metadata_and_native_nested_statements() {
         use crate::statement::{
-            sqlite3_column_count, sqlite3_column_name, sqlite3_db_handle, sqlite3_sql,
+            sqlite3_bind_parameter_count, sqlite3_column_count, sqlite3_column_name,
+            sqlite3_db_handle, sqlite3_sql,
         };
         use std::collections::HashMap;
 
         struct Trace {
             db: *mut sqlite3,
             select_columns: c_int,
+            select_parameters: c_int,
             select_name: Option<Vec<u8>>,
             nested: HashMap<usize, Vec<u8>>,
             nested_rows: usize,
@@ -696,8 +698,9 @@ mod tests {
             match kind as c_int {
                 SQLITE_TRACE_STMT => {
                     let sql = unsafe { c_bytes(detail.cast()) }.unwrap();
-                    if sql == b"SELECT 1 AS n" {
+                    if sql == b"SELECT ?1 AS n" {
                         trace.select_columns = unsafe { sqlite3_column_count(stmt) };
+                        trace.select_parameters = unsafe { sqlite3_bind_parameter_count(stmt) };
                         trace.select_name =
                             unsafe { c_bytes(sqlite3_column_name(stmt, 0)) }.map(<[u8]>::to_vec);
                     } else if let Some(sql) = sql.strip_prefix(b"-- ") {
@@ -728,8 +731,8 @@ mod tests {
                 ResultCode::OK.0,
             );
             let mut trace_state = Trace {
-                db, select_columns: -1, select_name: None, nested: HashMap::new(), nested_rows: 0,
-                nested_profiles: 0,
+                db, select_columns: -1, select_parameters: -1, select_name: None,
+                nested: HashMap::new(), nested_rows: 0, nested_profiles: 0,
             };
             let mask = (SQLITE_TRACE_STMT | SQLITE_TRACE_ROW | SQLITE_TRACE_PROFILE) as c_uint;
             assert_eq!(
@@ -737,7 +740,7 @@ mod tests {
                 ResultCode::OK.0,
             );
             for sql in [
-                c"SELECT 1 AS n",
+                c"SELECT ?1 AS n",
                 c"INSERT INTO docs VALUES ('trace events')",
                 c"SELECT * FROM docs WHERE docs MATCH 'trace'",
             ] {
@@ -747,6 +750,7 @@ mod tests {
                 );
             }
             assert_eq!(trace_state.select_columns, 1);
+            assert_eq!(trace_state.select_parameters, 1);
             assert_eq!(trace_state.select_name.as_deref(), Some(b"n".as_slice()));
             assert!(trace_state.nested_profiles > 0);
             assert!(trace_state.nested_rows > 0);

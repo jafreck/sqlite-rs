@@ -443,6 +443,7 @@ implemented_slots! {
     }
     functions {
         aggregate_context => sqlite3_aggregate_context,
+        context_db_handle => sqlite3_context_db_handle,
         create_function => sqlite3_create_function,
         create_function_v2 => sqlite3_create_function_v2,
         create_window_function => sqlite3_create_window_function,
@@ -450,20 +451,40 @@ implemented_slots! {
         result_blob64 => sqlite3_result_blob64,
         result_double => sqlite3_result_double,
         result_error => sqlite3_result_error,
+        result_error_code => sqlite3_result_error_code,
+        result_error_nomem => sqlite3_result_error_nomem,
+        result_error_toobig => sqlite3_result_error_toobig,
         result_int => sqlite3_result_int,
         result_int64 => sqlite3_result_int64,
         result_null => sqlite3_result_null,
         result_pointer => sqlite3_result_pointer,
+        result_subtype => sqlite3_result_subtype,
         result_text => sqlite3_result_text,
+        result_text16 => sqlite3_result_text16,
+        result_text16be => sqlite3_result_text16be,
+        result_text16le => sqlite3_result_text16le,
         result_text64 => sqlite3_result_text64,
+        result_value => sqlite3_result_value,
+        result_zeroblob => sqlite3_result_zeroblob,
+        result_zeroblob64 => sqlite3_result_zeroblob64,
         user_data => sqlite3_user_data,
         value_blob => sqlite3_value_blob,
         value_bytes => sqlite3_value_bytes,
+        value_bytes16 => sqlite3_value_bytes16,
         value_double => sqlite3_value_double,
+        value_dup => sqlite3_value_dup,
+        value_encoding => sqlite3_value_encoding,
+        value_free => sqlite3_value_free,
+        value_frombind => sqlite3_value_frombind,
         value_int => sqlite3_value_int,
         value_int64 => sqlite3_value_int64,
+        value_nochange => sqlite3_value_nochange,
         value_pointer => sqlite3_value_pointer,
+        value_subtype => sqlite3_value_subtype,
         value_text => sqlite3_value_text,
+        value_text16 => sqlite3_value_text16,
+        value_text16be => sqlite3_value_text16be,
+        value_text16le => sqlite3_value_text16le,
         value_type => sqlite3_value_type,
     }
     hooks {
@@ -531,22 +552,26 @@ implemented_slots! {
         bind_parameter_name => sqlite3_bind_parameter_name,
         bind_pointer => sqlite3_bind_pointer,
         bind_text => sqlite3_bind_text,
+        bind_text16 => sqlite3_bind_text16,
         bind_text64 => sqlite3_bind_text64,
         bind_zeroblob => sqlite3_bind_zeroblob,
         bind_zeroblob64 => sqlite3_bind_zeroblob64,
         clear_bindings => sqlite3_clear_bindings,
         column_blob => sqlite3_column_blob,
         column_bytes => sqlite3_column_bytes,
+        column_bytes16 => sqlite3_column_bytes16,
         column_count => sqlite3_column_count,
         column_double => sqlite3_column_double,
         column_int => sqlite3_column_int,
         column_int64 => sqlite3_column_int64,
         column_name => sqlite3_column_name,
         column_text => sqlite3_column_text,
+        column_text16 => sqlite3_column_text16,
         column_type => sqlite3_column_type,
         column_value => sqlite3_column_value,
         data_count => sqlite3_data_count,
         db_handle => sqlite3_db_handle,
+        expanded_sql => sqlite3_expanded_sql,
         finalize => sqlite3_finalize,
         prepare => sqlite3_prepare,
         prepare16 => sqlite3_prepare16,
@@ -653,6 +678,50 @@ mod tests {
         };
         assert_eq!(invoke(Some(entry), &table), SQLITE_MISUSE);
         assert_eq!(invoke(Some(entry), &SQLITE3_APIS), SQLITE_OK);
+    }
+
+    #[test]
+    fn extension_table_preserves_utf16_parameters_and_callback_errors() {
+        use crate::sqlite3::SQLITE_TRANSIENT;
+        use std::ffi::CStr;
+
+        unsafe extern "C" fn reject(
+            ctx: *mut sqlite3_context,
+            argc: c_int,
+            argv: *mut *mut sqlite3_value,
+        ) {
+            let api = &SQLITE3_APIS;
+            unsafe {
+                assert_eq!(argc, 1);
+                assert_eq!(api.value_bytes16.unwrap()(*argv), 6);
+                assert_eq!(api.user_data.unwrap()(ctx), api.context_db_handle.unwrap()(ctx).cast());
+                api.result_error.unwrap()(ctx, c"rejected by extension".as_ptr(), -1);
+                api.result_error_code.unwrap()(ctx, crate::sqlite3::SQLITE_CONSTRAINT);
+            }
+        }
+
+        unsafe {
+            let api = &SQLITE3_APIS;
+            let mut db = ptr::null_mut();
+            assert_eq!(api.open.unwrap()(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(api.create_function.unwrap()(
+                db, c"reject".as_ptr(), 1, SQLITE_UTF8, db.cast(), Some(reject), None, None,
+            ), SQLITE_OK);
+            let mut stmt = ptr::null_mut();
+            assert_eq!(api.prepare_v2.unwrap()(
+                db, c"SELECT reject(?1)".as_ptr(), -1, &mut stmt, ptr::null_mut(),
+            ), SQLITE_OK);
+            let text = [u16::from(b'a'), u16::from(b'\''), 0x03b2, 0];
+            assert_eq!(api.bind_text16.unwrap()(stmt, 1, text.as_ptr().cast(), -1, SQLITE_TRANSIENT), SQLITE_OK);
+            let expanded = api.expanded_sql.unwrap()(stmt);
+            assert!(!expanded.is_null());
+            assert_eq!(CStr::from_ptr(expanded).to_bytes(), b"SELECT reject('a''\xce\xb2')");
+            api.free.unwrap()(expanded.cast());
+            assert_eq!(api.step.unwrap()(stmt), crate::sqlite3::SQLITE_CONSTRAINT);
+            assert_eq!(CStr::from_ptr(api.errmsg.unwrap()(db)).to_bytes(), b"rejected by extension");
+            assert_eq!(api.finalize.unwrap()(stmt), crate::sqlite3::SQLITE_CONSTRAINT);
+            assert_eq!(api.close.unwrap()(db), SQLITE_OK);
+        }
     }
 
     #[test]
