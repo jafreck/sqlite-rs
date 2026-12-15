@@ -256,7 +256,6 @@ pub(crate) trait Pager: Send {
     fn file_access(&self) -> Option<PagerFileAccess<'_>> {
         None
     }
-    fn vfs(&self) -> &dyn Vfs;
     fn file(&self) -> Option<&Mutex<OsFile>>;
     #[cfg(test)]
     fn journal_name(&self) -> Option<&FileName>;

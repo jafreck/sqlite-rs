@@ -629,10 +629,6 @@ impl PagerAccess {
         }
     }
 
-    pub fn vfs(&self) -> &dyn Vfs {
-        self.vfs.as_ref()
-    }
-
     pub fn file(&self) -> Option<&Mutex<OsFile>> {
         self.file.as_deref()
     }

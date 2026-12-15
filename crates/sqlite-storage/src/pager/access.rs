@@ -1684,9 +1684,12 @@ mod tests {
                     argument,
                 } => argument.downcast_mut::<TestFileControl>().unwrap()(),
                 FileControl::Custom {
-                    opcode: crate::memdb::IMAGE_TRANSFER,
+                    opcode: i32::MIN, // Former private memdb transfer opcode.
                     ..
-                } => Err(DbError::new(ResultCode::IOERR, "unexpected private memdb file control")),
+                } => Err(DbError::new(
+                    ResultCode::IOERR,
+                    "unexpected private memdb file control",
+                )),
                 _ => Err(DbError::new(
                     ResultCode::NOTFOUND,
                     "test unhandled file control",

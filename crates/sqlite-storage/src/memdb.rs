@@ -23,8 +23,6 @@ const MAX_PATHNAME: usize = 1024;
 const IOCAP_MEMDB: u32 = 0x0001 | 0x0200 | 0x0400 | 0x1000;
 const FCNTL_VFSNAME: i32 = 12;
 const FCNTL_SIZE_LIMIT: i32 = 36;
-// This typed command stays inside storage. It is not a public file-control opcode.
-pub(crate) const IMAGE_TRANSFER: i32 = i32::MIN;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeserializeFlags(u32);
@@ -230,17 +228,29 @@ enum Store {
     Shared(Arc<Mutex<MemStore>>),
 }
 
-enum ImageTransfer {
-    Install(Option<MemImage>),
-    Snapshot(Option<MemImageView>),
-}
-
 pub struct MemFile {
     store: Option<Store>,
     lock: LockLevel,
 }
 
 impl MemFile {
+    fn private_store(&mut self) -> DbResult<&mut MemStore> {
+        match &mut self.store {
+            Some(Store::Private(store)) => Ok(store),
+            _ => Err(not_found()),
+        }
+    }
+
+    fn install_image(&mut self, image: MemImage) -> DbResult<()> {
+        let locked = self.lock != LockLevel::None;
+        let store = self.private_store()?;
+        if locked || store.size != 0 {
+            return Err(DbError::new(ResultCode::BUSY, "memdb file is in use"));
+        }
+        *store = MemStore::from_image(image);
+        Ok(())
+    }
+
     pub fn from_image(image: MemImage) -> Self {
         Self {
             store: Some(Store::Private(MemStore::from_image(image))),
@@ -462,29 +472,6 @@ impl VfsFile for MemFile {
     fn file_control(&mut self, control: FileControl<'_>) -> DbResult<()> {
         match control {
             FileControl::Custom {
-                opcode: IMAGE_TRANSFER,
-                argument,
-            } => {
-                let Some(Store::Private(store)) = &mut self.store else {
-                    return Err(not_found());
-                };
-                match argument
-                    .downcast_mut::<ImageTransfer>()
-                    .ok_or_else(not_found)?
-                {
-                    ImageTransfer::Install(image) => {
-                        if self.lock != LockLevel::None || store.size != 0 {
-                            return Err(DbError::new(ResultCode::BUSY, "memdb file is in use"));
-                        }
-                        *store = MemStore::from_image(image.take().ok_or_else(|| {
-                            DbError::new(ResultCode::MISUSE, "memdb image already installed")
-                        })?);
-                    }
-                    ImageTransfer::Snapshot(view) => *view = Some(store.snapshot()),
-                }
-                Ok(())
-            }
-            FileControl::Custom {
                 opcode: FCNTL_SIZE_LIMIT,
                 argument,
             } => {
@@ -639,16 +626,13 @@ pub fn is_memdb(vfs: &Arc<dyn Vfs>) -> bool {
         .is_some_and(|(_, builtin)| Arc::ptr_eq(builtin, vfs))
 }
 
-fn transfer(pager: &dyn Pager, image: &mut ImageTransfer) -> DbResult<()> {
-    if !BUILTIN.get().is_some_and(|(_, builtin)| std::ptr::addr_eq(builtin.as_ref(), pager.vfs())) {
-        return Err(not_found());
-    }
+fn with_memfile<T>(
+    pager: &dyn Pager,
+    access: impl FnOnce(&mut MemFile) -> DbResult<T>,
+) -> DbResult<T> {
     let file = pager.file().ok_or_else(not_found)?;
-    lock_database_file(file)?
-        .file_control(FileControl::Custom {
-            opcode: IMAGE_TRANSFER,
-            argument: image,
-        })
+    let mut file = lock_database_file(file)?;
+    access(file.downcast_file_mut().ok_or_else(not_found)?)
 }
 
 /// Install an image in a freshly opened, private memdb B-tree. The connection
@@ -663,10 +647,7 @@ pub fn deserialize(tree: &Btree, guard: &BtreeGuard<'_>, image: MemImage) -> DbR
         ));
     }
     let shared = tree.shared.state.lock()?;
-    match transfer(
-        shared.pager.as_ref(),
-        &mut ImageTransfer::Install(Some(image)),
-    ) {
+    match with_memfile(shared.pager.as_ref(), |file| file.install_image(image)) {
         Err(error) if error.code == ResultCode::NOTFOUND => Err(DbError::new(
             ResultCode::ERROR,
             "destination is not a private memdb",
@@ -808,13 +789,11 @@ pub fn serialize_private(
 ) -> DbResult<(bool, Option<SerializedBytes>)> {
     tree.read_view(guard)?;
     let shared = tree.shared.state.lock()?;
-    let mut transfer_arg = ImageTransfer::Snapshot(None);
-    match transfer(shared.pager.as_ref(), &mut transfer_arg) {
+    let snapshot = match with_memfile(shared.pager.as_ref(), |file| {
+        Ok(file.private_store()?.snapshot())
+    }) {
         Err(error) if error.code == ResultCode::NOTFOUND => return Ok((false, None)),
         result => result?,
-    }
-    let ImageTransfer::Snapshot(Some(snapshot)) = transfer_arg else {
-        return Err(DbError::new(ResultCode::INTERNAL, "memdb did not return an image"));
     };
     *size = snapshot.size as i64;
     let bytes = match mode {
@@ -985,20 +964,43 @@ mod tests {
         let mut file = MemFile::from_image(
             MemImage::new(b"abcd".to_vec(), 3, DeserializeFlags::default()).unwrap(),
         );
-        let mut snapshot = ImageTransfer::Snapshot(None);
-        file.file_control(FileControl::Custom {
-            opcode: IMAGE_TRANSFER,
-            argument: &mut snapshot,
-        })
-        .unwrap();
-        let ImageTransfer::Snapshot(Some(snapshot)) = snapshot else {
-            panic!("no snapshot")
-        };
+        let snapshot = file.private_store().unwrap().snapshot();
         file.write(3, b"e").unwrap();
         file.write(0, b"f").unwrap();
         assert_eq!(file.write(4, b"g").unwrap_err().code, ResultCode::FULL);
         assert_eq!(snapshot.as_ref(), b"abc");
         assert_eq!(file.fetch(0, 4).unwrap(), Some(b"fbce".as_slice()));
+    }
+
+    #[test]
+    fn image_transfer_uses_the_open_file_implementation() {
+        if !isolated("image_transfer_uses_the_open_file_implementation") {
+            return;
+        }
+        let vfs = Arc::new(MemVfs::new(Arc::new(UnixVfs::default())));
+        let mut locks = BtreeLocks::default();
+        let name = FileName {
+            path: b"private-image".as_slice().into(),
+            parameters: Vec::new(),
+        };
+        let tree = open(
+            &mut locks,
+            vfs,
+            Some(&name),
+            0,
+            OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::MAIN_DB,
+        )
+        .unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        let image = MemImage::new(b"abcd".to_vec(), 3, DeserializeFlags::default()).unwrap();
+        deserialize(&tree, &guard, image).unwrap();
+
+        let mut size = -1;
+        let (private, image) =
+            serialize_private(&tree, &guard, SerializeMode::NoCopy, &mut size).unwrap();
+        assert!(private);
+        assert_eq!(size, 3);
+        assert!(matches!(image, Some(SerializedBytes::Borrowed(view)) if view.as_ref() == b"abc"));
     }
 
     #[test]

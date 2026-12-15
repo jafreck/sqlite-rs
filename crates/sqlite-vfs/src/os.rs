@@ -228,7 +228,7 @@ impl FileControl<'_> {
     }
 }
 
-pub trait VfsFile: Send {
+pub trait VfsFile: Any + Send {
     fn close(self: Box<Self>) -> DbResult<()>;
     fn read(&mut self, offset: u64, output: &mut [u8]) -> DbResult<()>;
     fn write(&mut self, offset: u64, input: &[u8]) -> DbResult<()>;
@@ -497,6 +497,12 @@ impl OsFile {
 
     pub fn io_methods(&self) -> Option<IoMethods> {
         self.file.as_ref().map(|file| file.io_methods())
+    }
+
+    /// Access a known concrete file implementation without calling VFS code.
+    pub fn downcast_file_mut<T: VfsFile>(&mut self) -> Option<&mut T> {
+        let file: &mut dyn Any = self.file.as_deref_mut()?;
+        file.downcast_mut()
     }
 
     pub fn shm_map(

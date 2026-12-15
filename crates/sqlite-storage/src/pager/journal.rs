@@ -1190,10 +1190,6 @@ impl Pager for JournalPager {
         })
     }
 
-    fn vfs(&self) -> &dyn Vfs {
-        self.access.vfs()
-    }
-
     fn file(&self) -> Option<&Mutex<OsFile>> {
         self.access.file()
     }
@@ -1927,7 +1923,7 @@ mod tests {
         page.with_bytes_mut(|bytes, _| bytes[0] = 0xa2);
         pager.unref_not_null(page);
         let (readonly, _) = os_open(
-            pager.vfs(),
+            pager.access.vfs.as_ref(),
             pager.journal_name(),
             OpenFlags::MAIN_JOURNAL | OpenFlags::READ_ONLY,
         )
