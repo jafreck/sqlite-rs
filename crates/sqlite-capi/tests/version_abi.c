@@ -712,9 +712,16 @@ static void subtract_from_sum(sqlite3_context *ctx, int argc, sqlite3_value **ar
 static void check_additional_exports(void) {
     const uint16_t name[] = {':','m','e','m','o','r','y',':',0};
     const uint16_t sql[] = {'S','E','L','E','C','T',' ','4','2',';',' ','-', '-',0};
+    const uint16_t complete[] = {'S','E','L','E','C','T',' ','4','2',';',0};
     const void *tail = NULL;
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
+    assert(sqlite3_complete16(complete) == 1);
+    assert(sqlite3_complete16(sql) == sqlite3_complete("SELECT 42; --"));
+    assert(sqlite3_strglob("test[1-3]", "test3") == 0);
+    assert(sqlite3_strglob("test[1-3]", "Test3") != 0);
+    assert(sqlite3_strlike("TEST!_%", "test_value", '!') == 0);
+    assert(sqlite3_strlike("TEST!_%", "test-value", '!') != 0);
     assert(sqlite3_open16(name, &db) == SQLITE_OK);
     sqlite3_mutex *mutex = sqlite3_db_mutex(db);
     assert(mutex != NULL);
@@ -801,6 +808,7 @@ struct FileControlCheck {
     int autocommit;
     sqlite3_int64 total;
     sqlite3_int64 rowid;
+    int readonly;
     int result;
 };
 
@@ -813,6 +821,8 @@ static int forwarding_control(sqlite3_file *file, int op, void *arg) {
         assert(sqlite3_total_changes(check->db) == check->total);
         assert(sqlite3_total_changes64(check->db) == check->total);
         assert(sqlite3_last_insert_rowid(check->db) == check->rowid);
+        assert(sqlite3_db_readonly(check->db, "MAIN") == check->readonly);
+        assert(sqlite3_db_readonly(check->db, "missing") == -1);
         check->result = 0x514;
         return SQLITE_OK;
     }
@@ -868,10 +878,10 @@ static void check_vfs_registry(const char *prefix) {
     assert(sqlite3_file_control(db, NULL, SQLITE_FCNTL_VFS_POINTER, &active) == SQLITE_OK);
     assert(active == &forwarding);
     assert(sqlite3_exec(db, "SELECT * FROM missing_vfs_table", NULL, NULL, NULL) == SQLITE_ERROR);
-    struct FileControlCheck custom = {db, "no such table: missing_vfs_table", SQLITE_ERROR, 1, 0, 0, 0};
+    struct FileControlCheck custom = {db, "no such table: missing_vfs_table", SQLITE_ERROR, 1, 0, 0, 0, 0};
     assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom.result == 0x514);
     assert(sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK);
-    custom = (struct FileControlCheck){db, "not an error", SQLITE_OK, 0, 0, 0, 0};
+    custom = (struct FileControlCheck){db, "not an error", SQLITE_OK, 0, 0, 0, 0, 0};
     assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom.result == 0x514);
     assert(sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK);
     sqlite3_stmt *mode = NULL;
@@ -881,14 +891,19 @@ static void check_vfs_registry(const char *prefix) {
     assert(sqlite3_finalize(mode) == SQLITE_OK);
     assert(sqlite3_exec(db, "CREATE TABLE v(x); INSERT INTO v(rowid,x) VALUES (37,42)", NULL, NULL, NULL) == SQLITE_OK);
     assert(read_int(db, "SELECT x FROM v") == 42);
-    custom = (struct FileControlCheck){db, "not an error", SQLITE_OK, 1, 1, 37, 0};
+    custom = (struct FileControlCheck){db, "not an error", SQLITE_OK, 1, 1, 37, 0, 0};
+    assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom.result == 0x514);
+    assert(sqlite3_close(db) == SQLITE_OK);
+    assert(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, forwarding.zName) == SQLITE_OK);
+    assert(vfs_main_opens == 2);
+    custom = (struct FileControlCheck){db, "not an error", SQLITE_OK, 1, 0, 0, 1, 0};
     assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom.result == 0x514);
     assert(sqlite3_close(db) == SQLITE_OK);
     assert(remove(filename) == 0);
     for (vfs_shm = DOWNGRADE_SHM; vfs_shm <= CLEAR_SHM_MAP; ++vfs_shm) {
         assert(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
                                forwarding.zName) == SQLITE_OK);
-        assert(vfs_main_opens == (int)vfs_shm + 1);
+        assert(vfs_main_opens == (int)vfs_shm + 2);
         assert(sqlite3_prepare_v2(db, "PRAGMA journal_mode=WAL", -1, &mode, NULL) == SQLITE_OK);
         assert(sqlite3_step(mode) == SQLITE_ROW);
         assert(strcmp((const char *)sqlite3_column_text(mode, 0), "delete") == 0);

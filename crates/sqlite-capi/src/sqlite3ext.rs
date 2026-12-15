@@ -546,6 +546,7 @@ implemented_slots! {
     }
     library {
         complete => sqlite3_complete,
+        complete16 => sqlite3_complete16,
         compileoption_get => sqlite3_compileoption_get,
         compileoption_used => sqlite3_compileoption_used,
         enable_shared_cache => sqlite3_enable_shared_cache,
@@ -569,7 +570,9 @@ implemented_slots! {
         soft_heap_limit64 => sqlite3_soft_heap_limit64,
         status => sqlite3_status,
         status64 => sqlite3_status64,
+        strglob => sqlite3_strglob,
         stricmp => sqlite3_stricmp,
+        strlike => sqlite3_strlike,
         xthreadsafe => sqlite3_threadsafe,
     }
     mutex {

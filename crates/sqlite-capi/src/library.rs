@@ -10,7 +10,7 @@ use core::sqliteint::{DbResult, FuncDestructor, ResultCode};
 use core::{status, util};
 use engine::main::{part_01 as main, part_02};
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -278,6 +278,16 @@ pub unsafe extern "C" fn sqlite3_complete(sql: *const c_char) -> c_int {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_complete16(sql: *const c_void) -> c_int {
+    let rc = sqlite3_initialize();
+    if rc != ResultCode::OK.0 {
+        return rc;
+    }
+    syntax::complete::sqlite3_complete16(unsafe { c_utf16(sql) })
+        .map_or_else(|error| error.code.primary().0, c_int::from)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_incomplete(sql: *const c_char) -> i64 {
     syntax::complete::sqlite3_incomplete(unsafe { c_bytes(sql) })
 }
@@ -285,6 +295,20 @@ pub unsafe extern "C" fn sqlite3_incomplete(sql: *const c_char) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_stricmp(left: *const c_char, right: *const c_char) -> c_int {
     util::stricmp(unsafe { c_bytes(left) }, unsafe { c_bytes(right) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_strglob(pattern: *const c_char, text: *const c_char) -> c_int {
+    functions::func::sqlite3_strglob(unsafe { c_bytes(pattern) }, unsafe { c_bytes(text) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_strlike(
+    pattern: *const c_char,
+    text: *const c_char,
+    escape: c_uint,
+) -> c_int {
+    functions::func::sqlite3_strlike(unsafe { c_bytes(pattern) }, unsafe { c_bytes(text) }, escape)
 }
 
 #[unsafe(no_mangle)]

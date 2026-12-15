@@ -50,6 +50,13 @@ static void append_format(sqlite3_str *str, const char *format, ...) {
     va_end(args);
 }
 
+static int check_text_apis(void) {
+    const unsigned short incomplete[] = {'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0};
+    return sqlite3_api->complete16 && sqlite3_complete16(incomplete) == 0 &&
+           sqlite3_api->strglob && sqlite3_strglob("v[0-9]", "v8") == 0 &&
+           sqlite3_api->strlike && sqlite3_strlike("V_", "v8", 0) == 0;
+}
+
 static int check_builders(sqlite3 *db) {
     const char *params[] = {"flag", "oFf", "number", "0x2a", "unknown", "other"};
     sqlite3_filename name = sqlite3_create_filename("db", "journal", "wal", 3, params);
@@ -137,7 +144,7 @@ int sqlite3_abiprobe_init(sqlite3 *db, char **error, const sqlite3_api_routines 
     }
     if (!sqlite3_get_autocommit(db) || !sqlite3_compileoption_used("THREADSAFE") ||
         strcmp(sqlite3_db_name(db, 0), "main") != 0 || !sqlite3_vfs_find(NULL) ||
-        !check_builders(db) || !check_statement_and_client_data(db)) {
+        !check_text_apis() || !check_builders(db) || !check_statement_and_client_data(db)) {
         return SQLITE_ERROR;
     }
     sqlite3_mutex *mutex = sqlite3_db_mutex(db);

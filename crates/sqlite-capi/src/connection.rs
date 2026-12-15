@@ -47,7 +47,7 @@ pub(super) struct Handle {
     pub(super) statements: Mutex<Vec<CallbackArg>>,
     fts5: OnceLock<fts5::Api>,
     filenames: Mutex<filename::Cache>,
-    schema_names: Mutex<HashMap<c_int, Vec<u8>>>,
+    schema_names: Mutex<HashMap<c_int, SchemaName>>,
     error_message: Mutex<Vec<u8>>,
     column_metadata: Mutex<[Option<Vec<u8>>; 2]>,
     lock_proxy_path: Mutex<Vec<u8>>,
@@ -57,6 +57,11 @@ pub(super) struct Handle {
     length_limit: AtomicI32,
     changes: main::ChangeCount,
     tokenizer: Arc<TokenizerHost>,
+}
+
+struct SchemaName {
+    bytes: Vec<u8>,
+    readonly: c_int,
 }
 
 #[derive(Default)]
@@ -289,7 +294,11 @@ impl Handle {
             let mut names = self.schema_names.lock().expect("C schema names");
             names.retain(|&index, _| (index as usize) < databases.len());
             for (index, slot) in databases.iter().enumerate() {
-                Self::cache_schema_name(&mut names, index as c_int, &slot.schema_name)?;
+                let cached = Self::cache_schema_name(&mut names, index as c_int, &slot.schema_name)?;
+                cached.readonly = slot
+                    .btree
+                    .and_then(|id| connection.btree(id))
+                    .map_or(-1, |tree| i32::from(storage::btree::mutation::is_readonly(tree)));
             }
         }
         let snapshot = FileControlSnapshot {
@@ -308,22 +317,25 @@ impl Handle {
         part_02::sqlite3_file_control(connection, schema, request)
     }
 
-    fn cache_schema_name(
-        names: &mut HashMap<c_int, Vec<u8>>,
+    fn cache_schema_name<'a>(
+        names: &'a mut HashMap<c_int, SchemaName>,
         index: c_int,
         name: &[u8],
-    ) -> DbResult<*const c_char> {
-        if let Some(cached) = names
+    ) -> DbResult<&'a mut SchemaName> {
+        if !names
             .get(&index)
-            .filter(|cached| cached.strip_suffix(&[0]) == Some(name))
+            .is_some_and(|cached| cached.bytes.strip_suffix(&[0]) == Some(name))
         {
-            return Ok(cached.as_ptr().cast());
+            names.try_reserve(1)?;
+            names.insert(
+                index,
+                SchemaName {
+                    bytes: terminated(name)?,
+                    readonly: -1,
+                },
+            );
         }
-        names.try_reserve(1)?;
-        let name = terminated(name)?;
-        let address = name.as_ptr().cast();
-        names.insert(index, name);
-        Ok(address)
+        Ok(names.get_mut(&index).expect("cached schema name"))
     }
 
     fn lock_proxy_path(&self, path: Option<&Path>) -> DbResult<*const c_char> {
@@ -490,7 +502,23 @@ pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, schema: *const c_
         misuse("db_readonly requires a connection");
         return -1;
     };
-    part_02::sqlite3_db_readonly(handle.lock().runtime.connection(), unsafe { c_bytes(schema) })
+    let schema = unsafe { c_bytes(schema) };
+    if handle.file_control_snapshot().is_some() {
+        let names = handle.schema_names.lock().expect("C schema names");
+        return match schema {
+            None => names.get(&0),
+            Some(schema) => names
+                .iter()
+                .filter(|&(index, cached)| {
+                    cached.bytes[..cached.bytes.len() - 1].eq_ignore_ascii_case(schema)
+                        || (*index == 0 && schema.eq_ignore_ascii_case(b"main"))
+                })
+                .max_by_key(|&(index, _)| index)
+                .map(|(_, cached)| cached),
+        }
+        .map_or(-1, |cached| cached.readonly);
+    }
+    part_02::sqlite3_db_readonly(handle.lock().runtime.connection(), schema)
 }
 
 #[unsafe(no_mangle)]
@@ -505,7 +533,7 @@ pub unsafe extern "C" fn sqlite3_db_name(db: *mut sqlite3, index: c_int) -> *con
             .lock()
             .expect("C schema names")
             .get(&index)
-            .map_or(ptr::null(), |name| name.as_ptr().cast());
+            .map_or(ptr::null(), |name| name.bytes.as_ptr().cast());
     }
     let state = handle.lock();
     let mut names = handle.schema_names.lock().expect("C schema names");
@@ -513,11 +541,13 @@ pub unsafe extern "C" fn sqlite3_db_name(db: *mut sqlite3, index: c_int) -> *con
         names.remove(&index);
         return ptr::null();
     };
-    Handle::cache_schema_name(&mut names, index, name).unwrap_or_else(|error| {
-        state.runtime.connection().memory().memory().oom_fault();
-        log(error.code, error.message_bytes());
-        ptr::null()
-    })
+    Handle::cache_schema_name(&mut names, index, name)
+        .map(|cached| cached.bytes.as_ptr().cast())
+        .unwrap_or_else(|error| {
+            state.runtime.connection().memory().memory().oom_fault();
+            log(error.code, error.message_bytes());
+            ptr::null()
+        })
 }
 
 #[unsafe(no_mangle)]
