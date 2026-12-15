@@ -1276,20 +1276,29 @@ impl CompileHost for ConnectionRuntime {
     fn pragma_file_control(
         &mut self, db: DbId, name: &[u8], argument: Option<&[u8]>,
     ) -> DbResult<ControlFlow<Option<Box<[u8]>>>> {
-        self.db.busy.count = 0;
+        self.db.busy.reset();
         let admission = self.db.locks.admission_handle();
         let guard = admission.enter_all()?;
-        let tree = self.tree(db).map_err(|_| unsupported("database has no open B-tree"))?;
+        let tree = self
+            .db
+            .trees
+            .get(db.index())
+            .and_then(Option::as_ref)
+            .ok_or_else(|| unsupported("database has no open B-tree"))?;
         const SQLITE_FCNTL_PRAGMA: i32 = 14;
         let mut request = super::PragmaFileControl {
             name: copy_bytes(name)?.into_boxed_slice(),
             argument: argument.map(copy_bytes).transpose()?.map(Vec::into_boxed_slice),
             result: None,
         };
-        match tree.file_control(&guard, vfs::os::FileControl::Custom {
-            opcode: SQLITE_FCNTL_PRAGMA,
-            argument: &mut request,
-        }) {
+        match tree.file_control_with_busy(
+            &guard,
+            vfs::os::FileControl::Custom {
+                opcode: SQLITE_FCNTL_PRAGMA,
+                argument: &mut request,
+            },
+            &mut self.db.busy,
+        ) {
             Ok(()) => Ok(ControlFlow::Break(request.result)),
             Err(error) if error.code == ResultCode::NOTFOUND => Ok(ControlFlow::Continue(())),
             Err(error) => Err(error),

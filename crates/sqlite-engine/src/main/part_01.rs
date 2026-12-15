@@ -1074,15 +1074,22 @@ impl Connection {
     }
 }
 
+impl Connection {
+    fn find_btree<'a>(databases: &[Db], trees: &'a [Option<Btree>], id: BtreeId) -> Option<&'a Btree> {
+        databases
+            .iter()
+            .zip(trees)
+            .find_map(|(slot, tree)| (slot.btree == Some(id)).then_some(tree.as_ref()).flatten())
+    }
+}
+
 impl DatabaseLookup for Connection {
     fn databases(&self) -> &[Db] {
         &self.databases
     }
+
     fn btree(&self, id: BtreeId) -> Option<&Btree> {
-        self.databases
-            .iter()
-            .zip(&self.trees)
-            .find_map(|(slot, tree)| (slot.btree == Some(id)).then_some(tree.as_ref()).flatten())
+        Self::find_btree(&self.databases, &self.trees, id)
     }
 }
 
@@ -1093,6 +1100,14 @@ impl FileControlHost for Connection {
 
     fn btree_locks(&self) -> &BtreeLocks {
         &self.locks
+    }
+
+    fn file_control_context(
+        &mut self,
+        id: BtreeId,
+    ) -> Option<(&Btree, &BtreeLocks, Option<&mut BusyHandler>)> {
+        let tree = Self::find_btree(&self.databases, &self.trees, id)?;
+        Some((tree, &self.locks, Some(&mut self.busy)))
     }
 
     fn busy_count(&self) -> i32 {

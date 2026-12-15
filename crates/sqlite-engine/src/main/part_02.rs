@@ -20,8 +20,8 @@ use core::mutex::MutexHandle;
 use core::printf::{sqlite3_log, PrintfArg};
 use core::random::{prng_restore_state, prng_save_state, sqlite3_randomness};
 use core::sqliteint::{
-    BtreeId, CollSeq, ColumnFlags, ConflictAction, ConnectionFlags, ConnectionView, Db, DbError,
-    DbFlags, DbId, DbResult, Encoding, FaultHook, FuncDestructor, ImposterMode, IntegerParse,
+    BtreeId, BusyHandler, CollSeq, ColumnFlags, ConflictAction, ConnectionFlags, ConnectionView, Db,
+    DbError, DbFlags, DbId, DbResult, Encoding, FaultHook, FuncDestructor, ImposterMode, IntegerParse,
     LocaltimeHook, ResultCode, SchemaInitInfo, SchemaLoadState, StatementId, Table, TableFlags,
     SQLITE_UTF16NATIVE,
 };
@@ -534,13 +534,16 @@ fn find_db_name(databases: &[Db], name: &[u8]) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-pub fn db_name_to_btree<'a>(db: &'a impl DatabaseLookup, name: Option<&[u8]>) -> Option<&'a Btree> {
-    let databases = db.databases();
+fn btree_id_for_name(databases: &[Db], name: Option<&[u8]>) -> Option<BtreeId> {
     let index = match name {
         None => 0,
         Some(name) => find_db_name(databases, name)?,
     };
-    db.btree(databases.get(index)?.btree?)
+    databases.get(index)?.btree
+}
+
+pub fn db_name_to_btree<'a>(db: &'a impl DatabaseLookup, name: Option<&[u8]>) -> Option<&'a Btree> {
+    db.btree(btree_id_for_name(db.databases(), name)?)
 }
 
 pub fn sqlite3_db_name(db: &impl DatabaseLookup, index: i32) -> Option<&[u8]> {
@@ -568,6 +571,14 @@ pub trait FileControlHost: DatabaseLookup {
     fn btree_locks(&self) -> &BtreeLocks;
     fn busy_count(&self) -> i32;
     fn set_busy_count(&mut self, count: i32);
+
+    /// Borrow the VFS target and the active connection's handler together.
+    fn file_control_context(
+        &mut self,
+        id: BtreeId,
+    ) -> Option<(&Btree, &BtreeLocks, Option<&mut BusyHandler>)> {
+        Some((self.btree(id)?, self.btree_locks(), None))
+    }
 }
 
 pub enum FileControlRequest<'a> {
@@ -596,13 +607,14 @@ pub fn sqlite3_file_control(
 }
 
 fn file_control_admitted(
-    db: &impl FileControlHost,
+    db: &mut impl FileControlHost,
     name: Option<&[u8]>,
     request: FileControlRequest<'_>,
 ) -> DbResult<()> {
-    let tree = db_name_to_btree(db, name)
+    let (tree, locks, busy) = btree_id_for_name(db.databases(), name)
+        .and_then(|id| db.file_control_context(id))
         .ok_or_else(|| DbError::new(ResultCode::ERROR, "file control database is not open"))?;
-    let guard = tree.enter(db.btree_locks())?;
+    let guard = tree.enter(locks)?;
     match request {
         FileControlRequest::FilePointer(output) => {
             *output = Some(tree.database_file_identity(&guard)?)
@@ -624,7 +636,10 @@ fn file_control_admitted(
             }
         }
         FileControlRequest::ResetCache => mutation::clear_cache(tree, &guard)?,
-        FileControlRequest::Vfs(control) => tree.file_control(&guard, control)?,
+        FileControlRequest::Vfs(control) => match busy {
+            Some(busy) => tree.file_control_with_busy(&guard, control, busy)?,
+            None => tree.file_control(&guard, control)?,
+        },
     }
     Ok(())
 }
@@ -1044,7 +1059,7 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::AtomicI32;
     use storage::memdb::{DeserializeFlags, MemFile, MemImage};
-    use storage::pager::ClosePolicy;
+    use storage::pager::{ClosePolicy, VfsBusyHandler};
     use vfs::os::{Access, FullPath, LockLevel, OpenFlags, SyncFlags, VfsFile, IOERR_FSYNC};
 
     #[test]
@@ -1392,7 +1407,13 @@ mod tests {
             flags: OpenFlags,
         ) -> DbResult<(Box<dyn VfsFile>, OpenFlags)> {
             let image = MemImage::new(Vec::new(), 0, DeserializeFlags::RESIZABLE)?;
-            Ok((Box::new(TestFile(MemFile::from_image(image))), flags))
+            Ok((
+                Box::new(TestFile {
+                    file: MemFile::from_image(image),
+                    busy: None,
+                }),
+                flags,
+            ))
         }
         fn access(&self, _: &Path, _: Access) -> DbResult<bool> {
             Ok(false)
@@ -1420,45 +1441,147 @@ mod tests {
         observed: Option<(i32, i32)>,
     }
 
-    struct TestFile(MemFile);
+    const SQLITE_FCNTL_PRAGMA: i32 = 14;
+    const SQLITE_FCNTL_BUSYHANDLER: i32 = 15;
+    const TEST_FCNTL_RETRY: i32 = 1000;
+
+    struct TestFile {
+        file: MemFile,
+        busy: Option<VfsBusyHandler>,
+    }
+
+    impl TestFile {
+        fn retry(&self) -> DbResult<()> {
+            let busy = self
+                .busy
+                .as_ref()
+                .expect("VFS received SQLITE_FCNTL_BUSYHANDLER");
+            if busy.invoke() && busy.invoke() {
+                Ok(())
+            } else {
+                Err(DbError::new(ResultCode::BUSY, "VFS retry declined"))
+            }
+        }
+    }
 
     impl VfsFile for TestFile {
         fn close(self: Box<Self>) -> DbResult<()> {
-            Box::new(self.0).close()
+            Box::new(self.file).close()
         }
         fn read(&mut self, offset: u64, output: &mut [u8]) -> DbResult<()> {
-            self.0.read(offset, output)
+            self.file.read(offset, output)
         }
         fn write(&mut self, offset: u64, input: &[u8]) -> DbResult<()> {
-            self.0.write(offset, input)
+            self.file.write(offset, input)
         }
         fn truncate(&mut self, size: u64) -> DbResult<()> {
-            self.0.truncate(size)
+            self.file.truncate(size)
         }
         fn sync(&mut self, flags: SyncFlags) -> DbResult<()> {
-            self.0.sync(flags)
+            self.file.sync(flags)
         }
         fn file_size(&mut self) -> DbResult<u64> {
-            self.0.file_size()
+            self.file.file_size()
         }
         fn lock(&mut self, level: LockLevel) -> DbResult<()> {
-            self.0.lock(level)
+            self.file.lock(level)
         }
         fn unlock(&mut self, level: LockLevel) -> DbResult<()> {
-            self.0.unlock(level)
+            self.file.unlock(level)
         }
         fn check_reserved_lock(&mut self) -> DbResult<bool> {
-            self.0.check_reserved_lock()
+            self.file.check_reserved_lock()
         }
         fn file_control(&mut self, mut control: FileControl<'_>) -> DbResult<()> {
             if let FileControl::Custom { opcode, argument } = &mut control {
+                match *opcode {
+                    SQLITE_FCNTL_BUSYHANDLER => {
+                        self.busy = Some(
+                            argument
+                                .downcast_ref::<VfsBusyHandler>()
+                                .expect("busy handler file-control argument")
+                                .clone(),
+                        );
+                        return Ok(());
+                    }
+                    TEST_FCNTL_RETRY => return self.retry(),
+                    SQLITE_FCNTL_PRAGMA => {
+                        if let Some(pragma) = argument
+                            .downcast_mut::<crate::PragmaFileControl>()
+                            .filter(|pragma| pragma.name.as_ref() == b"busy_probe")
+                        {
+                            self.retry()?;
+                            pragma.result = Some(b"retried".as_slice().into());
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
                 if let Some(probe) = argument.downcast_mut::<FileControlProbe>() {
                     probe.observed = Some((*opcode, probe.busy.swap(42, Relaxed)));
                     return Err(DbError::new(IOERR_FSYNC, "test file control failed"));
                 }
             }
-            self.0.file_control(control)
+            self.file.file_control(control)
         }
+    }
+
+    #[test]
+    fn live_file_control_and_pragma_use_retained_vfs_busy_handler() {
+        use super::super::part_01::{sqlite3_busy_handler, Connection};
+        use vfs::os::{vfs_register, vfs_unregister};
+
+        let vfs: Arc<dyn Vfs> =
+            Arc::new(TestVfs(|duration| panic!("unexpected sleep: {duration:?}")));
+        vfs_register(vfs.clone(), false).unwrap();
+        let outcome =
+            crate::ConnectionRuntime::open_v2(Some(b"/busy-control.db"), 6, Some(vfs.name()));
+        vfs_unregister(&vfs).unwrap();
+        assert_eq!(outcome.code, ResultCode::OK);
+        let mut db = outcome.connection.unwrap();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let calls = attempts.clone();
+        sqlite3_busy_handler(
+            db.connection_mut(),
+            Some(Box::new(move |count| {
+                calls.lock().unwrap().push(count);
+                count != 9
+            })),
+        );
+
+        let control = |connection: &mut Connection| {
+            sqlite3_file_control(
+                connection,
+                Some(b"MAIN"),
+                FileControlRequest::Vfs(FileControl::Custom {
+                    opcode: TEST_FCNTL_RETRY,
+                    argument: &mut (),
+                }),
+            )
+        };
+        db.connection_mut().busy.count = 7;
+        let success = control(db.connection_mut());
+        assert_eq!(db.connection().busy.count, 7);
+        db.connection_mut().busy.count = 8;
+        let failure = control(db.connection_mut()).unwrap_err();
+        assert_eq!(failure.code, ResultCode::BUSY);
+        assert_eq!(db.connection().busy.count, 8);
+
+        db.connection_mut().busy.count = 9;
+        let mut rows = Vec::new();
+        let pragma = db.exec(
+            Some(b"PRAGMA main.busy_probe"),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        );
+        assert_eq!(db.connection().busy.count, 0);
+        assert_eq!(*attempts.lock().unwrap(), [7, 8, 8, 9, 0, 1]);
+        success.unwrap();
+        pragma.unwrap();
+        assert_eq!(rows, [b"retried"]);
+        assert_eq!(db.close(), ResultCode::OK);
     }
 
     fn db_slot(name: &[u8], btree: Option<BtreeId>) -> Db {
