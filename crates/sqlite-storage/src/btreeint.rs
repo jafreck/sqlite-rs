@@ -4,8 +4,10 @@
 
 use crate::bitvec::Bitvec;
 use crate::btmutex::{BtreeId, BtreeMutex, ConnectionId};
-use crate::pager::{super_journal_page, DbPage, Pager, PagerFilenames, Pgno};
-use core::sqliteint::{BusyHandler, DbError, DbResult, KeyInfo, ResultCode, Schema};
+use crate::pager::{
+    super_journal_page, BusyHandlerSlot, DbPage, Pager, PagerFilenames, Pgno, VfsBusyHandler,
+};
+use core::sqliteint::{DbError, DbResult, KeyInfo, ResultCode, Schema};
 use core::sqlitelimit::SQLITE_MAX_PAGE_SIZE;
 use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut, Range};
@@ -410,7 +412,7 @@ pub struct BtShared {
     pub(super) state: BtreeData,
     pub(super) sharable: bool,
     pub(super) filenames: Option<Arc<PagerFilenames>>,
-    pub(super) busy: Arc<Mutex<BusyHandler>>,
+    pub(super) busy: Arc<BusyHandlerSlot>,
     read_only: Arc<AtomicBool>,
 }
 
@@ -521,13 +523,8 @@ impl BtShared {
         state.read_only_status = Some(Arc::clone(&read_only));
         // Register once with the VFS. Each admitted operation supplies its
         // own connection's handler, even when the pager is shared.
-        let busy = Arc::new(Mutex::new(BusyHandler::new(None)));
-        let forward = Arc::clone(&busy);
-        state
-            .pager
-            .set_busy_handler(BusyHandler::new(Some(Box::new(move |_| {
-                forward.lock().expect("connection busy handler").invoke()
-            }))));
+        let busy = Arc::new(BusyHandlerSlot::default());
+        state.pager.set_busy_handler(VfsBusyHandler::new(&busy));
         Self {
             gate: Arc::new(BtreeMutex::default()),
             filenames: state.pager.filename_handle(),

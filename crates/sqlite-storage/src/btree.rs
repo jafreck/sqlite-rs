@@ -9,8 +9,8 @@ use crate::pager::{
     PagerFileIdentity, PagerFilenames, Pgno, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
 };
 use core::sqliteint::{
-    CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName, InterruptFlag, KeyInfo,
-    ResultCode, SavepointOp, Schema, UnpackedRecord, Value,
+    BusyHandler, CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName, InterruptFlag,
+    KeyInfo, ResultCode, SavepointOp, Schema, UnpackedRecord, Value,
 };
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex};
@@ -187,10 +187,34 @@ impl Btree {
     /// but can reenter metadata access. Recursive control of the same file
     /// cannot take a second mutable borrow and returns LOCKED.
     pub fn file_control(&self, guard: &BtreeGuard<'_>, control: FileControl<'_>) -> DbResult<()> {
+        self.file_control_impl(guard, control, None)
+    }
+
+    /// Like `file_control`, with the admitted connection's busy handler
+    /// available to the VFS. Preserve the retry count across the control.
+    pub fn file_control_with_busy(
+        &self,
+        guard: &BtreeGuard<'_>,
+        control: FileControl<'_>,
+        busy: &mut BusyHandler,
+    ) -> DbResult<()> {
+        self.file_control_impl(guard, control, Some(busy))
+    }
+
+    fn file_control_impl(
+        &self,
+        guard: &BtreeGuard<'_>,
+        control: FileControl<'_>,
+        busy: Option<&mut BusyHandler>,
+    ) -> DbResult<()> {
         let file = self
             .with_pager_files(guard, |files| files.database_file.cloned())?
             .ok_or_else(|| DbError::new(ResultCode::NOTFOUND, "no VFS file methods"))?;
-        dispatch_file_control(&file, control)
+        let dispatch = || dispatch_file_control(&file, control);
+        match busy {
+            Some(busy) => self.shared.busy.with_handler(busy, true, dispatch),
+            None => dispatch(),
+        }
     }
 
     fn with_pager_files<T>(

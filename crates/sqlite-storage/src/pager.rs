@@ -4,13 +4,14 @@
 
 use core::global::SQLITE3_PENDING_BYTE;
 use core::sqliteint::{
-    BackupObserver, BusyHandler, CheckpointMode, CheckpointOutcome, DbResult, FileName,
-    InterruptFlag, SavepointOp,
+    BackupObserver, BusyHandler, CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName,
+    InterruptFlag, ResultCode, SavepointOp,
 };
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread::{self, ThreadId};
 use vfs::os::{OpenFlags, OsFile, Vfs};
 
 use crate::wal::WalCloseMode;
@@ -80,6 +81,107 @@ pub fn super_journal_page(page_size: NonZeroU32) -> Pgno {
 }
 
 pub(crate) type PageReinitializer = Box<dyn FnMut(&DbPage) + Send>;
+
+/// Cloneable `FileControl::Custom` argument for `SQLITE_FCNTL_BUSYHANDLER`.
+/// Invoke it on the admitted thread during a VFS operation; otherwise it declines.
+#[derive(Clone)]
+pub struct VfsBusyHandler(Weak<BusyHandlerSlot>);
+
+impl VfsBusyHandler {
+    pub(crate) fn new(slot: &Arc<BusyHandlerSlot>) -> Self {
+        Self(Arc::downgrade(slot))
+    }
+
+    pub fn invoke(&self) -> bool {
+        let Some(slot) = self.0.upgrade() else {
+            return false;
+        };
+        let mut active = slot.lock();
+        let Some((owner, handler)) = active.as_mut() else {
+            return false;
+        };
+        if *owner != thread::current().id() {
+            return false;
+        }
+        // Run user code without the slot lock. Recursive invocation declines.
+        let Some(handler) = handler.take() else {
+            return false;
+        };
+        drop(active);
+        let mut invocation = BusyInvocation {
+            slot: &slot,
+            handler: Some(handler),
+        };
+        invocation
+            .handler
+            .as_mut()
+            .expect("active busy invocation")
+            .invoke()
+    }
+}
+
+type ActiveBusyHandler = Option<(ThreadId, Option<BusyHandler>)>;
+
+#[derive(Default)]
+pub(crate) struct BusyHandlerSlot(Mutex<ActiveBusyHandler>);
+
+impl BusyHandlerSlot {
+    fn lock(&self) -> MutexGuard<'_, ActiveBusyHandler> {
+        self.0.lock().expect("connection busy handler")
+    }
+
+    pub(crate) fn with_handler<T>(
+        &self,
+        caller: &mut BusyHandler,
+        preserve_count: bool,
+        operation: impl FnOnce() -> DbResult<T>,
+    ) -> DbResult<T> {
+        let mut active = self.lock();
+        if active.is_some() {
+            return Err(DbError::new(
+                ResultCode::LOCKED,
+                "pager busy handler is already in use",
+            ));
+        }
+        let saved_count = preserve_count.then_some(caller.count);
+        let handler = std::mem::replace(caller, BusyHandler::new(None));
+        *active = Some((thread::current().id(), Some(handler)));
+        drop(active);
+        let _scope = BusyScope {
+            slot: self,
+            caller,
+            saved_count,
+        };
+        operation()
+    }
+}
+
+struct BusyInvocation<'a> {
+    slot: &'a BusyHandlerSlot,
+    handler: Option<BusyHandler>,
+}
+
+impl Drop for BusyInvocation<'_> {
+    fn drop(&mut self) {
+        self.slot.lock().as_mut().expect("active busy scope").1 = self.handler.take();
+    }
+}
+
+struct BusyScope<'a> {
+    slot: &'a BusyHandlerSlot,
+    caller: &'a mut BusyHandler,
+    saved_count: Option<i32>,
+}
+
+impl Drop for BusyScope<'_> {
+    fn drop(&mut self) {
+        let (_, handler) = self.slot.lock().take().expect("active busy scope");
+        *self.caller = handler.expect("returned busy handler");
+        if let Some(count) = self.saved_count {
+            self.caller.count = count;
+        }
+    }
+}
 
 /// Immutable filename data allocated at pager open. Cloning the shared
 /// handle does not allocate or copy paths or URI parameters.
@@ -187,7 +289,7 @@ pub(crate) trait Pager: Send {
         Self: Sized;
     fn close(self: Box<Self>, policy: ClosePolicy, interrupt: &InterruptFlag) -> DbResult<()>;
     fn read_file_header(&mut self, output: &mut [u8]) -> DbResult<()>;
-    fn set_busy_handler(&mut self, busy: BusyHandler);
+    fn set_busy_handler(&mut self, busy: VfsBusyHandler);
     fn reset_busy_handler(&mut self);
     fn set_page_size(&mut self, page_size: u32, reserve: Option<u8>) -> DbResult<u32>;
     fn max_page_count(&mut self, limit: Option<Pgno>) -> Pgno;

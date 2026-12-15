@@ -8,9 +8,9 @@ use super::state::{
 };
 use super::{
     lock_database_file, super_journal_page, ClosePolicy, DbPage, JournalFileIdentity, JournalMode,
-    LockingMode, PageReinitializer, Pager, PagerFileAccess, PagerFilenames, Pgno, PAGER_CACHESPILL,
-    PAGER_CKPT_FULLFSYNC, PAGER_FULLFSYNC, PAGER_SYNCHRONOUS_EXTRA, PAGER_SYNCHRONOUS_FULL,
-    PAGER_SYNCHRONOUS_MASK, PAGER_SYNCHRONOUS_OFF,
+    LockingMode, PageReinitializer, Pager, PagerFileAccess, PagerFilenames, Pgno, VfsBusyHandler,
+    PAGER_CACHESPILL, PAGER_CKPT_FULLFSYNC, PAGER_FULLFSYNC, PAGER_SYNCHRONOUS_EXTRA,
+    PAGER_SYNCHRONOUS_FULL, PAGER_SYNCHRONOUS_MASK, PAGER_SYNCHRONOUS_OFF,
 };
 use crate::bitvec::Bitvec;
 use crate::pcache::{PCache, PGHDR_DONT_WRITE, PGHDR_NEED_SYNC};
@@ -917,13 +917,14 @@ impl Pager for JournalPager {
         Ok(())
     }
 
-    fn set_busy_handler(&mut self, busy: BusyHandler) {
-        self.access.busy = busy;
+    fn set_busy_handler(&mut self, mut busy: VfsBusyHandler) {
+        let forward = busy.clone();
+        self.access.busy = BusyHandler::new(Some(Box::new(move |_| forward.invoke())));
         if let Some(file) = &self.access.file {
             match lock_database_file(file) {
                 Ok(mut file) => file.file_control_hint(FileControl::Custom {
                     opcode: FCNTL_BUSYHANDLER,
-                    argument: &mut self.access.busy,
+                    argument: &mut busy,
                 }),
                 Err(error) => diagnostic(Err(error)),
             }

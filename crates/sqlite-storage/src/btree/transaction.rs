@@ -976,21 +976,6 @@ fn busy_retry(busy: &mut Option<&mut BusyHandler>) -> bool {
     busy.as_deref_mut().is_some_and(btree_invoke_busy_handler)
 }
 
-struct PagerBusy<'a> {
-    caller: &'a mut BusyHandler,
-    handler: &'a Mutex<BusyHandler>,
-}
-
-impl Drop for PagerBusy<'_> {
-    fn drop(&mut self) {
-        let mut handler = self
-            .handler
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::swap(self.caller, &mut handler);
-    }
-}
-
 pub(super) fn with_pager_busy<T>(
     tree: &Btree,
     guard: &BtreeGuard<'_>,
@@ -1003,14 +988,10 @@ pub(super) fn with_pager_busy<T>(
     tree.binding.check(guard)?;
     with_page_diagnostics(|| {
         tree.shared.state.with_checked_out(|shared| {
-            let handler = &tree.shared.busy;
-            std::mem::swap(
-                caller,
-                &mut handler.lock().expect("connection busy handler"),
-            );
-            let _scope = PagerBusy { caller, handler };
-            shared.pager.reset_busy_handler();
-            operation(shared)
+            tree.shared.busy.with_handler(caller, false, || {
+                shared.pager.reset_busy_handler();
+                operation(shared)
+            })
         })
     })
 }

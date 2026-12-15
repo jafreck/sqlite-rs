@@ -1316,7 +1316,7 @@ mod tests {
     use crate::btree::{mutation, transaction, TransactionRequest};
     use crate::pager::journal::{JournalOps, JournalPager, FCNTL_BUSYHANDLER};
     use crate::pager::state::read_super_journal;
-    use crate::pager::{ClosePolicy, JournalFileIdentity, Pager};
+    use crate::pager::{ClosePolicy, JournalFileIdentity, Pager, VfsBusyHandler};
     use crate::wal::WalFrame;
     use core::random::{sqlite3_randomness, Prng};
     use core::sqliteint::InterruptFlag;
@@ -1338,6 +1338,7 @@ mod tests {
     const WAL: &[u8] = b"/pager-test-wal";
     const PAGE: usize = SQLITE_DEFAULT_PAGE_SIZE as usize;
     const SUBPAGE_READ: u32 = 0x8000;
+    const TEST_FCNTL_PRAGMA: i32 = 14;
     const TEST_FCNTL_CALLBACK: i32 = 1001;
     type TestFileControl = Box<dyn FnMut() -> DbResult<()>>;
 
@@ -1400,6 +1401,7 @@ mod tests {
         sector: u32,
         fetched: Vec<u8>,
         index: TestShm,
+        busy: Option<VfsBusyHandler>,
     }
 
     #[derive(Default)]
@@ -1472,6 +1474,7 @@ mod tests {
                     sector: self.sector,
                     fetched: Vec::new(),
                     index: TestShm::default(),
+                    busy: None,
                 }),
                 actual,
             ))
@@ -1647,9 +1650,20 @@ mod tests {
                     opcode: FCNTL_BUSYHANDLER,
                     argument,
                 } => {
-                    assert!(argument.is::<BusyHandler>());
+                    self.busy = Some(argument.downcast_ref::<VfsBusyHandler>().unwrap().clone());
                     self.model.lock().unwrap().events.push(Event::BusyHandler);
                     Ok(())
+                }
+                FileControl::Custom {
+                    opcode: TEST_FCNTL_PRAGMA,
+                    ..
+                } => {
+                    let busy = self.busy.as_ref().expect("busy callback from open");
+                    if busy.invoke() && busy.invoke() {
+                        Ok(())
+                    } else {
+                        Err(DbError::new(ResultCode::BUSY, "test VFS retry declined"))
+                    }
                 }
                 FileControl::Custom {
                     opcode: FCNTL_PDB,
@@ -2296,6 +2310,66 @@ mod tests {
                 .code,
             ResultCode::NOTFOUND
         );
+    }
+
+    #[test]
+    fn btree_file_control_uses_saved_busy_callback_for_admitted_connection() {
+        if !isolated("btree_file_control_uses_saved_busy_callback_for_admitted_connection") {
+            return;
+        }
+        fn pragma(argument: &mut ()) -> FileControl<'_> {
+            FileControl::Custom {
+                opcode: TEST_FCNTL_PRAGMA,
+                argument,
+            }
+        }
+
+        let (vfs, _) = fixture(Vec::new(), 512);
+        let mut first_locks = BtreeLocks::default();
+        let mut peer_locks = BtreeLocks::default();
+        let flags = OpenFlags::READ_WRITE | OpenFlags::MAIN_DB | OpenFlags::from_bits(0x0002_0000);
+        let first = transaction::open(&mut first_locks, vfs.clone(), Some(&filename(DB)), 0, flags)
+            .unwrap();
+        let peer = transaction::open(&mut peer_locks, vfs, Some(&filename(DB)), 0, flags).unwrap();
+        assert_eq!(first.id(), peer.id());
+
+        for (tree, locks, count, retry) in [
+            (&first, &first_locks, 0, true),
+            (&peer, &peer_locks, 3, false),
+            (&first, &first_locks, 1, true),
+        ] {
+            let guard = tree.enter(locks).unwrap();
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let calls = Arc::clone(&attempts);
+            let mut busy = BusyHandler::new(Some(Box::new(move |attempt| {
+                calls.lock().unwrap().push(attempt);
+                retry
+            })));
+            busy.count = count;
+            let result = tree.file_control_with_busy(&guard, pragma(&mut ()), &mut busy);
+            assert_eq!(busy.count, count);
+            assert_eq!(
+                tree.file_control(&guard, pragma(&mut ())).unwrap_err().code,
+                ResultCode::BUSY
+            );
+            let attempts = attempts.lock().unwrap();
+            if retry {
+                result.unwrap();
+                assert_eq!(*attempts, [count, count + 1]);
+            } else {
+                assert_eq!(result.unwrap_err().code, ResultCode::BUSY);
+                assert_eq!(*attempts, [count]);
+            }
+        }
+        for (locks, tree) in [(&mut first_locks, first), (&mut peer_locks, peer)] {
+            transaction::close(
+                locks,
+                tree,
+                ClosePolicy::NoCheckpoint,
+                &InterruptFlag::default(),
+            )
+            .unwrap();
+        }
     }
 
     #[test]
