@@ -541,6 +541,24 @@ static void check_variadic_api(void) {
     sqlite3_str_appendf(str, "%d%n%*s%.*n", 42, &before, 64, "", 3, &after);
     assert(before == 5 && after == 0 && sqlite3_str_length(str) == 0);
     assert(sqlite3_str_errcode(str) == SQLITE_TOOBIG && sqlite3_str_finish(str) == NULL);
+
+    str = sqlite3_str_new(db);
+    after = -1;
+    sqlite3_str_appendf(str, "%.1100000000d%n", 1, &after);
+    assert(after == -1 && sqlite3_str_errcode(str) == SQLITE_TOOBIG);
+    assert(sqlite3_str_finish(str) == NULL);
+
+    str = sqlite3_str_new(db);
+    after = -1;
+    sqlite3_str_appendf(str, "%.*d%n", 128, 1, &after);
+    assert(after == -1 && sqlite3_str_errcode(str) == SQLITE_TOOBIG);
+    assert(sqlite3_str_finish(str) == NULL);
+
+    str = sqlite3_str_new(db);
+    after = -1;
+    sqlite3_str_appendf(str, "%*s%n", 1100000000, "", &after);
+    assert(after == 0 && sqlite3_str_errcode(str) == SQLITE_TOOBIG);
+    assert(sqlite3_str_finish(str) == NULL);
     assert(sqlite3_close(db) == SQLITE_OK);
 }
 

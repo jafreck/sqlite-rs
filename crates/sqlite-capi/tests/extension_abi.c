@@ -130,6 +130,23 @@ static int check_statement_and_client_data(sqlite3 *db) {
     return sqlite3_finalize(stmt) == SQLITE_OK && ok;
 }
 
+static int check_column_metadata(sqlite3 *db) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_exec(db, "CREATE TEMP TABLE abi_types(n INTEGER)", NULL, NULL, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, "SELECT n, n + 1 FROM abi_types", -1, &stmt, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    const unsigned short integer[] = {'I', 'N', 'T', 'E', 'G', 'E', 'R', 0};
+    const char *type = sqlite3_column_decltype(stmt, 0);
+    const void *type16 = sqlite3_column_decltype16(stmt, 0);
+    int ok = type && strcmp(type, "INTEGER") == 0 &&
+             type16 && memcmp(type16, integer, sizeof(integer)) == 0 &&
+             sqlite3_column_decltype(stmt, 1) == NULL &&
+             sqlite3_column_decltype16(stmt, -1) == NULL;
+    return sqlite3_finalize(stmt) == SQLITE_OK &&
+           sqlite3_exec(db, "DROP TABLE abi_types", NULL, NULL, NULL) == SQLITE_OK && ok;
+}
+
 int sqlite3_abiprobe_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
     (void)error;
     SQLITE_EXTENSION_INIT2(api);
@@ -143,12 +160,13 @@ int sqlite3_abiprobe_init(sqlite3 *db, char **error, const sqlite3_api_routines 
         !api->str_errcode || !api->str_length || !api->str_value || !api->str_finish ||
         !api->str_free || !api->result_str || !api->overload_function ||
         !api->stmt_explain || !api->stmt_isexplain || !api->get_clientdata ||
-        !api->set_clientdata) {
+        !api->set_clientdata || !api->column_decltype || !api->column_decltype16) {
         return SQLITE_ERROR;
     }
     if (!sqlite3_get_autocommit(db) || !sqlite3_compileoption_used("THREADSAFE") ||
         strcmp(sqlite3_db_name(db, 0), "main") != 0 || !sqlite3_vfs_find(NULL) ||
-        !check_text_apis(db) || !check_builders(db) || !check_statement_and_client_data(db)) {
+        !check_text_apis(db) || !check_builders(db) || !check_statement_and_client_data(db) ||
+        !check_column_metadata(db)) {
         return SQLITE_ERROR;
     }
     sqlite3_mutex *mutex = sqlite3_db_mutex(db);

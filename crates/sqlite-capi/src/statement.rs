@@ -97,8 +97,29 @@ impl Drop for OwnedStmt {
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum ColumnString {
+    Name,
+    Name16,
+    DeclaredType,
+    DeclaredType16,
+}
+
+impl ColumnString {
+    fn slot(self) -> ColumnNameSlot {
+        match self {
+            Self::Name | Self::Name16 => ColumnNameSlot::Name,
+            Self::DeclaredType | Self::DeclaredType16 => ColumnNameSlot::DeclaredType,
+        }
+    }
+
+    fn utf16(self) -> bool {
+        matches!(self, Self::Name16 | Self::DeclaredType16)
+    }
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum StringKey {
-    Column(c_int),
+    Column(c_int, ColumnString),
     Parameter(c_int),
 }
 
@@ -250,15 +271,29 @@ pub(super) fn with_traced_statement(
 #[derive(Default)]
 struct StatementStrings {
     reprepare: u32,
-    buffers: HashMap<StringKey, Vec<u8>>,
-    trace_columns_cached: bool,
+    buffers: HashMap<StringKey, StatementString>,
+    columns_cached: bool,
+}
+
+enum StatementString {
+    Utf8(Vec<u8>),
+    Utf16(Vec<u16>),
+}
+
+impl StatementString {
+    fn pointer(&self) -> *const c_char {
+        match self {
+            Self::Utf8(bytes) => bytes.as_ptr().cast(),
+            Self::Utf16(units) => units.as_ptr().cast(),
+        }
+    }
 }
 
 impl StatementStrings {
     fn clear_columns(&mut self) {
         self.buffers
-            .retain(|key, _| !matches!(key, StringKey::Column(_)));
-        self.trace_columns_cached = false;
+            .retain(|key, _| !matches!(key, StringKey::Column(..)));
+        self.columns_cached = false;
     }
 
     fn sync_reprepare(&mut self, statement: &Statement) {
@@ -272,37 +307,75 @@ impl StatementStrings {
     fn get(&self, key: StringKey) -> *const c_char {
         self.buffers
             .get(&key)
-            .map_or(ptr::null(), |buffer| buffer.as_ptr().cast())
+            .map_or(ptr::null(), StatementString::pointer)
     }
 
     fn load(&mut self, statement: &Statement, key: StringKey) -> DbResult<*const c_char> {
         if let Some(buffer) = self.buffers.get(&key) {
-            return Ok(buffer.as_ptr().cast());
+            return Ok(buffer.pointer());
         }
-        let bytes = match key {
-            StringKey::Column(index) => statement.column_name(index, ColumnNameSlot::Name),
-            StringKey::Parameter(index) => statement.parameter_name(index),
+        let buffer = match key {
+            StringKey::Column(index, kind) if kind.utf16() => {
+                let Some(bytes) = statement.column_name16(index, kind.slot())? else {
+                    return Ok(ptr::null());
+                };
+                let (pairs, remainder) = bytes.as_chunks::<2>();
+                debug_assert!(remainder.is_empty());
+                let mut units = Vec::new();
+                units.try_reserve_exact(pairs.len() + 1)?;
+                units.extend(pairs.iter().copied().map(u16::from_ne_bytes));
+                units.push(0);
+                StatementString::Utf16(units)
+            }
+            _ => {
+                let bytes = match key {
+                    StringKey::Column(index, kind) => statement.column_name(index, kind.slot()),
+                    StringKey::Parameter(index) => statement.parameter_name(index),
+                };
+                let Some(bytes) = bytes else {
+                    return Ok(ptr::null());
+                };
+                StatementString::Utf8(terminated(bytes)?)
+            }
         };
-        let Some(bytes) = bytes else {
-            return Ok(ptr::null());
-        };
-        let buffer = terminated(bytes)?;
-        let text = buffer.as_ptr().cast();
+        let text = buffer.pointer();
         self.buffers.try_reserve(1)?;
         self.buffers.insert(key, buffer);
         Ok(text)
     }
 
-    fn cache_trace_columns(&mut self, statement: &Statement, columns: c_int) -> DbResult<()> {
+    fn cache_columns(&mut self, statement: &Statement, columns: c_int) -> DbResult<()> {
         self.sync_reprepare(statement);
-        if !self.trace_columns_cached {
+        if !self.columns_cached {
             for index in 0..columns {
-                self.load(statement, StringKey::Column(index))?;
+                for kind in [
+                    ColumnString::Name,
+                    ColumnString::Name16,
+                    ColumnString::DeclaredType,
+                    ColumnString::DeclaredType16,
+                ] {
+                    self.load(statement, StringKey::Column(index, kind))?;
+                }
             }
-            self.trace_columns_cached = true;
+            self.columns_cached = true;
         }
         Ok(())
     }
+}
+
+pub(super) fn cache_file_control_columns(db: &Handle, runtime: &ConnectionRuntime) -> DbResult<()> {
+    let handles = db.statements.lock().expect("C statement list");
+    for handle in handles.iter() {
+        // The list guard keeps these handles alive through the snapshot.
+        let stmt = unsafe { &*handle.get().cast::<HandleStmt>() };
+        if let Ok(native) = runtime.statement(stmt.id) {
+            stmt.strings
+                .lock()
+                .expect("C statement metadata")
+                .cache_columns(native, native.column_count() as c_int)?;
+        }
+    }
+    Ok(())
 }
 
 impl HandleStmt {
@@ -322,7 +395,7 @@ impl HandleStmt {
                 let result = self.strings
                     .lock()
                     .expect("C statement metadata")
-                    .cache_trace_columns(stmt, columns);
+                    .cache_columns(stmt, columns);
                 if let Err(error) = result {
                     super::library::log(error.code, error.message_bytes());
                 }
@@ -428,7 +501,9 @@ impl HandleStmt {
         if self.trace_only {
             return ptr::null();
         }
-        if matches!(key, StringKey::Column(_)) && self.traced_metadata().is_some() {
+        if matches!(key, StringKey::Column(..))
+            && (self.traced_metadata().is_some() || self.db.in_file_control_callback())
+        {
             return self.strings.lock().expect("C statement metadata").get(key);
         }
         let mut state = self.db.lock();
@@ -1080,14 +1155,22 @@ pub unsafe extern "C" fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int 
     })
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_column_name(
-    stmt: *mut sqlite3_stmt,
-    column: c_int,
-) -> *const c_char {
-    unsafe { HandleStmt::get(stmt) }
-        .map_or(ptr::null(), |stmt| stmt.string(StringKey::Column(column)))
+macro_rules! column_metadata {
+    ($api:ident, $kind:ident, $unit:ty) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $api(stmt: *mut sqlite3_stmt, column: c_int) -> *const $unit {
+            unsafe { HandleStmt::get(stmt) }.map_or(ptr::null(), |stmt| {
+                stmt.string(StringKey::Column(column, ColumnString::$kind))
+                    .cast()
+            })
+        }
+    };
 }
+
+column_metadata!(sqlite3_column_name, Name, c_char);
+column_metadata!(sqlite3_column_name16, Name16, c_void);
+column_metadata!(sqlite3_column_decltype, DeclaredType, c_char);
+column_metadata!(sqlite3_column_decltype16, DeclaredType16, c_void);
 
 unsafe fn with_stmt<T>(
     stmt: *mut sqlite3_stmt,

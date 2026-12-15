@@ -1423,7 +1423,8 @@ mod tests {
         SQLITE_OPEN_CREATE, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_READWRITE,
     };
     use crate::statement::{
-        sqlite3_column_count, sqlite3_finalize, sqlite3_prepare_v2, sqlite3_stmt_explain,
+        sqlite3_column_count, sqlite3_column_decltype16, sqlite3_column_name, sqlite3_finalize,
+        sqlite3_prepare_v2, sqlite3_stmt_explain,
     };
     use std::ffi::{CStr, CString};
     use std::sync::mpsc;
@@ -1433,6 +1434,8 @@ mod tests {
         db: *mut sqlite3,
         stmt: *mut sqlite3_stmt,
         columns: c_int,
+        column_name: *const c_char,
+        decltype: *const u16,
         names: [*const c_char; 3],
         limits: [c_int; 3],
         txn: [c_int; 3],
@@ -1459,6 +1462,8 @@ mod tests {
         if op == READ_SCHEMA_NAMES {
             let queries = unsafe { &mut *arg.cast::<ConnectionQueries>() };
             queries.columns = unsafe { sqlite3_column_count(queries.stmt) };
+            queries.column_name = unsafe { sqlite3_column_name(queries.stmt, 0) };
+            queries.decltype = unsafe { sqlite3_column_decltype16(queries.stmt, 0) }.cast();
             for (index, name) in [0, 2, -1].into_iter().zip(&mut queries.names) {
                 *name = unsafe { sqlite3_db_name(queries.db, index) };
             }
@@ -1583,7 +1588,10 @@ mod tests {
                     SQLITE_OK
                 );
                 assert_eq!(mode, expected_mode);
-                assert_eq!(exec(c"CREATE TABLE t(x); INSERT INTO t VALUES(42)"), SQLITE_OK);
+                assert_eq!(
+                    exec(c"CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(42)"),
+                    SQLITE_OK
+                );
                 assert_eq!(MAP_CALLS.get() > 0, expected_mode == b"wal");
 
                 assert_eq!(exec(c"ATTACH ':memory:' AS aux"), SQLITE_OK);
@@ -1594,13 +1602,21 @@ mod tests {
                 assert!(!filename.is_null());
                 let mut stmt = ptr::null_mut();
                 assert_eq!(
-                    sqlite3_prepare_v2(db, c"SELECT 1, 2".as_ptr(), -1, &mut stmt, ptr::null_mut()),
+                    sqlite3_prepare_v2(
+                        db,
+                        c"SELECT x AS first, 2 FROM t".as_ptr(),
+                        -1,
+                        &mut stmt,
+                        ptr::null_mut(),
+                    ),
                     SQLITE_OK
                 );
                 let mut output = ConnectionQueries {
                     db,
                     stmt,
                     columns: -1,
+                    column_name: ptr::null(),
+                    decltype: ptr::null(),
                     names: [ptr::null(); 3],
                     limits: [0; 3],
                     txn: [0; 3],
@@ -1619,6 +1635,13 @@ mod tests {
                 assert_eq!(output.txn, [2, 2, -1]);
                 assert_eq!(output.filenames, [filename, filename, ptr::null()]);
                 assert_eq!(output.columns, 2);
+                assert_eq!(c_bytes(output.column_name), Some(&b"first"[..]));
+                assert!(!output.decltype.is_null());
+                assert!(output.decltype.is_aligned());
+                assert!(slice::from_raw_parts(output.decltype, 8)
+                    .iter()
+                    .copied()
+                    .eq("INTEGER".encode_utf16().chain([0])));
                 assert_eq!(sqlite3_stmt_explain(stmt, 1), SQLITE_OK);
                 assert_eq!(
                     sqlite3_file_control(
@@ -1627,6 +1650,8 @@ mod tests {
                     SQLITE_OK
                 );
                 assert_eq!(output.columns, 8);
+                assert_eq!(c_bytes(output.column_name), Some(&b"addr"[..]));
+                assert!(output.decltype.is_null());
                 assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
                 assert_eq!(exec(c"ROLLBACK"), SQLITE_OK);
                 assert_eq!(sqlite3_close(db), SQLITE_OK);

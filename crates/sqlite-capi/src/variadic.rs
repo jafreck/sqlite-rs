@@ -7,13 +7,14 @@ use crate::library::{
 };
 use crate::sqlite3::*;
 use core::malloc::{LookasideBacking, LookasideBuffer};
-use core::printf::{self, FormattedString, NativePrintfArguments};
+use core::printf::{self, FormattedString, NativePrintfArguments, PrintfArg};
 use core::sqliteint::{DbError, DbResult, ResultCode};
 use engine::main::{
     part_01 as main,
     part_02::{self, TestControl},
 };
 use std::arch::naked_asm;
+use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_void};
 use std::{ptr, slice, sync::Arc};
 
@@ -287,7 +288,7 @@ unsafe extern "C" fn str_appendf(
     format: *const c_char,
     list: *mut RawVaList,
 ) {
-    use crate::string::{append_bytes, append_format, sqlite3_str_length};
+    use crate::string::{append_bytes, sqlite3_str_length};
 
     let Some(mut format) = (unsafe { c_bytes(format) }) else {
         return;
@@ -298,8 +299,13 @@ unsafe extern "C" fn str_appendf(
     while let Some(percent) = format.iter().position(|&byte| byte == b'%') {
         let (literal, rest) = format.split_at(percent);
         unsafe { append_bytes(string, literal) };
-        let (end, conversion) = printf_field(rest);
-        match conversion {
+        if rest.len() == 1 {
+            unsafe { append_bytes(string, rest) };
+            return;
+        }
+        let field = PrintfField::parse(rest);
+        let end = field.end;
+        match field.conversion {
             Some(b'n') => {
                 args.prefix = unsafe { sqlite3_str_length(string) };
                 // %n emits nothing, so even a failed builder needs no allocation
@@ -309,45 +315,156 @@ unsafe extern "C" fn str_appendf(
             }
             Some(b'd' | b'i' | b'u' | b'x' | b'X' | b'p' | b'o' | b'r' | b'f' | b'e' | b'E'
                 | b'g' | b'G' | b'c' | b'%' | b'z' | b's' | b'q' | b'Q' | b'w' | b'j' | b'J') => {
-                unsafe { append_format(string, &rest[..end], &mut args) };
+                if !unsafe { field.append(string, &rest[..end], &mut args) } {
+                    return;
+                }
             }
-            _ => {
-                // Unknown or incomplete fields terminate the native formatter.
-                unsafe { append_format(string, rest, &mut args) };
-                return;
-            }
+            _ => return, // Unknown or incomplete fields terminate the native formatter.
         }
         format = &rest[end..];
     }
     unsafe { append_bytes(string, format) };
 }
 
-fn printf_field(format: &[u8]) -> (usize, Option<u8>) {
-    let mut at = 1;
-    while matches!(format.get(at), Some(b'-' | b'+' | b' ' | b'#' | b'!' | b'0' | b',')) {
-        at += 1;
-    }
-    let skip_number = |at: &mut usize| {
+enum PrintfNumber {
+    Missing,
+    Constant(usize),
+    Argument,
+}
+
+impl PrintfNumber {
+    fn parse(format: &[u8], at: &mut usize) -> Self {
         if format.get(*at) == Some(&b'*') {
             *at += 1;
-        } else {
-            while format.get(*at).is_some_and(u8::is_ascii_digit) {
-                *at += 1;
+            return Self::Argument;
+        }
+        let mut number = 0u32;
+        while let Some(&digit) = format.get(*at).filter(|byte| byte.is_ascii_digit()) {
+            number = number.wrapping_mul(10).wrapping_add(u32::from(digit - b'0'));
+            *at += 1;
+        }
+        Self::Constant((number & 0x7fff_ffff) as usize)
+    }
+
+    fn read(
+        self,
+        args: &mut Arguments,
+        values: &mut [PrintfArg<'_>],
+        next: &mut usize,
+    ) -> Option<usize> {
+        match self {
+            Self::Missing => None,
+            Self::Constant(n) => Some(n),
+            Self::Argument => {
+                let value = args.integer(false);
+                values[*next] = PrintfArg::Integer(value);
+                *next += 1;
+                (value as c_int).checked_abs().map(|n| n as usize)
             }
         }
-    };
-    skip_number(&mut at);
-    if format.get(at) == Some(&b'.') {
-        at += 1;
-        skip_number(&mut at);
     }
-    for _ in 0..2 {
-        if format.get(at) == Some(&b'l') {
+}
+
+struct PrintfField {
+    end: usize,
+    conversion: Option<u8>,
+    chars: bool,
+    wide: bool,
+    width: PrintfNumber,
+    precision: PrintfNumber,
+}
+
+impl PrintfField {
+    fn parse(format: &[u8]) -> Self {
+        let mut at = 1;
+        while matches!(format.get(at), Some(b'-' | b'+' | b' ' | b'#' | b'!' | b'0' | b',')) {
             at += 1;
         }
+        let chars = format[1..at].contains(&b'!');
+        let width = PrintfNumber::parse(format, &mut at);
+        let precision = if format.get(at) == Some(&b'.') {
+            at += 1;
+            PrintfNumber::parse(format, &mut at)
+        } else {
+            PrintfNumber::Missing
+        };
+        let wide = format.get(at) == Some(&b'l');
+        if wide {
+            at += 1;
+            at += usize::from(format.get(at) == Some(&b'l'));
+        }
+        let conversion = format.get(at).copied();
+        Self {
+            end: at + usize::from(conversion.is_some()),
+            conversion,
+            chars,
+            wide,
+            width,
+            precision,
+        }
     }
-    let conversion = format.get(at).copied();
-    (at + usize::from(conversion.is_some()), conversion)
+
+    unsafe fn append(self, string: *mut sqlite3_str, format: &[u8], args: &mut Arguments) -> bool {
+        use crate::string::{append_format, fail_format};
+
+        let reached_end = Cell::new(-1);
+        let mut owned = Cell::new(None);
+        let mut values: [PrintfArg<'_>; 4] = std::array::from_fn(|_| PrintfArg::Integer(0));
+        let mut next = 0;
+        self.width.read(args, &mut values, &mut next);
+        let precision = self.precision.read(args, &mut values, &mut next);
+        let code = self.conversion.expect("supported printf conversion");
+        let value = match code {
+            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'r' => {
+                Some(PrintfArg::Integer(args.integer(self.wide)))
+            }
+            b'p' => Some(PrintfArg::Unsigned(args.pointer() as u64)),
+            b'c' => Some(PrintfArg::Integer(args.integer(false))),
+            b'f' | b'e' | b'E' | b'g' | b'G' => Some(PrintfArg::Real(args.real())),
+            b's' | b'q' | b'Q' | b'w' | b'j' | b'J' => Some(PrintfArg::Text(args.text(
+                precision,
+                self.chars,
+                matches!(code, b'j' | b'J'),
+            ))),
+            b'z' => match args.owned_text() {
+                Ok(text) => {
+                    *owned.get_mut() = text;
+                    Some(PrintfArg::OwnedText(&owned))
+                }
+                Err(error) => {
+                    log(error.code, error.message_bytes());
+                    unsafe { fail_format(string, error.code) };
+                    return false;
+                }
+            },
+            b'%' => None,
+            _ => unreachable!("unsupported printf conversion"),
+        };
+        if let Some(value) = value {
+            values[next] = value;
+            next += 1;
+        }
+        // The native formatter executes this marker after ordinary output overflow,
+        // but never after a conversion aborts.
+        values[next] = PrintfArg::Count(&reached_end);
+        let mut stack = [0; 64];
+        let mut heap = Vec::new();
+        let needed = format.len() + 2;
+        let buffer = if needed <= stack.len() {
+            &mut stack[..needed]
+        } else {
+            if heap.try_reserve_exact(needed).is_err() {
+                unsafe { fail_format(string, ResultCode::NOMEM) };
+                return false;
+            }
+            heap.resize(needed, 0);
+            &mut heap
+        };
+        buffer[..format.len()].copy_from_slice(format);
+        buffer[format.len()..].copy_from_slice(b"%n");
+        unsafe { append_format(string, buffer, &values[..=next]) };
+        reached_end.get() >= 0
+    }
 }
 
 #[unsafe(no_mangle)]

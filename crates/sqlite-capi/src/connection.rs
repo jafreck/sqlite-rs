@@ -302,17 +302,23 @@ impl Handle {
         None
     }
 
+    pub(super) fn in_file_control_callback(&self) -> bool {
+        self.file_control_snapshot().is_some()
+    }
+
     fn file_control(
         &self,
-        connection: &mut main::Connection,
+        runtime: &mut ConnectionRuntime,
         schema: Option<&[u8]>,
         request: FileControlRequest<'_>,
     ) -> DbResult<()> {
         if !matches!(request, FileControlRequest::Vfs(_)) {
-            return part_02::sqlite3_file_control(connection, schema, request);
+            return part_02::sqlite3_file_control(runtime.connection_mut(), schema, request);
         }
         // The pager lends its file mutably to xFileControl. Publish read-only
         // state without lending the callback the active runtime or file.
+        crate::statement::cache_file_control_columns(self, runtime)?;
+        let connection = runtime.connection_mut();
         let databases = connection.databases();
         {
             let mut names = self.schema_names.lock().expect("C schema names");
@@ -941,9 +947,8 @@ pub unsafe extern "C" fn sqlite3_file_control(
         return misuse("file_control requires a connection");
     };
     let mut state = db.lock();
-    let connection = state.runtime.connection_mut();
     let schema = unsafe { c_bytes(schema) };
-    if part_02::db_name_to_btree(connection, schema).is_none() {
+    if part_02::db_name_to_btree(state.runtime.connection(), schema).is_none() {
         return ResultCode::ERROR.0;
     }
     if matches!(
@@ -1040,7 +1045,7 @@ pub unsafe extern "C" fn sqlite3_file_control(
                 result: None,
             };
             let result = db.file_control(
-                connection,
+                &mut state.runtime,
                 schema,
                 FileControlRequest::Vfs(FileControl::Custom {
                     opcode: op,
@@ -1066,7 +1071,7 @@ pub unsafe extern "C" fn sqlite3_file_control(
             argument: &mut raw_arg,
         }),
     };
-    let result = db.file_control(connection, schema, request);
+    let result = db.file_control(&mut state.runtime, schema, request);
     if result.is_ok() {
         unsafe {
             match op {

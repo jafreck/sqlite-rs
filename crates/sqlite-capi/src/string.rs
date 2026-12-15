@@ -10,6 +10,8 @@ use crate::sqlite3::{
     sqlite3, sqlite3_context, sqlite3_destructor_type, sqlite3_str, SQLITE_COPY, SQLITE_FINISH,
     SQLITE_NOMEM, SQLITE_OK, SQLITE_TOOBIG, SQLITE_TRANSIENT,
 };
+use core::printf::{self, PrintfArg};
+use core::sqliteint::{ResultCode, StrAccum};
 use core::sqlitelimit::SQLITE_MAX_LENGTH;
 use std::ffi::{c_char, c_int};
 use std::ptr;
@@ -217,15 +219,29 @@ pub(super) unsafe extern "C" fn sqlite3_str_free(string: *mut sqlite3_str) {
 pub(super) unsafe fn append_format(
     string: *mut sqlite3_str,
     format: &[u8],
-    arguments: &mut dyn core::printf::NativePrintfArguments,
+    arguments: &[PrintfArg<'_>],
 ) {
-    let result = core::printf::vmprintf_native(format, arguments);
-    if let Some(state) = unsafe { builder(string) } {
-        match result {
-            Ok(text) => state.append_bytes(&text),
-            Err(error) if state.error == SQLITE_OK => state.fail(error.code.0),
-            Err(_) => {} // Preserve the first accumulator error.
+    let mut state = unsafe { builder(string) };
+    let mut accumulator = match state.as_deref() {
+        Some(state) if state.error == SQLITE_OK => {
+            StrAccum::new(state.limit.max(state.capacity) as u32, 0)
         }
+        Some(state) => StrAccum::failed(ResultCode(state.error)),
+        None => StrAccum::failed(ResultCode::NOMEM),
+    };
+    let result =
+        printf::sqlite3_str_appendf(&mut accumulator, format, arguments, &mut Default::default());
+    if let Some(state) = state.as_mut().filter(|state| state.error == SQLITE_OK) {
+        match result {
+            Ok(()) => state.append_bytes(accumulator.text()),
+            Err(error) => state.fail(error.code.0),
+        }
+    }
+}
+
+pub(super) unsafe fn fail_format(string: *mut sqlite3_str, code: ResultCode) {
+    if let Some(state) = unsafe { builder(string) }.filter(|state| state.error == SQLITE_OK) {
+        state.fail(code.0);
     }
 }
 
