@@ -1,20 +1,28 @@
-//! Connection-independent session changeset operations.
+//! C session changeset operations.
 
 use crate::library::{alloc_string, c_bytes, code, misuse, sqlite3_malloc64, terminated};
 use crate::sqlite3::{
-    sqlite3_changegroup, sqlite3_changeset_iter, sqlite3_rebaser, sqlite3_value, ChangesetInput,
-    ChangesetOutput, SQLITE_DELETE, SQLITE_DONE, SQLITE_ERROR, SQLITE_INSERT, SQLITE_OK, SQLITE_ROW,
+    sqlite3, sqlite3_changegroup, sqlite3_changeset_iter, sqlite3_rebaser, sqlite3_value,
+    ChangesetConflict, ChangesetFilter, ChangesetInput, ChangesetOutput, ChangesetTableFilter,
+    SQLITE_DELETE, SQLITE_DONE, SQLITE_ERROR, SQLITE_INSERT, SQLITE_OK, SQLITE_ROW,
     SQLITE_SESSION_CONFIG_STRMSIZE, SQLITE_UPDATE,
 };
 use core::sqliteint::{ChangeOp, DbError, DbResult, ResultCode};
 use core::vdbemem::Mem;
-use session::sqlite3session::part_01::{self as iter, ChangesetIterator};
+use session::sqlite3session::part_01::{self as iter, ChangesetIterator, SessionHost};
 use session::sqlite3session::part_02::{self as native, Changegroup, Rebaser};
 use session::sqlite3session::part_03 as builder;
-use session::sqlite3session::{ChangesetStartFlags, ChangesetStep};
+use session::sqlite3session::{
+    ChangesetApplyFlags, ChangesetStartFlags, ChangesetStep, ConflictAction, RebaseOutcome,
+};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uchar, c_void};
+use std::sync::Arc;
 use std::{ptr, slice};
+
+#[path = "session_connection.rs"]
+mod connection;
+use connection::SessionConnection;
 
 fn invalid(message: &'static str) -> DbError {
     crate::library::log(ResultCode::MISUSE, message.as_bytes());
@@ -41,27 +49,26 @@ unsafe fn write_output(
         size.write(0);
         output.write(ptr::null_mut());
     }
-    code((|| {
-        let bytes = transform()?;
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let len = c_int::try_from(bytes.len())
-            .map_err(|_| DbError::new(ResultCode::TOOBIG, "changeset output is too large"))?;
-        let buffer = sqlite3_malloc64(len as u64);
-        if buffer.is_null() {
-            return Err(DbError::new(
-                ResultCode::NOMEM,
-                "cannot allocate changeset output",
-            ));
-        }
+    code(transform().and_then(|bytes| allocate_output(&bytes)).map(|(len, buffer)| {
         unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.cast(), bytes.len());
             size.write(len);
             output.write(buffer);
         }
-        Ok(())
-    })())
+    }))
+}
+
+fn allocate_output(bytes: &[u8]) -> DbResult<(c_int, *mut c_void)> {
+    if bytes.is_empty() {
+        return Ok((0, ptr::null_mut()));
+    }
+    let len = c_int::try_from(bytes.len())
+        .map_err(|_| DbError::new(ResultCode::TOOBIG, "changeset output is too large"))?;
+    let buffer = sqlite3_malloc64(len as u64);
+    if buffer.is_null() {
+        return Err(DbError::new(ResultCode::NOMEM, "cannot allocate changeset output"));
+    }
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.cast(), bytes.len()) };
+    Ok((len, buffer))
 }
 
 fn stream_error(rc: c_int) -> DbResult<()> {
@@ -111,17 +118,46 @@ fn count_i32(count: usize) -> DbResult<c_int> {
 struct Row {
     name: Option<Vec<u8>>,
     primary_key: Option<Vec<u8>>,
-    values: HashMap<(bool, c_int), Box<Mem<'static>>>,
+    values: HashMap<(ValueSource, c_int), Box<Mem<'static>>>,
 }
 
-struct Changeset {
-    iter: ChangesetIterator<'static>,
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum ValueSource {
+    Old,
+    New,
+    Conflict,
+}
+
+enum IteratorState<'a> {
+    Owned(Box<ChangesetIterator<'static>>),
+    Borrowed(&'a ChangesetIterator<'a>),
+}
+
+struct Changeset<'a> {
+    iter: IteratorState<'a>,
     row: Row,
 }
 
-unsafe fn changeset<'a>(handle: *mut sqlite3_changeset_iter) -> DbResult<&'a mut Changeset> {
-    unsafe { handle.cast::<Changeset>().as_mut() }
+impl Changeset<'_> {
+    fn iter(&self) -> &ChangesetIterator<'_> {
+        match &self.iter {
+            IteratorState::Owned(iter) => iter,
+            IteratorState::Borrowed(iter) => iter,
+        }
+    }
+}
+
+unsafe fn changeset<'a>(handle: *mut sqlite3_changeset_iter) -> DbResult<&'a mut Changeset<'a>> {
+    unsafe { handle.cast::<Changeset<'a>>().as_mut() }
         .ok_or_else(|| invalid("missing changeset iterator"))
+}
+
+fn with_callback_iterator<T>(
+    iter: &ChangesetIterator<'_>,
+    callback: impl FnOnce(*mut sqlite3_changeset_iter) -> T,
+) -> T {
+    let mut state = Changeset { iter: IteratorState::Borrowed(iter), row: Row::default() };
+    callback(ptr::from_mut(&mut state).cast())
 }
 
 unsafe fn start_changeset(
@@ -133,7 +169,10 @@ unsafe fn start_changeset(
     };
     *out = ptr::null_mut();
     code(start().map(|iter| {
-        *out = Box::into_raw(Box::new(Changeset { iter, row: Row::default() })).cast();
+        *out = Box::into_raw(Box::new(Changeset {
+            iter: IteratorState::Owned(Box::new(iter)),
+            row: Row::default(),
+        })).cast();
     }))
 }
 
@@ -190,8 +229,11 @@ pub unsafe extern "C" fn sqlite3changeset_start_v2_strm(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3changeset_next(handle: *mut sqlite3_changeset_iter) -> c_int {
     let result = unsafe { changeset(handle) }.and_then(|state| {
+        let IteratorState::Owned(iter) = &mut state.iter else {
+            return Err(invalid("cannot advance a changeset callback iterator"));
+        };
         state.row = Row::default();
-        native::sqlite3changeset_next(&mut state.iter)
+        native::sqlite3changeset_next(iter)
     });
     match result {
         Ok(ChangesetStep::Row) => SQLITE_ROW,
@@ -213,20 +255,21 @@ pub unsafe extern "C" fn sqlite3changeset_op(
     }
     code((|| unsafe {
         let state = changeset(handle)?;
-        let change = native::sqlite3changeset_op(&state.iter)?;
+        let change = native::sqlite3changeset_op(state.iter())?;
         let count = count_i32(change.columns)?;
+        let (operation, indirect_value) = (change.operation, change.indirect.as_raw());
         if state.row.name.is_none() {
             state.row.name = Some(terminated(change.table)?);
         }
         table.write(state.row.name.as_ref().expect("changeset table name").as_ptr().cast());
         columns.write(count);
-        op.write(match change.operation {
+        op.write(match operation {
             ChangeOp::Insert => SQLITE_INSERT,
             ChangeOp::Delete => SQLITE_DELETE,
             ChangeOp::Update => SQLITE_UPDATE,
         });
         if !indirect.is_null() {
-            indirect.write(change.indirect.as_raw());
+            indirect.write(indirect_value);
         }
         Ok(())
     })())
@@ -244,7 +287,7 @@ pub unsafe extern "C" fn sqlite3changeset_pk(
     code((|| unsafe {
         let state = changeset(handle)?;
         if state.row.primary_key.is_none() {
-            let pk = native::sqlite3changeset_pk(&state.iter)?;
+            let pk = native::sqlite3changeset_pk(state.iter())?;
             let mut copy = Vec::new();
             copy.try_reserve_exact(pk.len())?;
             copy.extend_from_slice(pk);
@@ -263,23 +306,23 @@ unsafe fn changeset_value(
     handle: *mut sqlite3_changeset_iter,
     column: c_int,
     out: *mut *mut sqlite3_value,
-    new: bool,
+    source: ValueSource,
 ) -> c_int {
     if out.is_null() {
         return misuse("changeset value requires an output pointer");
     }
     code((|| unsafe {
         let state = changeset(handle)?;
-        let value = if new {
-            native::sqlite3changeset_new(&state.iter, column)
-        } else {
-            native::sqlite3changeset_old(&state.iter, column)
+        let value = match source {
+            ValueSource::Old => native::sqlite3changeset_old(state.iter(), column),
+            ValueSource::New => native::sqlite3changeset_new(state.iter(), column),
+            ValueSource::Conflict => native::sqlite3changeset_conflict(state.iter(), column).map(Some),
         }?;
         let Some(value) = value else {
             out.write(ptr::null_mut());
             return Ok(());
         };
-        let key = (new, column);
+        let key = (source, column);
         if !state.row.values.contains_key(&key) {
             let value = Mem::try_from_value(value, Default::default())?;
             state.row.values.try_reserve(1)?;
@@ -297,7 +340,7 @@ pub unsafe extern "C" fn sqlite3changeset_old(
     column: c_int,
     out: *mut *mut sqlite3_value,
 ) -> c_int {
-    unsafe { changeset_value(handle, column, out, false) }
+    unsafe { changeset_value(handle, column, out, ValueSource::Old) }
 }
 
 #[unsafe(no_mangle)]
@@ -306,7 +349,31 @@ pub unsafe extern "C" fn sqlite3changeset_new(
     column: c_int,
     out: *mut *mut sqlite3_value,
 ) -> c_int {
-    unsafe { changeset_value(handle, column, out, true) }
+    unsafe { changeset_value(handle, column, out, ValueSource::New) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changeset_conflict(
+    handle: *mut sqlite3_changeset_iter,
+    column: c_int,
+    out: *mut *mut sqlite3_value,
+) -> c_int {
+    unsafe { changeset_value(handle, column, out, ValueSource::Conflict) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changeset_fk_conflicts(
+    handle: *mut sqlite3_changeset_iter,
+    count: *mut c_int,
+) -> c_int {
+    if count.is_null() {
+        return misuse("changeset foreign key conflict requires an output pointer");
+    }
+    code(unsafe { changeset(handle) }.and_then(|state| {
+        let value = native::sqlite3changeset_fk_conflicts(state.iter())?;
+        unsafe { count.write(value) };
+        Ok(())
+    }))
 }
 
 #[unsafe(no_mangle)]
@@ -314,8 +381,177 @@ pub unsafe extern "C" fn sqlite3changeset_finalize(handle: *mut sqlite3_changese
     if handle.is_null() {
         return SQLITE_OK;
     }
-    let state = unsafe { Box::from_raw(handle.cast::<Changeset>()) };
-    code(native::sqlite3changeset_finalize(state.iter))
+    let state = unsafe { &*handle.cast::<Changeset<'_>>() };
+    if matches!(state.iter, IteratorState::Borrowed(_)) {
+        return misuse("cannot finalize a changeset callback iterator");
+    }
+    let state = unsafe { Box::from_raw(handle.cast::<Changeset<'static>>()) };
+    let IteratorState::Owned(iter) = state.iter else {
+        unreachable!("checked iterator ownership");
+    };
+    code(native::sqlite3changeset_finalize(*iter))
+}
+
+enum ApplyInput<'a> {
+    Bytes(&'a [u8]),
+    Stream(&'a mut session::sqlite3session::ChangesetInput<'a>),
+}
+
+enum ApplyFilter {
+    Table(ChangesetTableFilter),
+    Change(ChangesetFilter),
+}
+
+struct ApplyArgs {
+    filter: ApplyFilter,
+    conflict: ChangesetConflict,
+    arg: *mut c_void,
+    rebase: *mut *mut c_void,
+    rebase_size: *mut c_int,
+    flags: c_int,
+}
+
+fn apply(host: &SessionConnection, input: ApplyInput<'_>, args: ApplyArgs) -> DbResult<()> {
+    let conflict = args.conflict.ok_or_else(|| invalid("changeset apply requires a conflict callback"))?;
+    let mut conflict = |kind: session::sqlite3session::ConflictKind, iter: &ChangesetIterator<'_>| {
+        with_callback_iterator(iter, |iter| {
+            ConflictAction::from_raw(unsafe { conflict(args.arg, kind as c_int, iter) })
+        })
+    };
+    let requested = !args.rebase.is_null() && !args.rebase_size.is_null();
+    let flags = ChangesetApplyFlags(args.flags);
+    let outcome = match args.filter {
+        ApplyFilter::Table(callback) => {
+            let mut filter = |table: &[u8]| {
+                if host.filter_failed() {
+                    return false;
+                }
+                match terminated(table) {
+                    Ok(table) => unsafe {
+                        callback.expect("table filter")(args.arg, table.as_ptr().cast()) != 0
+                    },
+                    Err(error) => {
+                        host.record_filter_error(error);
+                        false
+                    }
+                }
+            };
+            let filter = callback.map(|_| &mut filter as &mut session::sqlite3session::TableFilter<'_>);
+            match input {
+                ApplyInput::Bytes(data) => native::sqlite3changeset_apply_v2(
+                    host, data, filter, &mut conflict, requested, flags,
+                ),
+                ApplyInput::Stream(input) => native::sqlite3changeset_apply_v2_strm(
+                    host, input, filter, &mut conflict, requested, flags,
+                ),
+            }
+        }
+        ApplyFilter::Change(callback) => {
+            let mut filter = |iter: &ChangesetIterator<'_>| {
+                with_callback_iterator(iter, |iter| unsafe {
+                    callback.expect("change filter")(args.arg, iter) != 0
+                })
+            };
+            let filter = callback.map(|_| &mut filter as &mut native::ApplyFilter<'_>);
+            match input {
+                ApplyInput::Bytes(data) => native::sqlite3changeset_apply_v3(
+                    host, data, filter, &mut conflict, requested, flags,
+                ),
+                ApplyInput::Stream(input) => native::sqlite3changeset_apply_v3_strm(
+                    host, input, filter, &mut conflict, requested, flags,
+                ),
+            }
+        }
+    }?;
+    if let RebaseOutcome::Written(bytes) = outcome {
+        let (size, buffer) = allocate_output(&bytes)?;
+        unsafe {
+            args.rebase.write(buffer);
+            args.rebase_size.write(size);
+        }
+    }
+    Ok(())
+}
+
+macro_rules! changeset_apply {
+    ($name:ident, $stream:ident, $filter_type:ty, $filter_kind:ident) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(
+            db: *mut sqlite3,
+            size: c_int,
+            data: *mut c_void,
+            filter: $filter_type,
+            conflict: ChangesetConflict,
+            arg: *mut c_void,
+            rebase: *mut *mut c_void,
+            rebase_size: *mut c_int,
+            flags: c_int,
+        ) -> c_int {
+            code((|| unsafe {
+                let host = SessionConnection::new(db)?;
+                let input = ApplyInput::Bytes(input_bytes(size, data)?);
+                apply(&host, input, ApplyArgs {
+                    filter: ApplyFilter::$filter_kind(filter), conflict, arg, rebase, rebase_size, flags,
+                })
+            })())
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $stream(
+            db: *mut sqlite3,
+            input: ChangesetInput,
+            in_arg: *mut c_void,
+            filter: $filter_type,
+            conflict: ChangesetConflict,
+            arg: *mut c_void,
+            rebase: *mut *mut c_void,
+            rebase_size: *mut c_int,
+            flags: c_int,
+        ) -> c_int {
+            code((|| {
+                let host = unsafe { SessionConnection::new(db) }?;
+                let mut read = reader(input, in_arg)?;
+                apply(&host, ApplyInput::Stream(&mut read), ApplyArgs {
+                    filter: ApplyFilter::$filter_kind(filter), conflict, arg, rebase, rebase_size, flags,
+                })
+            })())
+        }
+    };
+}
+
+changeset_apply!(sqlite3changeset_apply_v2, sqlite3changeset_apply_v2_strm, ChangesetTableFilter, Table);
+changeset_apply!(sqlite3changeset_apply_v3, sqlite3changeset_apply_v3_strm, ChangesetFilter, Change);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changeset_apply(
+    db: *mut sqlite3,
+    size: c_int,
+    data: *mut c_void,
+    filter: ChangesetTableFilter,
+    conflict: ChangesetConflict,
+    arg: *mut c_void,
+) -> c_int {
+    unsafe {
+        sqlite3changeset_apply_v2(
+            db, size, data, filter, conflict, arg, ptr::null_mut(), ptr::null_mut(), 0,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changeset_apply_strm(
+    db: *mut sqlite3,
+    input: ChangesetInput,
+    in_arg: *mut c_void,
+    filter: ChangesetTableFilter,
+    conflict: ChangesetConflict,
+    arg: *mut c_void,
+) -> c_int {
+    unsafe {
+        sqlite3changeset_apply_v2_strm(
+            db, input, in_arg, filter, conflict, arg, ptr::null_mut(), ptr::null_mut(), 0,
+        )
+    }
 }
 
 unsafe fn changegroup<'a>(handle: *mut sqlite3_changegroup) -> DbResult<&'a mut Changegroup> {
@@ -323,6 +559,18 @@ unsafe fn changegroup<'a>(handle: *mut sqlite3_changegroup) -> DbResult<&'a mut 
         .ok_or_else(|| invalid("missing changegroup"))
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changegroup_schema(
+    group: *mut sqlite3_changegroup,
+    db: *mut sqlite3,
+    schema: *const c_char,
+) -> c_int {
+    code((|| unsafe {
+        let schema = c_bytes(schema).ok_or_else(|| invalid("missing changegroup schema"))?;
+        let host: Arc<dyn SessionHost> = Arc::new(SessionConnection::new(db)?);
+        native::sqlite3changegroup_schema(changegroup(group)?, &host, schema)
+    })())
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3changegroup_new(out: *mut *mut sqlite3_changegroup) -> c_int {
     let Some(out) = (unsafe { out.as_mut() }) else {
@@ -365,7 +613,7 @@ pub unsafe extern "C" fn sqlite3changegroup_add_change(
     handle: *mut sqlite3_changeset_iter,
 ) -> c_int {
     code((|| unsafe {
-        native::sqlite3changegroup_add_change(changegroup(group)?, &changeset(handle)?.iter)
+        native::sqlite3changegroup_add_change(changegroup(group)?, changeset(handle)?.iter())
     })())
 }
 
@@ -677,6 +925,87 @@ mod tests {
 
     // An insertion and its inverse for a one-column integer primary key.
     const INSERT: &[u8] = b"T\x01\x01t\0\x12\0\x01\0\0\0\0\0\0\0\x2a";
+
+    #[test]
+    fn schema_aware_changegroup_and_apply_use_the_live_connection() {
+        #[derive(Default)]
+        struct Callbacks {
+            filters: usize,
+            conflicts: usize,
+            row: [i64; 2],
+        }
+
+        unsafe extern "C" fn filter(arg: *mut c_void, name: *const c_char) -> c_int {
+            let state = unsafe { &mut *arg.cast::<Callbacks>() };
+            state.filters += 1;
+            c_int::from(unsafe { c_bytes(name) } == Some(b"t"))
+        }
+
+        unsafe extern "C" fn conflict(
+            arg: *mut c_void,
+            kind: c_int,
+            iter: *mut sqlite3_changeset_iter,
+        ) -> c_int {
+            let state = unsafe { &mut *arg.cast::<Callbacks>() };
+            assert_eq!(kind, abi::SQLITE_CHANGESET_CONFLICT);
+            assert_eq!(unsafe { sqlite3changeset_next(iter) }, abi::SQLITE_MISUSE);
+            assert_eq!(unsafe { sqlite3changeset_finalize(iter) }, abi::SQLITE_MISUSE);
+            for (index, cell) in state.row.iter_mut().enumerate() {
+                let mut value = ptr::null_mut();
+                assert_eq!(
+                    unsafe { sqlite3changeset_conflict(iter, index as c_int, &mut value) },
+                    SQLITE_OK
+                );
+                *cell = unsafe { abi::sqlite3_value_int64(value) };
+            }
+            state.conflicts += 1;
+            abi::SQLITE_CHANGESET_OMIT
+        }
+
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(abi::sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                abi::sqlite3_exec(
+                    db,
+                    c"CREATE TABLE t(id INTEGER PRIMARY KEY, extra INTEGER DEFAULT 7)".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            let mut group = ptr::null_mut();
+            assert_eq!(sqlite3changegroup_new(&mut group), SQLITE_OK);
+            assert_eq!(sqlite3changegroup_schema(group, db, c"main".as_ptr()), SQLITE_OK);
+            let mut input = INSERT.to_vec();
+            assert_eq!(sqlite3changegroup_add(group, input.len() as c_int, input.as_mut_ptr().cast()), SQLITE_OK);
+            let (mut size, mut bytes) = (0, ptr::null_mut());
+            assert_eq!(sqlite3changegroup_output(group, &mut size, &mut bytes), SQLITE_OK);
+            sqlite3changegroup_delete(group);
+
+            let mut callbacks = Callbacks::default();
+            let context = ptr::from_mut(&mut callbacks).cast();
+            assert_eq!(
+                sqlite3changeset_apply(db, size, bytes, Some(filter), Some(conflict), context),
+                SQLITE_OK
+            );
+            assert_eq!((callbacks.filters, callbacks.conflicts), (1, 0));
+            let (mut rebase_size, mut rebase) = (0, ptr::null_mut());
+            assert_eq!(
+                sqlite3changeset_apply_v2(
+                    db, size, bytes, Some(filter), Some(conflict), context, &mut rebase, &mut rebase_size, 0,
+                ),
+                SQLITE_OK
+            );
+            assert_eq!((callbacks.filters, callbacks.conflicts), (2, 1));
+            assert_eq!(callbacks.row, [42, 7]);
+            assert!(rebase_size > 0 && !rebase.is_null());
+            sqlite3_free(rebase);
+            sqlite3_free(bytes);
+            assert_eq!(abi::sqlite3_close(db), SQLITE_OK);
+        }
+    }
     const DELETE: &[u8] = b"T\x01\x01t\0\x09\0\x01\0\0\0\0\0\0\0\x2a";
 
     #[test]

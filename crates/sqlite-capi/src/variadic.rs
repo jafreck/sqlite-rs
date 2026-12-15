@@ -18,6 +18,9 @@ use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_void};
 use std::{ptr, slice, sync::Arc};
 
+#[path = "page_cache.rs"]
+mod page_cache;
+
 #[cfg(all(unix, target_arch = "x86_64"))]
 type RawVaList = SysvVaList;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -582,6 +585,9 @@ unsafe extern "C" fn config(op: c_int, list: *mut RawVaList) -> c_int {
             SQLITE_CONFIG_SERIALIZED => LibraryConfig::Serialized,
             SQLITE_CONFIG_MUTEX | SQLITE_CONFIG_GETMUTEX => {
                 return crate::mutex::configure(args.next(false), op == SQLITE_CONFIG_GETMUTEX);
+            }
+            SQLITE_CONFIG_PCACHE2 | SQLITE_CONFIG_GETPCACHE2 => {
+                return page_cache::configure(args.next(false), op == SQLITE_CONFIG_GETPCACHE2);
             }
             SQLITE_CONFIG_MEMSTATUS => LibraryConfig::MemStatus(args.next::<c_int>(false) != 0),
             SQLITE_CONFIG_SMALL_MALLOC => LibraryConfig::SmallMalloc(args.next::<c_int>(false) != 0),

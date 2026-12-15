@@ -419,6 +419,8 @@ implemented_slots! {
         db_name => sqlite3_db_name,
         db_readonly => sqlite3_db_readonly,
         db_release_memory => sqlite3_db_release_memory,
+        db_status => sqlite3_db_status,
+        db_status64 => sqlite3_db_status64,
         errcode => sqlite3_errcode,
         errmsg => sqlite3_errmsg,
         errmsg16 => sqlite3_errmsg16,

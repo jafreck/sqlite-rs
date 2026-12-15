@@ -1424,8 +1424,10 @@ mod tests {
         SQLITE_ROW,
     };
     use crate::statement::{
-        sqlite3_column_count, sqlite3_column_decltype16, sqlite3_column_name, sqlite3_data_count,
-        sqlite3_finalize, sqlite3_prepare_v2, sqlite3_reset, sqlite3_step, sqlite3_stmt_explain,
+        sqlite3_bind_int, sqlite3_bind_parameter_count, sqlite3_bind_parameter_index,
+        sqlite3_bind_parameter_name, sqlite3_column_count, sqlite3_column_decltype16,
+        sqlite3_column_name, sqlite3_data_count, sqlite3_expanded_sql, sqlite3_finalize,
+        sqlite3_prepare_v2, sqlite3_reset, sqlite3_step, sqlite3_stmt_busy, sqlite3_stmt_explain,
     };
     use std::ffi::{CStr, CString};
     use std::sync::mpsc;
@@ -1438,6 +1440,11 @@ mod tests {
         data_count: c_int,
         column_name: *const c_char,
         decltype: *const u16,
+        parameter_count: c_int,
+        parameter_name: *const c_char,
+        parameter_index: c_int,
+        busy: c_int,
+        expanded_matches: bool,
         names: [*const c_char; 3],
         limits: [c_int; 3],
         txn: [c_int; 3],
@@ -1467,6 +1474,15 @@ mod tests {
             queries.data_count = unsafe { sqlite3_data_count(queries.stmt) };
             queries.column_name = unsafe { sqlite3_column_name(queries.stmt, 0) };
             queries.decltype = unsafe { sqlite3_column_decltype16(queries.stmt, 0) }.cast();
+            queries.parameter_count = unsafe { sqlite3_bind_parameter_count(queries.stmt) };
+            queries.parameter_name = unsafe { sqlite3_bind_parameter_name(queries.stmt, 3) };
+            queries.parameter_index =
+                unsafe { sqlite3_bind_parameter_index(queries.stmt, c":n".as_ptr()) };
+            queries.busy = unsafe { sqlite3_stmt_busy(queries.stmt) };
+            let expanded = unsafe { sqlite3_expanded_sql(queries.stmt) };
+            queries.expanded_matches =
+                unsafe { c_bytes(expanded) } == Some(b"SELECT x AS first, 17 FROM t WHERE NULL IS NULL");
+            unsafe { sqlite3_free(expanded.cast()) };
             for (index, name) in [0, 2, -1].into_iter().zip(&mut queries.names) {
                 *name = unsafe { sqlite3_db_name(queries.db, index) };
             }
@@ -1607,13 +1623,14 @@ mod tests {
                 assert_eq!(
                     sqlite3_prepare_v2(
                         db,
-                        c"SELECT x AS first, 2 FROM t".as_ptr(),
+                        c"SELECT x AS first, :n FROM t WHERE ?3 IS NULL".as_ptr(),
                         -1,
                         &mut stmt,
                         ptr::null_mut(),
                     ),
                     SQLITE_OK
                 );
+                assert_eq!(sqlite3_bind_int(stmt, 1, 17), SQLITE_OK);
                 let mut output = ConnectionQueries {
                     db,
                     stmt,
@@ -1621,6 +1638,11 @@ mod tests {
                     data_count: -1,
                     column_name: ptr::null(),
                     decltype: ptr::null(),
+                    parameter_count: -1,
+                    parameter_name: ptr::null(),
+                    parameter_index: -1,
+                    busy: -1,
+                    expanded_matches: false,
                     names: [ptr::null(); 3],
                     limits: [0; 3],
                     txn: [0; 3],
@@ -1641,6 +1663,12 @@ mod tests {
                 assert_eq!(output.filenames, [filename, filename, ptr::null()]);
                 assert_eq!(output.columns, 2);
                 assert_eq!(output.data_count, 2);
+                assert_eq!(output.parameter_count, 3);
+                assert_eq!(c_bytes(output.parameter_name), Some(&b"?3"[..]));
+                assert_eq!(output.parameter_index, 1);
+                assert_eq!(output.busy, 1);
+                assert!(output.expanded_matches);
+                assert!(sqlite3_bind_parameter_name(stmt, 2).is_null());
                 assert_eq!(c_bytes(output.column_name), Some(&b"first"[..]));
                 assert!(!output.decltype.is_null());
                 assert!(output.decltype.is_aligned());
@@ -1658,6 +1686,8 @@ mod tests {
                 );
                 assert_eq!(output.columns, 8);
                 assert_eq!(output.data_count, 0);
+                assert_eq!(output.busy, 0);
+                assert_eq!(output.parameter_name, sqlite3_bind_parameter_name(stmt, 3));
                 assert_eq!(c_bytes(output.column_name), Some(&b"addr"[..]));
                 assert!(output.decltype.is_null());
                 assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);

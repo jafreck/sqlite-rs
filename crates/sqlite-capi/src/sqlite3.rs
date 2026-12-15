@@ -898,6 +898,7 @@ pub struct sqlite3_pcache_methods {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct sqlite3_pcache_methods2 {
     pub iVersion: c_int,
     pub pArg: *mut c_void,

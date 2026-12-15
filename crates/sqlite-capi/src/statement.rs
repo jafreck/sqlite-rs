@@ -34,7 +34,8 @@ pub(super) struct HandleStmt {
     db: Arc<Handle>,
     pub(super) id: StatementId,
     sql: Option<Vec<u8>>,
-    parameters: c_int,
+    parameter_count: c_int,
+    parameter_names: Vec<(c_int, Vec<u8>)>,
     columns: AtomicI32,
     readonly: AtomicBool,
     explain: AtomicI32,
@@ -49,15 +50,23 @@ impl OwnedStmt {
     pub(super) fn new(db: Arc<Handle>, id: StatementId, runtime: &ConnectionRuntime) -> DbResult<Self> {
         let statement = runtime.statement(id)?;
         let sql = statement.sql().map(terminated).transpose()?;
-        // Reprepare recompiles the same SQL, so the parameter count is invariant.
-        let parameters = statement.parameter_count() as c_int;
+        // Reprepare recompiles the same SQL, so parameter metadata is invariant.
+        let parameter_count = statement.parameter_count() as c_int;
+        let mut parameter_names = Vec::new();
+        for index in 1..=parameter_count {
+            if let Some(name) = statement.parameter_name(index) {
+                parameter_names.try_reserve(1)?;
+                parameter_names.push((index, terminated(name)?));
+            }
+        }
         let mut statements = db.statements.lock().expect("C statement list");
         statements.try_reserve(1)?;
         let handle = Box::new(HandleStmt {
             db: Arc::clone(&db),
             id,
             sql,
-            parameters,
+            parameter_count,
+            parameter_names,
             columns: AtomicI32::new(statement.column_count() as c_int),
             readonly: AtomicBool::new(statement.readonly()),
             explain: AtomicI32::new(statement.is_explain()),
@@ -117,11 +126,7 @@ impl ColumnString {
     }
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum StringKey {
-    Column(c_int, ColumnString),
-    Parameter(c_int),
-}
+type ColumnKey = (c_int, ColumnString);
 
 thread_local! {
     static TRACED: Cell<*const TraceFrame> = const { Cell::new(ptr::null()) };
@@ -222,7 +227,8 @@ pub(super) fn with_traced_statement(
                 .inspect_err(|error| super::library::log(error.code, error.message_bytes()))
                 .ok()
         }),
-        parameters: 0,
+        parameter_count: 0,
+        parameter_names: Vec::new(),
         columns: AtomicI32::new(0),
         readonly: AtomicBool::new(false),
         explain: AtomicI32::new(0),
@@ -271,9 +277,15 @@ pub(super) fn with_traced_statement(
 #[derive(Default)]
 struct StatementStrings {
     reprepare: u32,
-    buffers: HashMap<StringKey, StatementString>,
+    buffers: HashMap<ColumnKey, StatementString>,
     columns_cached: bool,
-    file_control_data_count: c_int,
+}
+
+pub(super) struct FileControlStatement {
+    pub(super) id: StatementId,
+    data_count: c_int,
+    busy: bool,
+    expanded: DbResult<Option<Vec<u8>>>,
 }
 
 enum StatementString {
@@ -292,8 +304,7 @@ impl StatementString {
 
 impl StatementStrings {
     fn clear_columns(&mut self) {
-        self.buffers
-            .retain(|key, _| !matches!(key, StringKey::Column(..)));
+        self.buffers.clear();
         self.columns_cached = false;
     }
 
@@ -305,39 +316,33 @@ impl StatementStrings {
         }
     }
 
-    fn get(&self, key: StringKey) -> *const c_char {
+    fn get(&self, key: ColumnKey) -> *const c_char {
         self.buffers
             .get(&key)
             .map_or(ptr::null(), StatementString::pointer)
     }
 
-    fn load(&mut self, statement: &Statement, key: StringKey) -> DbResult<*const c_char> {
+    fn load(&mut self, statement: &Statement, key: ColumnKey) -> DbResult<*const c_char> {
         if let Some(buffer) = self.buffers.get(&key) {
             return Ok(buffer.pointer());
         }
-        let buffer = match key {
-            StringKey::Column(index, kind) if kind.utf16() => {
-                let Some(bytes) = statement.column_name16(index, kind.slot())? else {
-                    return Ok(ptr::null());
-                };
-                let (pairs, remainder) = bytes.as_chunks::<2>();
-                debug_assert!(remainder.is_empty());
-                let mut units = Vec::new();
-                units.try_reserve_exact(pairs.len() + 1)?;
-                units.extend(pairs.iter().copied().map(u16::from_ne_bytes));
-                units.push(0);
-                StatementString::Utf16(units)
-            }
-            _ => {
-                let bytes = match key {
-                    StringKey::Column(index, kind) => statement.column_name(index, kind.slot()),
-                    StringKey::Parameter(index) => statement.parameter_name(index),
-                };
-                let Some(bytes) = bytes else {
-                    return Ok(ptr::null());
-                };
-                StatementString::Utf8(terminated(bytes)?)
-            }
+        let (index, kind) = key;
+        let buffer = if kind.utf16() {
+            let Some(bytes) = statement.column_name16(index, kind.slot())? else {
+                return Ok(ptr::null());
+            };
+            let (pairs, remainder) = bytes.as_chunks::<2>();
+            debug_assert!(remainder.is_empty());
+            let mut units = Vec::new();
+            units.try_reserve_exact(pairs.len() + 1)?;
+            units.extend(pairs.iter().copied().map(u16::from_ne_bytes));
+            units.push(0);
+            StatementString::Utf16(units)
+        } else {
+            let Some(bytes) = statement.column_name(index, kind.slot()) else {
+                return Ok(ptr::null());
+            };
+            StatementString::Utf8(terminated(bytes)?)
         };
         let text = buffer.pointer();
         self.buffers.try_reserve(1)?;
@@ -355,7 +360,7 @@ impl StatementStrings {
                     ColumnString::DeclaredType,
                     ColumnString::DeclaredType16,
                 ] {
-                    self.load(statement, StringKey::Column(index, kind))?;
+                    self.load(statement, (index, kind))?;
                 }
             }
             self.columns_cached = true;
@@ -367,24 +372,29 @@ impl StatementStrings {
 pub(super) fn snapshot_file_control_statements(
     db: &Handle,
     runtime: &ConnectionRuntime,
-) -> DbResult<()> {
+) -> DbResult<Vec<FileControlStatement>> {
     let handles = db.statements.lock().expect("C statement list");
+    let length_limit = runtime.connection().limits[0] as u32;
+    let mut snapshot = Vec::new();
+    snapshot.try_reserve_exact(handles.len())?;
     for handle in handles.iter() {
         // The list guard keeps these handles alive through the snapshot.
         let stmt = unsafe { &*handle.get().cast::<HandleStmt>() };
         let mut strings = stmt.strings.lock().expect("C statement metadata");
-        strings.file_control_data_count = 0;
         if let Ok(native) = runtime.statement(stmt.id) {
             let columns = native.column_count() as c_int;
             strings.cache_columns(native, columns)?;
             // A yielded row has the statement's width. Borrow its first cell
             // to check for a row without converting values or mutating the VM.
-            if native.borrow_column_value(0).is_ok() {
-                strings.file_control_data_count = columns;
-            }
+            snapshot.push(FileControlStatement {
+                id: stmt.id,
+                data_count: if native.borrow_column_value(0).is_ok() { columns } else { 0 },
+                busy: native.busy(),
+                expanded: native.expanded_sql(0, length_limit),
+            });
         }
     }
-    Ok(())
+    Ok(snapshot)
 }
 
 impl HandleStmt {
@@ -506,13 +516,11 @@ impl HandleStmt {
         self.trace_frame().map(|frame| (frame.columns, frame.event.get()))
     }
 
-    fn string(&self, key: StringKey) -> *const c_char {
+    fn column_string(&self, key: ColumnKey) -> *const c_char {
         if self.trace_only {
             return ptr::null();
         }
-        if matches!(key, StringKey::Column(..))
-            && (self.traced_metadata().is_some() || self.db.in_file_control_callback())
-        {
+        if self.traced_metadata().is_some() || self.db.in_file_control_callback() {
             return self.strings.lock().expect("C statement metadata").get(key);
         }
         let mut state = self.db.lock();
@@ -1054,27 +1062,26 @@ pub unsafe extern "C" fn sqlite3_bind_text64(
     }
 }
 
-fn inspect(stmt: &HandleStmt, read: impl FnOnce(&Statement) -> c_int) -> c_int {
-    if stmt.trace_only {
-        0
-    } else {
-        stmt.db.lock().runtime.statement(stmt.id).map_or(0, read)
-    }
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_stmt_busy(stmt: *mut sqlite3_stmt) -> c_int {
     unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| {
-        stmt.trace_frame().map_or_else(
-            || inspect(stmt, |native| c_int::from(native.busy())),
-            |frame| c_int::from(frame.event.get() == super::sqlite3::SQLITE_TRACE_STMT),
-        )
+        if let Some(frame) = stmt.trace_frame() {
+            c_int::from(frame.event.get() == super::sqlite3::SQLITE_TRACE_STMT)
+        } else if stmt.trace_only {
+            0
+        } else if stmt.db.in_file_control_callback() {
+            stmt.db.with_file_control_statement(stmt.id, |snapshot| snapshot.busy)
+                .unwrap_or(false)
+                .into()
+        } else {
+            stmt.db.lock().runtime.statement(stmt.id).is_ok_and(Statement::busy).into()
+        }
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_parameter_count(stmt: *mut sqlite3_stmt) -> c_int {
-    unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| stmt.parameters)
+    unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| stmt.parameter_count)
 }
 
 #[unsafe(no_mangle)]
@@ -1083,9 +1090,11 @@ pub unsafe extern "C" fn sqlite3_bind_parameter_index(
     name: *const c_char,
 ) -> c_int {
     match (unsafe { HandleStmt::get(stmt) }, unsafe { c_bytes(name) }) {
-        (Some(stmt), Some(name)) => inspect(stmt, |native| {
-            native.parameter_index(name).unwrap_or(0) as c_int
-        }),
+        (Some(stmt), Some(name)) => stmt
+            .parameter_names
+            .iter()
+            .find_map(|(index, bytes)| (bytes.strip_suffix(&[0]) == Some(name)).then_some(*index))
+            .unwrap_or(0),
         _ => 0,
     }
 }
@@ -1095,8 +1104,12 @@ pub unsafe extern "C" fn sqlite3_bind_parameter_name(
     stmt: *mut sqlite3_stmt,
     index: c_int,
 ) -> *const c_char {
-    unsafe { HandleStmt::get(stmt) }
-        .map_or(ptr::null(), |stmt| stmt.string(StringKey::Parameter(index)))
+    let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+        return ptr::null();
+    };
+    stmt.parameter_names
+        .binary_search_by_key(&index, |(index, _)| *index)
+        .map_or(ptr::null(), |slot| stmt.parameter_names[slot].1.as_ptr().cast())
 }
 
 #[unsafe(no_mangle)]
@@ -1135,6 +1148,13 @@ pub unsafe extern "C" fn sqlite3_expanded_sql(stmt: *mut sqlite3_stmt) -> *mut c
             .map(|sql| sql.filter(|sql| !sql.is_empty()));
         return expanded_c_string(expanded.as_ref());
     }
+    if stmt.db.in_file_control_callback() {
+        return stmt.db
+            .with_file_control_statement(stmt.id, |snapshot| {
+                expanded_c_string(snapshot.expanded.as_ref())
+            })
+            .unwrap_or(ptr::null_mut());
+    }
     let expanded = {
         let state = stmt.db.lock();
         let runtime = &state.runtime;
@@ -1169,7 +1189,7 @@ macro_rules! column_metadata {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $api(stmt: *mut sqlite3_stmt, column: c_int) -> *const $unit {
             unsafe { HandleStmt::get(stmt) }.map_or(ptr::null(), |stmt| {
-                stmt.string(StringKey::Column(column, ColumnString::$kind))
+                stmt.column_string((column, ColumnString::$kind))
                     .cast()
             })
         }
@@ -1315,11 +1335,8 @@ pub unsafe extern "C" fn sqlite3_data_count(stmt: *mut sqlite3_stmt) -> c_int {
         return 0;
     }
     if stmt.db.in_file_control_callback() {
-        return stmt
-            .strings
-            .lock()
-            .expect("C statement metadata")
-            .file_control_data_count;
+        return stmt.db.with_file_control_statement(stmt.id, |snapshot| snapshot.data_count)
+            .unwrap_or(0);
     }
     stmt.db
         .lock()

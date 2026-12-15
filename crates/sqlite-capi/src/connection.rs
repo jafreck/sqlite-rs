@@ -15,7 +15,10 @@ use crate::sqlite3::{
     SQLITE_FCNTL_VFS_POINTER, SQLITE_OPEN_CREATE, SQLITE_OPEN_READWRITE,
 };
 use core::mutex::{MutexGuard as AdmissionGuard, MutexHandle};
-use core::sqliteint::{DbError, DbResult, FuncDestructor, InterruptFlag, ResultCode, SQLITE_N_LIMIT};
+use crate::statement::FileControlStatement;
+use core::sqliteint::{
+    DbError, DbResult, FuncDestructor, InterruptFlag, ResultCode, StatementId, SQLITE_N_LIMIT,
+};
 use engine::main::part_01 as main;
 use engine::main::part_02::{self, DatabaseLookup, FileControlRequest, TableColumnMetadata};
 use engine::{ConnectionRuntime, PragmaFileControl, RuntimeOpening, RuntimeOpenOutcome};
@@ -47,6 +50,7 @@ pub(super) struct Handle {
     opening: AtomicBool,
     pub(super) hooks: Mutex<crate::hooks::HookArgs>,
     pub(super) statements: Mutex<Vec<CallbackArg>>,
+    pub(super) session_hooks: OnceLock<Arc<session::sqlite3session::part_01::SessionHooks>>,
     fts5: OnceLock<fts5::Api>,
     filenames: Mutex<filename::Cache>,
     schema_names: Mutex<HashMap<c_int, SchemaName>>,
@@ -161,6 +165,7 @@ struct FileControlSnapshot {
     total_changes: i64,
     last_insert_rowid: i64,
     limits: [i32; SQLITE_N_LIMIT],
+    statements: *const [FileControlStatement],
     previous: *const Self,
 }
 
@@ -209,6 +214,7 @@ impl Handle {
             opening: AtomicBool::new(opening),
             hooks: Mutex::default(),
             statements: Mutex::default(),
+            session_hooks: OnceLock::new(),
             fts5: OnceLock::new(),
             filenames: Mutex::default(),
             schema_names: Mutex::default(),
@@ -306,6 +312,17 @@ impl Handle {
         self.file_control_snapshot().is_some()
     }
 
+    pub(super) fn with_file_control_statement<T>(
+        &self,
+        id: StatementId,
+        read: impl FnOnce(&FileControlStatement) -> T,
+    ) -> Option<T> {
+        let scope = self.file_control_snapshot()?;
+        // The statement snapshots belong to the active synchronous control.
+        let statements = unsafe { &*scope.statements };
+        statements.iter().find(|stmt| stmt.id == id).map(read)
+    }
+
     fn file_control(
         &self,
         runtime: &mut ConnectionRuntime,
@@ -317,7 +334,7 @@ impl Handle {
         }
         // The pager lends its file mutably to xFileControl. Publish read-only
         // state without lending the callback the active runtime or file.
-        crate::statement::snapshot_file_control_statements(self, runtime)?;
+        let statements = crate::statement::snapshot_file_control_statements(self, runtime)?;
         let connection = runtime.connection_mut();
         let databases = connection.databases();
         {
@@ -345,6 +362,7 @@ impl Handle {
             total_changes: main::sqlite3_total_changes64(connection),
             last_insert_rowid: main::sqlite3_last_insert_rowid(connection),
             limits: connection.limits,
+            statements: statements.as_slice(),
             previous: FILE_CONTROL_STATE.get(),
         };
         let _restore = RestoreFileControlState(FILE_CONTROL_STATE.replace(&snapshot));
@@ -859,6 +877,106 @@ pub unsafe extern "C" fn sqlite3_db_release_memory(db: *mut sqlite3) -> c_int {
     code(main::sqlite3_db_release_memory(handle.lock().runtime.connection()))
 }
 
+fn db_status(db: &main::Connection, op: c_int, reset: bool) -> DbResult<(i64, i64)> {
+    use core::status::{self, LookasideEvent};
+    use storage::btree::mutation;
+
+    match op {
+        status::SQLITE_DBSTATUS_LOOKASIDE_USED => {
+            let (current, highwater) = db.memory().lookaside_status(reset);
+            Ok((current.into(), highwater.into()))
+        }
+        status::SQLITE_DBSTATUS_LOOKASIDE_HIT..=status::SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL => {
+            let event = match op {
+                status::SQLITE_DBSTATUS_LOOKASIDE_HIT => LookasideEvent::Hit,
+                status::SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE => LookasideEvent::MissSize,
+                _ => LookasideEvent::MissFull,
+            };
+            Ok((0, db.memory().lookaside_event(event, reset).into()))
+        }
+        status::SQLITE_DBSTATUS_CACHE_USED | status::SQLITE_DBSTATUS_CACHE_USED_SHARED => {
+            let guard = db.locks.enter_all();
+            let mut total = 0;
+            for tree in db.databases().iter().filter_map(|slot| db.btree(slot.btree?)) {
+                let bytes = i64::from(mutation::pager_diagnostics(tree, &guard)?.memory_used);
+                total += if op == status::SQLITE_DBSTATUS_CACHE_USED_SHARED {
+                    bytes / mutation::connection_count(tree) as i64
+                } else {
+                    bytes
+                };
+            }
+            Ok((total, 0))
+        }
+        status::SQLITE_DBSTATUS_DEFERRED_FKS => Ok((
+            i64::from(db.deferred_constraints > 0 || db.deferred_immediate_constraints > 0),
+            0,
+        )),
+        _ if (0..=status::SQLITE_DBSTATUS_MAX).contains(&op) => Err(DbError::new(
+            ResultCode::ERROR,
+            "connection status counter is not exposed by the native runtime",
+        )),
+        _ => Err(DbError::new(ResultCode::ERROR, "invalid connection status ID")),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_status64(
+    db: *mut sqlite3,
+    op: c_int,
+    current: *mut i64,
+    highwater: *mut i64,
+    reset: c_int,
+) -> c_int {
+    let Some(db) = (unsafe { Handle::get(db) }) else {
+        return misuse("db_status requires a connection");
+    };
+    if current.is_null() || highwater.is_null() {
+        return misuse("db_status requires both output pointers");
+    }
+    if db.in_file_control_callback() {
+        return ResultCode::LOCKED.0;
+    }
+    let result = {
+        let state = db.lock();
+        db_status(state.runtime.connection(), op, reset != 0)
+    };
+    match result {
+        Ok((value, peak)) => {
+            unsafe {
+                current.write(value);
+                highwater.write(peak);
+            }
+            ResultCode::OK.0
+        }
+        Err(error) => {
+            log(error.code, error.message_bytes());
+            error.code.0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_status(
+    db: *mut sqlite3,
+    op: c_int,
+    current: *mut c_int,
+    highwater: *mut c_int,
+    reset: c_int,
+) -> c_int {
+    if current.is_null() || highwater.is_null() {
+        return misuse("db_status requires both output pointers");
+    }
+    let (mut value, mut peak) = (0, 0);
+    let rc = unsafe { sqlite3_db_status64(db, op, &mut value, &mut peak, reset) };
+    if rc == ResultCode::OK.0 {
+        unsafe {
+            current.write((value & 0x7fff_ffff) as c_int);
+            highwater.write((peak & 0x7fff_ffff) as c_int);
+        }
+    }
+    rc
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_set_errmsg(db: *mut sqlite3, rc: c_int, message: *const c_char) -> c_int {
     let Some(handle) = (unsafe { Handle::get(db) }) else {
@@ -1115,3 +1233,50 @@ const _: fn() = || {
     fn check<T: Send + Sync>() {}
     check::<Handle>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::sqlite3_exec;
+    use crate::sqlite3::{
+        SQLITE_DBSTATUS_CACHE_USED, SQLITE_DBSTATUS_CACHE_USED_SHARED, SQLITE_DBSTATUS_DEFERRED_FKS,
+        SQLITE_DBSTATUS_MAX, SQLITE_ERROR, SQLITE_OK,
+    };
+    use crate::sqlite3ext::SQLITE3_APIS;
+    use std::ffi::CStr;
+
+    #[test]
+    fn db_status_slots_report_live_pager_and_deferred_foreign_keys() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let status = SQLITE3_APIS.db_status.unwrap();
+            let status64 = SQLITE3_APIS.db_status64.unwrap();
+            let exec = |sql: &CStr| {
+                assert_eq!(
+                    sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()),
+                    SQLITE_OK
+                );
+            };
+            exec(c"PRAGMA foreign_keys=ON;
+                CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                CREATE TABLE child(pid REFERENCES parent DEFERRABLE INITIALLY DEFERRED);
+                BEGIN; INSERT INTO child VALUES(42);");
+            let (mut current, mut peak) = (-1, -1);
+            let (mut wide, mut wide_peak) = (-1, -1);
+            assert_eq!(status(db, SQLITE_DBSTATUS_DEFERRED_FKS, &mut current, &mut peak, 0), SQLITE_OK);
+            assert_eq!((current, peak), (1, 0));
+            assert_eq!(status64(db, SQLITE_DBSTATUS_CACHE_USED, &mut wide, &mut wide_peak, 0), SQLITE_OK);
+            assert!(wide > 0);
+            assert_eq!(wide_peak, 0);
+            assert_eq!(status(db, SQLITE_DBSTATUS_CACHE_USED_SHARED, &mut current, &mut peak, 0), SQLITE_OK);
+            assert_eq!((i64::from(current), i64::from(peak)), (wide, wide_peak));
+            assert_eq!(status64(db, SQLITE_DBSTATUS_MAX + 1, &mut wide, &mut wide_peak, 1), SQLITE_ERROR);
+            assert_eq!((wide, wide_peak), (i64::from(current), 0));
+            exec(c"INSERT INTO parent VALUES(42); COMMIT;");
+            assert_eq!(status64(db, SQLITE_DBSTATUS_DEFERRED_FKS, &mut wide, &mut wide_peak, 0), SQLITE_OK);
+            assert_eq!((wide, wide_peak), (0, 0));
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+}
