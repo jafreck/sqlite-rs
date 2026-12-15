@@ -39,7 +39,6 @@ impl ConnectionRuntime {
         };
         let guard = tree.enter(&self.db.locks)?;
         let (private, image) = memdb::serialize_private(tree, &guard, mode, size)?;
-        let page_size = transaction::page_size(tree) as usize;
         drop(guard);
         if private {
             return Ok(image);
@@ -70,14 +69,13 @@ impl ConnectionRuntime {
                     count = self.with_statement(stmt, |stmt, host| stmt.column_int64(host, 0))?;
                 }
             }
-            *size = count
-                .checked_mul(page_size as i64)
-                .ok_or_else(|| DbError::new(ResultCode::TOOBIG, "serialized image is too large"))?;
             let count = u32::try_from(count)
                 .map_err(|_| DbError::new(ResultCode::CORRUPT, "invalid serialized page count"))?;
             let tree = self.tree(id)?;
             let guard = tree.enter(&self.db.locks)?;
-            memdb::serialize_pages(tree, &guard, count, page_size, mode)
+            let page_size = transaction::page_size(tree);
+            *size = i64::from(count) * i64::from(page_size);
+            memdb::serialize_pages(tree, &guard, count, page_size as usize, mode)
         })();
         let finalize = self.finalize(stmt);
         result.and_then(|image| finalize.map(|()| image))

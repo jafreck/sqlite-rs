@@ -18,7 +18,10 @@ use compiler::whereint::VtabPlanAttempt;
 use compiler::{CompileHost, CompileOptions, VtabPlan, VtabPlanRequest};
 use core::sqliteint::*;
 use core::vdbemem::Mem;
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use storage::btmutex::BtreeId;
 use vm::exec::exit::AbortError;
 use vm::vdbe::VirtualCursorId;
 use vm::vdbeaux::part_02::StatementExpiration;
@@ -60,6 +63,11 @@ pub trait RuntimeVtabTable: Send + Sync + std::any::Any {
     fn open(&self, runtime: &mut ConnectionRuntime) -> DbResult<Box<dyn RuntimeVtabCursor>>;
 
     fn lifecycle(&self, runtime: &mut ConnectionRuntime, call: VtabCall) -> DbResult<()>;
+
+    /// xSync can return a diagnostic independently of its result code.
+    fn sync(&self, runtime: &mut ConnectionRuntime) -> (DbResult<()>, Option<Cow<'static, [u8]>>) {
+        (self.lifecycle(runtime, VtabCall::Sync), None)
+    }
 
     fn supports_rename(&self) -> bool {
         false
@@ -172,12 +180,39 @@ struct CursorSlot {
     table: VirtualTableId,
     statement: StatementId,
     cursor: Option<Box<dyn RuntimeVtabCursor>>,
+    shared: Option<SharedCursor>,
+}
+
+struct SharedVtab {
+    tree: BtreeId,
+    connection: ConnectionId,
+    name: Box<[u8]>,
+    cursors: AtomicUsize,
+    disconnect: AtomicBool,
+}
+
+// Only the owning connection can invoke callbacks. Peers mark instances while
+// holding logical B-tree admission, then the owner drains them at its next entry.
+static SHARED_VTABS: Mutex<Vec<Weak<SharedVtab>>> = Mutex::new(Vec::new());
+
+struct SharedCursor(Arc<SharedVtab>);
+
+impl Drop for SharedCursor {
+    fn drop(&mut self) {
+        self.0.cursors.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct RuntimeInstance {
+    id: VirtualTableId,
+    table: Arc<dyn RuntimeVtabTable>,
+    shared: Option<Arc<SharedVtab>>,
 }
 
 #[derive(Default)]
 pub(super) struct RuntimeVtabs {
     pub(super) registry: VtabRegistry<dyn RuntimeVtabModule>,
-    instances: Vec<(VirtualTableId, Arc<dyn RuntimeVtabTable>)>,
+    instances: Vec<RuntimeInstance>,
     cursors: Vec<CursorSlot>,
     next_cursor: u64,
     pub(super) callback_depth: usize,
@@ -306,10 +341,29 @@ impl ConnectionRuntime {
         let admission = self.db.locks.admission_handle();
         let guard = admission.enter_all();
         let result = guard.and_then(|_guard| {
-            vtab::sqlite3_vtab_eponymous_table_clear_all(self)?;
-            self.vtabs.registry.queue_all_disconnects();
-            StatementExpiration::expire_all(&mut self.db.statements, false);
-            vtab::sqlite3_vtab_unlock_list(self).and(vtab::sqlite3_vtab_rollback(self))
+            let eponymous = if self.has_external_statements() {
+                Ok(())
+            } else {
+                vtab::sqlite3_vtab_eponymous_table_clear_all(self)
+            };
+            // A legacy close may return BUSY, and a zombie can still have
+            // prepared statements. Their P4 operands need the live instance.
+            self.vtabs.registry.queue_disconnects(|id| {
+                self.statements.iter().filter(|slot| !slot.vtab_internal).any(|slot| {
+                    let Some(stmt) = &slot.statement else {
+                        return true;
+                    };
+                    let root = stmt.code.vm.program();
+                    std::iter::once(root)
+                        .chain(root.metadata().subprograms.iter().map(|sub| sub.program.as_ref()))
+                        .any(|program| program.instructions().iter().any(|op| {
+                            matches!(op.p4, vm::P4::VirtualTable(table) if table == id)
+                        }))
+                })
+            });
+            eponymous
+                .and(vtab::sqlite3_vtab_unlock_list(self))
+                .and(vtab::sqlite3_vtab_rollback(self))
         });
         if let Err(error) = result {
             super::super::report(&error);
@@ -324,12 +378,81 @@ impl ConnectionRuntime {
     }
 
     pub(super) fn vtab_instance(&self, id: VirtualTableId) -> DbResult<Arc<dyn RuntimeVtabTable>> {
+        self.runtime_instance(id).map(|instance| Arc::clone(&instance.table))
+    }
+
+    fn runtime_instance(&self, id: VirtualTableId) -> DbResult<&RuntimeInstance> {
         self.vtabs
             .instances
             .iter()
-            .find(|(instance, _)| *instance == id)
-            .map(|(_, table)| Arc::clone(table))
+            .find(|instance| instance.id == id)
             .ok_or_else(missing_instance)
+    }
+
+    pub(super) fn drain_runtime_vtab_disconnects(&mut self) -> DbResult<()> {
+        let admission = self.db.locks.admission_handle();
+        let _guard = admission.enter_all()?;
+        for instance in &self.vtabs.instances {
+            if instance.shared.as_ref().is_some_and(|shared| {
+                shared.disconnect.load(Ordering::Relaxed)
+            }) {
+                self.vtabs.registry.queue_disconnect_instance(instance.id);
+            }
+        }
+        vtab::sqlite3_vtab_unlock_list(self)
+    }
+
+    fn mark_peer_disconnects(&self, table: TableId, reject_open: bool) -> DbResult<()> {
+        let table = self.table(table)?;
+        let Some(tree) = self.db.databases.iter().zip(&self.db.trees).find_map(|(db, tree)| {
+            tree.as_ref().filter(|tree| {
+                db.schema == table.schema && storage::btree::mutation::is_sharable(tree)
+            })
+        }) else {
+            return Ok(());
+        };
+        let _guard = tree.enter(&self.db.locks)?;
+        let mut registry = SHARED_VTABS.lock().expect("shared virtual table registry");
+        registry.retain(|entry| entry.strong_count() != 0);
+        let peers = || registry.iter().filter_map(Weak::upgrade).filter(|peer| {
+            peer.tree == tree.id() && peer.connection != self.db.id
+                && peer.name.eq_ignore_ascii_case(&table.name)
+        });
+        if reject_open && peers().any(|peer| peer.cursors.load(Ordering::Relaxed) != 0) {
+            return Err(DbError::new(ResultCode::LOCKED, "virtual table has open cursors"));
+        }
+        for peer in peers() {
+            peer.disconnect.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn register_shared_vtab(&self, database: &[u8], name: &[u8]) -> DbResult<Option<Arc<SharedVtab>>> {
+        let Some(db) = self.db.find_db_name(database) else {
+            return Ok(None);
+        };
+        let Some(tree) = self.db.trees[db.index()].as_ref()
+            .filter(|tree| storage::btree::mutation::is_sharable(tree))
+        else {
+            return Ok(None);
+        };
+        let _guard = tree.enter(&self.db.locks)?;
+        let table = self.find_vtab_table(db, name)?;
+        if table.is_none() || table != self.vtabs.registry.constructing_table() {
+            return Ok(None);
+        }
+        let entry = Arc::new(SharedVtab {
+            tree: tree.id(),
+            connection: self.db.id,
+            name: copy_bytes(name)?.into_boxed_slice(),
+            cursors: AtomicUsize::new(0),
+            disconnect: AtomicBool::new(false),
+        });
+        let mut registry = SHARED_VTABS.lock().expect("shared virtual table registry");
+        registry.retain(|entry| entry.strong_count() != 0);
+        registry.try_reserve(1)?;
+        registry.push(Arc::downgrade(&entry));
+        Ok(Some(entry))
     }
 
     pub(super) fn open_vtab_cursor(
@@ -342,13 +465,24 @@ impl ConnectionRuntime {
             DbError::new(ResultCode::FULL, "virtual cursor identifiers exhausted")
         })?;
         self.vtabs.cursors.try_reserve(1)?;
-        let instance = self.vtab_instance(table)?;
+        let instance = self.runtime_instance(table)?;
+        let shared = if let Some(shared) = &instance.shared {
+            if shared.disconnect.load(Ordering::Relaxed) {
+                return Err(missing_instance());
+            }
+            shared.cursors.fetch_add(1, Ordering::Relaxed);
+            Some(SharedCursor(Arc::clone(shared)))
+        } else {
+            None
+        };
+        let instance = Arc::clone(&instance.table);
         self.vtabs.registry.cursor_opened(table)?;
         self.vtabs.cursors.push(CursorSlot {
             id,
             table,
             statement,
             cursor: None,
+            shared,
         });
         let result = self.with_vtab_callback(|runtime| instance.open(runtime));
         let i = self.vtab_cursor_slot(id)?;
@@ -420,6 +554,7 @@ impl ConnectionRuntime {
         let slot = self.vtabs.cursors.remove(i);
         let cursor = slot.cursor.expect("checked before removal");
         let closed = self.with_vtab_callback(|runtime| cursor.close(runtime));
+        drop(slot.shared);
         let released = vtab::vtab_cursor_closed(self, slot.table);
         Ok(closed
             .and(released)
@@ -521,27 +656,10 @@ impl VtabHost for ConnectionRuntime {
         })
     }
     fn retire_peer_vtab_instances(&mut self, table: TableId) -> DbResult<()> {
-        self.queue_peer_vtab_disconnects(table)
+        self.mark_peer_disconnects(table, true)
     }
     fn queue_peer_vtab_disconnects(&mut self, table: TableId) -> DbResult<()> {
-        let schema = self.table(table)?.schema;
-        if self
-            .db
-            .databases
-            .iter()
-            .zip(&self.db.trees)
-            .any(|(db, tree)| {
-                db.schema == schema
-                    && tree
-                        .as_ref()
-                        .is_some_and(storage::btree::mutation::is_sharable)
-            })
-        {
-            return Err(unsupported(
-                "shared-cache virtual table changes require peer admission",
-            ));
-        }
-        Ok(())
+        self.mark_peer_disconnects(table, false)
     }
     fn create_eponymous_table(&mut self, name: &[u8]) -> DbResult<TableId> {
         self.catalog
@@ -564,6 +682,10 @@ impl VtabHost for ConnectionRuntime {
         create: bool,
         args: &[&[u8]],
     ) -> DbResult<()> {
+        let [_, database, name, ..] = args else {
+            return Err(DbError::new(ResultCode::MISUSE, "incomplete virtual table arguments"));
+        };
+        let shared = self.register_shared_vtab(database, name)?;
         let instance =
             self.with_vtab_callback(|runtime| module.construct(runtime, id, create, args))?;
         if let Err(error) = self.vtabs.instances.try_reserve(1) {
@@ -574,7 +696,7 @@ impl VtabHost for ConnectionRuntime {
             }
             return Err(error.into());
         }
-        self.vtabs.instances.push((id, instance));
+        self.vtabs.instances.push(RuntimeInstance { id, table: instance, shared });
         Ok(())
     }
     fn invoke_vtab(
@@ -588,12 +710,23 @@ impl VtabHost for ConnectionRuntime {
         let result = self.with_vtab_callback(|runtime| table.lifecycle(runtime, call));
         self.vtabs.destroy_depth -= usize::from(call == VtabCall::Destroy);
         if call == VtabCall::Disconnect || (call == VtabCall::Destroy && result.is_ok()) {
-            self.vtabs.instances.retain(|(instance, _)| *instance != id);
+            self.vtabs.instances.retain(|instance| instance.id != id);
         }
         result
     }
-    fn import_vtab_sync_error(&mut self, _: StatementId, _: VirtualTableId) {
-        // The typed callback returns its diagnostic directly with its error.
+    fn invoke_vtab_sync(
+        &mut self,
+        _: &Self::Callbacks,
+        id: VirtualTableId,
+        _: StatementId,
+        message: &mut Option<Cow<'static, [u8]>>,
+    ) -> DbResult<()> {
+        let table = self.vtab_instance(id)?;
+        let (result, diagnostic) = self.with_vtab_callback(|runtime| table.sync(runtime));
+        if diagnostic.is_some() {
+            *message = diagnostic;
+        }
+        result
     }
     fn vtab_savepoint_depth(&self) -> i32 {
         (self.db.savepoints.len() as i32) + self.db.statement_savepoints as i32

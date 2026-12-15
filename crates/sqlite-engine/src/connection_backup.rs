@@ -149,6 +149,17 @@ impl ConnectionBackup {
         pages: i32,
         host: &mut impl ConnectionLifecycle,
     ) -> DbResult<BackupStep> {
+        self.step_with_schema_reset(destination, source, pages, host, &mut false)
+    }
+
+    pub(crate) fn step_with_schema_reset(
+        &mut self,
+        destination: &mut Connection,
+        source: &mut Connection,
+        pages: i32,
+        host: &mut impl ConnectionLifecycle,
+        reset: &mut bool,
+    ) -> DbResult<BackupStep> {
         with_pair(destination, source, |destination, source| {
             let src_index = self.check_pair(destination, source)?;
             let dest_index = match self.destination_tree {
@@ -170,9 +181,8 @@ impl ConnectionBackup {
                 destination.busy.reset();
             }
             let deferred = host.schema_reset_deferred();
-            let mut reset = false;
             let mut reset_schema = |tree: &Btree, guard: &BtreeGuard<'_>| {
-                reset = true;
+                *reset = true;
                 if let Err(error) = clear_tree_schema(tree, guard, deferred, host) {
                     report(&error);
                 }
@@ -219,12 +229,12 @@ impl ConnectionBackup {
                 let dst = destination.trees[index].as_ref();
                 // A failed copy can leave the destination write transaction open.
                 if result.is_ok()
-                    || reset
+                    || *reset
                     || mutation::transaction_state(dst) == TransactionState::Write
                 {
                     self.destination_tree = dst.map(Btree::id);
                 }
-                if reset {
+                if *reset {
                     {
                         // The storage copy no longer holds the source's B-tree admission.
                         let guard = destination.locks.enter_all();

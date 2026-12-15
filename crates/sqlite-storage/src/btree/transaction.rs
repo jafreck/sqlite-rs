@@ -1906,8 +1906,8 @@ mod tests {
     }
 
     #[test]
-    fn detach_rejects_an_active_shared_writer_without_losing_its_handle() {
-        if !isolated("detach_rejects_an_active_shared_writer_without_losing_its_handle") {
+    fn close_rolls_back_an_active_shared_writer_before_releasing_its_handle() {
+        if !isolated("close_rolls_back_an_active_shared_writer_before_releasing_its_handle") {
             return;
         }
         let vfs = vfs();
@@ -1920,10 +1920,9 @@ mod tests {
         {
             let guard = writer.enter(&locks).unwrap();
             begin(&mut writer, &guard, TransactionRequest::Write);
+            mutation::update_meta(&writer, &guard, SCHEMA_VERSION_SLOT, 24).unwrap();
         }
 
-        let (error, writer) = writer.detach(&mut locks).unwrap_err();
-        assert_eq!(error.code, ResultCode::MISUSE);
         let guard = writer.enter(&locks).unwrap();
         assert_eq!(
             writer.read_view(&guard).unwrap().transaction,
@@ -1934,6 +1933,7 @@ mod tests {
 
         let guard = peer.enter(&peer_locks).unwrap();
         begin(&mut peer, &guard, TransactionRequest::Write);
+        assert_eq!(mutation::get_meta(&peer, &guard, SCHEMA_VERSION_SLOT).unwrap(), 0);
         drop(guard);
         close_tree(&mut peer_locks, peer);
     }
@@ -1961,12 +1961,12 @@ mod tests {
             tree.read_view(&nested).unwrap();
             assert_eq!(tree.read_view(&outer).unwrap_err().code, ResultCode::MISUSE);
         }
-        let (error, main) = main.detach(&mut locks).unwrap_err();
+        let error = main.binding.detach(&mut locks, false).unwrap_err();
         assert_eq!(error.code, ResultCode::MISUSE);
         main.read_view(&outer).unwrap();
 
         drop(outer);
-        let (error, temp) = temp.detach(&mut locks).unwrap_err();
+        let error = temp.binding.detach(&mut locks, false).unwrap_err();
         assert_eq!(error.code, ResultCode::MISUSE);
         drop(nested);
         for tree in [temp, late, main] {
@@ -2404,6 +2404,37 @@ mod tests {
         drop(reader);
         drop(guard);
         close_tree(&mut locks, tree);
+    }
+
+    #[test]
+    fn closing_last_inactive_handle_checkpoints_and_deletes_wal() {
+        if !isolated("closing_last_inactive_handle_checkpoints_and_deletes_wal") {
+            return;
+        }
+        let directory = TestDb::new();
+        let name = directory.name();
+        let vfs: Arc<dyn Vfs> = Arc::new(UnixVfs::new(b"btree-close-wal", LockingStyle::Exclusive));
+        let mut locks = BtreeLocks::default();
+        let mut tree = open(&mut locks, Arc::clone(&vfs), Some(&name), 0, WRITE_FLAGS).unwrap();
+        let guard = tree.enter(&locks).unwrap();
+        mutation::set_version(&mut tree, &guard, 2, |tree, mode| {
+            begin_transaction(tree, &guard, mode, None, BeginOptions::default())
+        }).unwrap();
+        set_journal_mode(&tree, &guard, JournalMode::Wal, None).unwrap();
+        commit_all(&mut tree, &guard);
+        begin(&mut tree, &guard, TransactionRequest::Write);
+        mutation::update_meta(&tree, &guard, SCHEMA_VERSION_SLOT, 24).unwrap();
+        commit_all(&mut tree, &guard);
+        assert_eq!(tree.read_view(&guard).unwrap().transaction, TransactionState::None);
+        let wal = directory.0.join("test.db-wal");
+        assert!(wal.exists());
+        let path = Path::new(OsStr::from_bytes(&name.path));
+        assert_ne!(get_4byte(&fs::read(path).unwrap()[SCHEMA_COOKIE..]).unwrap(), 24);
+        drop(guard);
+        close(&mut locks, tree, ClosePolicy::Checkpoint, &InterruptFlag::default()).unwrap();
+        assert!(!wal.exists());
+        assert!(!directory.0.join("test.db-shm").exists());
+        assert_eq!(get_4byte(&fs::read(path).unwrap()[SCHEMA_COOKIE..]).unwrap(), 24);
     }
 
     #[test]

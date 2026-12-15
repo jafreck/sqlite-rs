@@ -18,7 +18,7 @@ use super::{
 };
 use crate::legacy::{copy_bytes, out_of_memory, sqlite3_exec, ExecCallback, ExecHost};
 use crate::main::part_01::sqlite3_wal_default_hook;
-use crate::prepare::{self, PrepareError, Prepared};
+use crate::prepare::{self, PrepareError, PrepareHost, Prepared};
 use crate::vdbeblob;
 use catalog::Catalog;
 use core::mutex::MutexHandle;
@@ -147,6 +147,7 @@ pub struct ConnectionRuntime {
     column_bytes: Vec<u8>,
     reprepare: Option<(StatementId, Vec<Mem<'static>>)>,
     execution_depth: u32,
+    active_writers: u32,
     internal_sql_exec: bool,
     scoped_progress: Option<(NonZeroU32, ScopedProgress)>,
     scoped_function: Option<ScopedFunction>,
@@ -177,6 +178,7 @@ impl ConnectionRuntime {
                 column_bytes: Vec::new(),
                 reprepare: None,
                 execution_depth: 0,
+                active_writers: 0,
                 internal_sql_exec: false,
                 scoped_progress: None,
                 scoped_function: None,
@@ -365,7 +367,25 @@ impl ConnectionRuntime {
         backup: &mut ConnectionBackup,
         pages: i32,
     ) -> DbResult<storage::backup::BackupStep> {
-        backup.step(&mut self.db, &mut source.db, pages, &mut self.lifecycle)
+        let mut reset = false;
+        let result = backup.step_with_schema_reset(
+            &mut self.db,
+            &mut source.db,
+            pages,
+            &mut self.lifecycle,
+            &mut reset,
+        );
+        if reset {
+            self.admit(|runtime| {
+                if let Err(error) = runtime
+                    .reset_schema(None)
+                    .and_then(|()| runtime.drain_vtab_disconnects())
+                {
+                    super::report(&error);
+                }
+            });
+        }
+        result
     }
 
     pub fn backup_finish(
@@ -392,7 +412,7 @@ impl ConnectionRuntime {
                 return ResultCode::BUSY;
             }
             runtime.db.emit_trace(TraceEvent::Close(runtime.db.id), None);
-            if runtime.vtabs.callback_depth == 0 && !runtime.has_external_statements() {
+            if runtime.vtabs.callback_depth == 0 {
                 runtime.close_runtime_vtabs();
                 if !super::connection_is_busy(&runtime.db) {
                     runtime.lifecycle.closing_vtabs = std::mem::take(&mut runtime.vtabs.registry);
@@ -588,11 +608,12 @@ impl ConnectionRuntime {
             let mut context = NativeVm::new(host, scope, id, journal, reader, writer, metadata);
             context.was_active = was_active;
             let (restored, result) = run(statement, &mut context);
-            let active_reader = restored.as_ref().and_then(|statement| {
+            let active_flags = restored.as_ref().and_then(|statement| {
                 let vm = &statement.code.vm;
-                vm.is_active().then(|| vm.program().is_reader())
+                vm.is_active()
+                    .then(|| (vm.program().is_reader(), !vm.program().read_only()))
             });
-            context.account_continuation(active_reader);
+            context.account_continuation(active_flags);
             drop(context);
             let i = host.slot(id).expect("active continuation retains its slot");
             if let Some(mut statement) = restored {

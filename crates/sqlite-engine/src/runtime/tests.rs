@@ -55,6 +55,13 @@ fn live_sql_backup_reloads_rows_and_column_metadata() {
         ResultCode::OK
     );
     assert_eq!(metadata.declared_type.as_deref(), Some(b"BLOB".as_slice()));
+    destination
+        .exec(Some(b"CREATE TABLE obsolete(old INTEGER)"), None)
+        .unwrap();
+    assert_eq!(
+        destination.table_column_metadata(None, b"obsolete", Some(b"old"), &mut metadata),
+        ResultCode::OK
+    );
 
     let mut version = u32::MAX;
     sqlite3_file_control(
@@ -77,6 +84,14 @@ fn live_sql_backup_reloads_rows_and_column_metadata() {
     assert_eq!(
         destination.backup_step(&mut source, backup.as_mut().unwrap(), -1).unwrap(),
         BackupStep::Done
+    );
+    assert_eq!(
+        destination.table_column_metadata(None, b"obsolete", Some(b"old"), &mut metadata),
+        ResultCode::ERROR
+    );
+    assert_eq!(
+        destination.table_column_metadata(Some(b"main"), b"t", Some(b"label"), &mut metadata),
+        ResultCode::OK
     );
     assert_eq!(source.close_v2(), ResultCode::OK);
     assert!(!source.is_closed());
@@ -116,6 +131,423 @@ fn live_sql_backup_reloads_rows_and_column_metadata() {
         b"no such table column: t.missing"
     );
     assert_eq!(destination.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_rollback_hook_runs_for_data_only_transactions() {
+    let mut db = memory();
+    db.exec(Some(b"CREATE TABLE t(x)"), None).unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_calls = Arc::clone(&calls);
+    super::super::sqlite3_rollback_hook(db.connection_mut(), Some(Arc::new(move || {
+        hook_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    })));
+    db.exec(Some(b"BEGIN; INSERT INTO t VALUES(1); ROLLBACK"), None).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let stmt = db.prepare_v2(Some(b"SELECT * FROM t"), -1).unwrap().statement.unwrap();
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Done);
+    db.finalize(stmt).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_autocommit_waits_for_the_last_active_writer() {
+    let mut db = memory();
+    db.exec(Some(b"CREATE TABLE t(x)"), None).unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_calls = Arc::clone(&calls);
+    super::super::sqlite3_commit_hook(db.connection_mut(), Some(Arc::new(move || {
+        hook_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        false
+    })));
+
+    let stmt = db.prepare_v2(Some(b"INSERT INTO t VALUES(1) RETURNING x"), -1)
+        .unwrap().statement.unwrap();
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+    db.exec(Some(b"INSERT INTO t VALUES(2)"), None).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Done);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    db.finalize(stmt).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+struct RuntimeTestFile(std::path::PathBuf);
+
+impl RuntimeTestFile {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("sqlite-runtime-{}-{name}.db", std::process::id()));
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        Self(path)
+    }
+
+    fn open(&self, flags: u32) -> ConnectionRuntime {
+        use std::os::unix::ffi::OsStrExt;
+        let outcome = ConnectionRuntime::open_v2(Some(self.0.as_os_str().as_bytes()), flags, None);
+        assert_eq!(outcome.code, ResultCode::OK);
+        outcome.connection.unwrap()
+    }
+}
+
+impl Drop for RuntimeTestFile {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn live_serialize_uses_geometry_from_the_page_count_snapshot() {
+    use storage::memdb::SerializeMode;
+
+    let file = RuntimeTestFile::new("serialize-width");
+    let mut reader = file.open(6);
+    let mut writer = file.open(6);
+    writer.exec(Some(b"PRAGMA page_size=8192; CREATE TABLE t(x); INSERT INTO t VALUES(9)"), None)
+        .unwrap();
+    assert_eq!(writer.close(), ResultCode::OK);
+
+    let mut size = -1;
+    let bytes = reader.serialize(None, SerializeMode::Copy, &mut size).unwrap().unwrap();
+    assert_eq!(bytes.as_ref(), std::fs::read(&file.0).unwrap());
+    assert_eq!(&bytes.as_ref()[16..18], &8192_u16.to_be_bytes());
+    assert_eq!(bytes.as_ref().len() as i64, size);
+    assert_eq!(reader.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_shared_cache_drop_retires_only_inactive_peer_virtual_tables() {
+    use crate::vtab::{self, VtabHost};
+
+    let file = RuntimeTestFile::new("shared-vtab-drop");
+    let shared = 6 | 0x0002_0000;
+    let mut db = file.open(shared);
+    assert!(storage::btree::mutation::is_sharable(db.tree(DbId::MAIN).unwrap()));
+    db.exec(Some(b"CREATE VIRTUAL TABLE solo USING rtree(id,lo,hi); DROP TABLE solo"), None)
+        .unwrap();
+    db.exec(Some(b"CREATE VIRTUAL TABLE r USING rtree(id,lo,hi); INSERT INTO r VALUES(1,2,3)"), None)
+        .unwrap();
+    let mut peer = file.open(shared);
+    assert_eq!(db.tree(DbId::MAIN).unwrap().id(), peer.tree(DbId::MAIN).unwrap().id());
+    let stmt = peer.prepare_v2(Some(b"SELECT * FROM r"), -1).unwrap().statement.unwrap();
+    assert_eq!(peer.step(stmt).unwrap(), StepOutcome::Row);
+    let table = db.find_vtab_table(DbId::MAIN, b"r").unwrap().unwrap();
+    assert_eq!(db.retire_peer_vtab_instances(table).unwrap_err().code, ResultCode::LOCKED);
+    let peer_table = peer.find_vtab_table(DbId::MAIN, b"r").unwrap().unwrap();
+    let peer_id = vtab::sqlite3_get_vtable(&mut peer, peer_table).unwrap();
+    peer.finalize(stmt).unwrap();
+    db.exec(Some(b"DROP TABLE r"), None).unwrap();
+    assert!(peer.vtabs.registry.instance(peer_id).is_some());
+    peer.exec(Some(b"SELECT 1"), None).unwrap();
+    assert!(peer.vtabs.registry.instance(peer_id).is_none());
+    assert_eq!(db.close(), ResultCode::OK);
+    assert_eq!(peer.close(), ResultCode::OK);
+}
+
+#[derive(Clone)]
+struct TransactionProbe {
+    calls: Arc<Mutex<Vec<crate::vtab::VtabCall>>>,
+    fail_release: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::virtual_tables::RuntimeVtabModule for TransactionProbe {
+    fn construct(
+        &self,
+        db: &mut ConnectionRuntime,
+        _: core::sqliteint::VirtualTableId,
+        _: bool,
+        _: &[&[u8]],
+    ) -> DbResult<Arc<dyn crate::virtual_tables::RuntimeVtabTable>> {
+        db.declare_virtual_table(b"CREATE TABLE x(value)")?;
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+impl crate::virtual_tables::RuntimeVtabTable for TransactionProbe {
+    fn best_index(
+        &self,
+        _: &mut ConnectionRuntime,
+        _: &compiler::VtabPlanRequest<'_>,
+    ) -> DbResult<compiler::VtabPlan> {
+        panic!("this probe exercises virtual writes only")
+    }
+
+    fn open(&self, _: &mut ConnectionRuntime) -> DbResult<Box<dyn crate::virtual_tables::RuntimeVtabCursor>> {
+        panic!("this probe exercises virtual writes only")
+    }
+
+    fn lifecycle(&self, _: &mut ConnectionRuntime, call: crate::vtab::VtabCall) -> DbResult<()> {
+        self.calls.lock().unwrap().push(call);
+        if matches!(call, crate::vtab::VtabCall::Savepoint(core::sqliteint::SavepointOp::Release, _))
+            && self.fail_release.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(DbError::new(ResultCode::IOERR, "probe savepoint release failed"));
+        }
+        Ok(())
+    }
+
+    fn sync(&self, db: &mut ConnectionRuntime) -> (DbResult<()>, Option<std::borrow::Cow<'static, [u8]>>) {
+        (self.lifecycle(db, crate::vtab::VtabCall::Sync), Some(b"sync detail \xff".as_slice().into()))
+    }
+
+    fn update(
+        &self,
+        _: &mut ConnectionRuntime,
+        args: &mut [Mem<'static>],
+        _: core::sqliteint::ConflictAction,
+    ) -> Result<i64, vm::exec::exit::AbortError> {
+        if args.last().and_then(Mem::as_integer) == Some(-1) {
+            return Err(DbError::new(ResultCode::IOERR, "probe write I/O failed").into());
+        }
+        Ok(1)
+    }
+}
+
+fn transaction_probe(db: &mut ConnectionRuntime) -> TransactionProbe {
+    use crate::vtab::{Constructor, VtabMethods, VtabRegistration};
+    let probe = TransactionProbe {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        fail_release: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    db.register_virtual_table_module(
+        b"tx_probe",
+        Some(VtabRegistration {
+            callbacks: Arc::new(probe.clone()),
+            methods: VtabMethods {
+                version: 2,
+                constructor: Constructor::Separate,
+                update: true,
+                destroy: true,
+                begin: true,
+                sync: true,
+                commit: true,
+                rollback: true,
+                savepoint: false,
+                release: true,
+                rollback_to: false,
+            },
+            destructor: None,
+        }),
+    )
+    .unwrap();
+    db.exec(Some(b"CREATE VIRTUAL TABLE probe USING tx_probe"), None).unwrap();
+    probe.calls.lock().unwrap().clear();
+    probe
+}
+
+#[test]
+fn live_close_rolls_back_virtual_writes_before_returning_busy_or_zombie() {
+    use crate::vtab::VtabCall;
+
+    for deferred in [false, true] {
+        let mut db = memory();
+        let probe = transaction_probe(&mut db);
+        db.exec(Some(b"BEGIN; INSERT INTO probe VALUES(7)"), None).unwrap();
+        let stmt = db.prepare_v2(Some(b"SELECT 1"), -1).unwrap().statement.unwrap();
+        let result = if deferred { db.close_v2() } else { db.close() };
+        assert_eq!(result, if deferred { ResultCode::OK } else { ResultCode::BUSY });
+        assert_eq!(*probe.calls.lock().unwrap(), [VtabCall::Begin, VtabCall::Rollback, VtabCall::Disconnect]);
+        assert!(!db.is_closed());
+        db.finalize(stmt).unwrap();
+        if !deferred {
+            assert_eq!(db.close(), ResultCode::OK);
+        }
+        assert!(db.is_closed());
+    }
+}
+
+#[test]
+fn live_busy_close_preserves_a_prepared_virtual_table_scan() {
+    let mut db = memory();
+    db.exec(
+        Some(b"CREATE VIRTUAL TABLE r USING rtree(id,lo,hi); INSERT INTO r VALUES(1,2,3)"),
+        None,
+    )
+    .unwrap();
+    let stmt = db.prepare_v2(Some(b"SELECT * FROM r"), -1).unwrap().statement.unwrap();
+    assert_eq!(db.close(), ResultCode::BUSY);
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+    assert_eq!(db.close_v2(), ResultCode::OK);
+    db.finalize(stmt).unwrap();
+    assert!(db.is_closed());
+}
+
+#[test]
+fn live_commit_lock_precedes_hook_and_busy_preserves_successful_xsync_diagnostic() {
+    use crate::vtab::VtabCall;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let file = RuntimeTestFile::new("commit-lock");
+    let mut writer = file.open(6);
+    let mut reader = file.open(6);
+    let probe = transaction_probe(&mut writer);
+    writer.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(1)"), None).unwrap();
+    let stmt = reader.prepare_v2(Some(b"SELECT x FROM t"), -1).unwrap().statement.unwrap();
+    assert_eq!(reader.step(stmt).unwrap(), StepOutcome::Row);
+    let hooks = Arc::new(AtomicUsize::new(0));
+    let hook_calls = Arc::clone(&hooks);
+    super::super::sqlite3_commit_hook(writer.connection_mut(), Some(Arc::new(move || {
+        hook_calls.fetch_add(1, Ordering::Relaxed);
+        false
+    })));
+    let busy = Arc::new(AtomicUsize::new(0));
+    let busy_calls = Arc::clone(&busy);
+    super::super::sqlite3_busy_handler(writer.connection_mut(), Some(Box::new(move |_| {
+        busy_calls.fetch_add(1, Ordering::Relaxed);
+        false
+    })));
+    writer.exec(Some(b"BEGIN; INSERT INTO t VALUES(2); INSERT INTO probe VALUES(3)"), None).unwrap();
+    let commit = writer.prepare_v2(Some(b"COMMIT"), -1).unwrap().statement.unwrap();
+    let error = writer.step(commit).unwrap_err();
+    assert_eq!(error.code, ResultCode::BUSY);
+    assert_eq!(error.message_bytes(), b"sync detail \xff");
+    assert_eq!(busy.load(Ordering::Relaxed), 1);
+    assert_eq!(hooks.load(Ordering::Relaxed), 0);
+    assert!(!writer.connection().auto_commit);
+
+    reader.finalize(stmt).unwrap();
+    assert_eq!(writer.step(commit).unwrap(), StepOutcome::Done);
+    writer.finalize(commit).unwrap();
+    assert_eq!(hooks.load(Ordering::Relaxed), 1);
+    assert_eq!(*probe.calls.lock().unwrap(), [VtabCall::Begin, VtabCall::Sync, VtabCall::Sync, VtabCall::Commit]);
+    assert_eq!(writer.close(), ResultCode::OK);
+    assert_eq!(reader.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_ioerr_rolls_back_earlier_writes_and_outer_savepoints() {
+    let mut db = memory();
+    transaction_probe(&mut db);
+    db.exec(Some(b"CREATE TABLE t(x); BEGIN; SAVEPOINT keep; INSERT INTO t VALUES(7)"), None)
+        .unwrap();
+    assert_eq!(db.exec(Some(b"INSERT INTO probe VALUES(-1)"), None).unwrap_err().code, ResultCode::IOERR);
+    assert!(db.connection().auto_commit);
+    assert!(db.connection().savepoints.is_empty());
+    let stmt = db.prepare_v2(Some(b"SELECT * FROM t"), -1).unwrap().statement.unwrap();
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Done);
+    db.finalize(stmt).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_statement_journal_error_forces_full_rollback() {
+    let mut db = memory();
+    let probe = transaction_probe(&mut db);
+    db.exec(
+        Some(b"CREATE TABLE t(x UNIQUE); BEGIN; SAVEPOINT keep; INSERT INTO probe VALUES(7);
+               INSERT INTO t VALUES(7);"),
+        None,
+    )
+    .unwrap();
+    probe.fail_release.store(true, std::sync::atomic::Ordering::Relaxed);
+    let error = db.exec(Some(b"INSERT INTO t VALUES(8),(7)"), None).unwrap_err();
+    assert_eq!(error.code, ResultCode::IOERR);
+    assert!(db.connection().auto_commit);
+    assert!(db.connection().savepoints.is_empty());
+    let stmt = db.prepare_v2(Some(b"SELECT * FROM t"), -1).unwrap().statement.unwrap();
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Done);
+    db.finalize(stmt).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_attached_commit_deletes_one_super_journal_with_both_children_prepared() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::time::Duration;
+    use vfs::os::{Access, FullPath, Vfs, VfsFile};
+
+    struct CommitVfs {
+        base: Arc<dyn Vfs>,
+        children: [std::path::PathBuf; 2],
+        delete_attempts: Mutex<Vec<bool>>,
+    }
+
+    impl Vfs for CommitVfs {
+        fn name(&self) -> &[u8] {
+            b"super-journal-observer"
+        }
+        fn max_pathname(&self) -> usize {
+            self.base.max_pathname()
+        }
+        fn open(&self, name: Option<&core::sqliteint::FileName>, flags: OpenFlags)
+            -> DbResult<(Box<dyn VfsFile>, OpenFlags)>
+        {
+            assert!(flags.contains(OpenFlags::SUPER_JOURNAL | OpenFlags::EXCLUSIVE | OpenFlags::CREATE));
+            self.base.open(name, flags)
+        }
+        fn access(&self, path: &Path, mode: Access) -> DbResult<bool> {
+            self.base.access(path, mode)
+        }
+        fn full_pathname(&self, path: &Path, capacity: usize) -> DbResult<FullPath> {
+            self.base.full_pathname(path, capacity)
+        }
+        fn randomness(&self, output: &mut [u8]) -> DbResult<usize> {
+            self.base.randomness(output)
+        }
+        fn sleep(&self, duration: Duration) -> Duration {
+            self.base.sleep(duration)
+        }
+        fn current_time(&self) -> DbResult<f64> {
+            self.base.current_time()
+        }
+        fn delete(&self, path: &Path, sync_directory: bool) -> DbResult<()> {
+            assert!(sync_directory, "deleting the super-journal is the commit point");
+            let mut expected = Vec::new();
+            for child in &self.children {
+                expected.extend_from_slice(child.as_os_str().as_bytes());
+                expected.push(0);
+                let bytes = std::fs::read(child).unwrap();
+                let parent = path.as_os_str().as_bytes();
+                assert!(bytes.windows(parent.len()).any(|name| name == parent));
+            }
+            assert_eq!(std::fs::read(path).unwrap(), expected);
+            let mut attempts = self.delete_attempts.lock().unwrap();
+            let fail = attempts.is_empty();
+            attempts.push(fail);
+            if fail {
+                return Err(DbError::new(ResultCode::IOERR, "failed before the common commit point"));
+            }
+            self.base.delete(path, sync_directory)
+        }
+    }
+
+    let main = RuntimeTestFile::new("commit-main");
+    let aux = RuntimeTestFile::new("commit-aux");
+    let mut db = main.open(6);
+    let setup = format!(
+        "ATTACH '{}' AS aux; PRAGMA main.synchronous=FULL; PRAGMA aux.synchronous=FULL; \
+         CREATE TABLE main.t(x); CREATE TABLE aux.t(x);",
+        aux.0.to_string_lossy().replace('\'', "''"),
+    );
+    db.exec(Some(setup.as_bytes()), None).unwrap();
+    let child = |id| {
+        let name = storage::btree::mutation::journal_name(db.tree(id).unwrap()).unwrap();
+        Path::new(std::ffi::OsStr::from_bytes(&name.path)).to_owned()
+    };
+    let vfs = Arc::new(CommitVfs {
+        base: db.db.vfs.clone().unwrap(),
+        children: [child(DbId::MAIN), child(DbId::new(2).unwrap())],
+        delete_attempts: Mutex::new(Vec::new()),
+    });
+    db.db.vfs = Some(vfs.clone());
+    let transaction = b"BEGIN; INSERT INTO main.t VALUES(7); INSERT INTO aux.t VALUES(8); COMMIT";
+    assert_eq!(db.exec(Some(transaction), None).unwrap_err().code, ResultCode::IOERR);
+    let query = b"SELECT * FROM main.t UNION ALL SELECT * FROM aux.t";
+    let mut results = Vec::new();
+    db.exec(Some(query), Some(&mut |_, _, row| {
+        results.push(row.unwrap()[0].clone().unwrap());
+        false
+    })).unwrap();
+    assert!(results.is_empty());
+    db.exec(Some(transaction), None).unwrap();
+    db.exec(Some(query), Some(&mut |_, _, row| {
+        results.push(row.unwrap()[0].clone().unwrap());
+        false
+    })).unwrap();
+    assert_eq!(results, [b"7", b"8"]);
+    assert_eq!(*vfs.delete_attempts.lock().unwrap(), [true, false]);
+    assert!(vfs.children.iter().all(|path| !path.exists()));
+    assert_eq!(db.close(), ResultCode::OK);
 }
 
 #[test]

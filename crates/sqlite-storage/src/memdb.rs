@@ -674,9 +674,18 @@ fn read_pages(tree: &Btree, count: Pgno, page_size: usize, total: usize) -> DbRe
     for (pgno, out) in (1..=count).zip(result.chunks_exact_mut(page_size)) {
         if pgno != pager.lock_page() {
             let pin = pager.get(pgno, 0)?;
-            let read = pager.with_page_data(&pin, &mut |data| out.copy_from_slice(data));
+            let mut valid = false;
+            let read = pager.with_page_data(&pin, &mut |data| {
+                if data.len() == out.len() {
+                    out.copy_from_slice(data);
+                    valid = true;
+                }
+            });
             pager.unref(Some(pin));
             read?;
+            if !valid {
+                return Err(DbError::new(ResultCode::CORRUPT, "invalid serialized page width"));
+            }
         }
     }
     Ok(result)
@@ -817,6 +826,12 @@ pub fn serialize_pages(
     mode: SerializeMode,
 ) -> DbResult<Option<SerializedBytes>> {
     tree.read_view(guard)?;
+    if page_size == 0 || page_size != crate::btree::transaction::page_size(tree) as usize {
+        return Err(DbError::new(
+            ResultCode::MISUSE,
+            "serialized page width differs from the B-tree snapshot",
+        ));
+    }
     if mode == SerializeMode::NoCopy || count == 0 {
         return Ok(None);
     }
@@ -1029,6 +1044,12 @@ mod tests {
         )
         .unwrap();
         update_meta(&source, &guard, BTREE_USER_VERSION, 75).unwrap();
+        for width in [0, 512] {
+            let Err(error) = serialize_pages(&source, &guard, 1, width, SerializeMode::Copy) else {
+                panic!("invalid geometry must be rejected");
+            };
+            assert_eq!(error.code, ResultCode::MISUSE);
+        }
         commit(&mut source, &guard, CommitOptions::default()).unwrap();
         let mut size = -1;
         assert!(

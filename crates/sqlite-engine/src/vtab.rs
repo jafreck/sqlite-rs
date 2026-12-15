@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use compiler::{parse_vtab_declaration, CompileHost, CompileOptions};
 use core::sqliteint::{
@@ -141,9 +141,9 @@ impl<C: ?Sized> VtabRegistry<C> {
             .map(|module| (module.methods.version, Arc::clone(&module.callbacks)))
     }
 
-    pub(crate) fn queue_all_disconnects(&mut self) {
+    pub(crate) fn queue_disconnects(&mut self, mut retain: impl FnMut(VirtualTableId) -> bool) {
         for instance in &mut self.instances {
-            if instance.attachment.unlink() {
+            if !retain(instance.vtable.handle) && instance.attachment.unlink() {
                 instance.disconnect_next = self.disconnect;
                 self.disconnect = Some(instance.vtable.handle);
             }
@@ -181,15 +181,26 @@ impl<C: ?Sized> VtabRegistry<C> {
     /// or releasing references owned by statements, cursors or transactions.
     /// The caller holds admission for the table's shared schema.
     pub fn queue_disconnect(&mut self, table: TableId) {
-        let Some(instance) = self.instances.iter_mut().find(|instance| {
+        let Some(instance) = self.instances.iter().find(|instance| {
             instance.attachment != Attachment::Detached && instance.vtable.table == table
         }) else {
+            return;
+        };
+        self.queue_disconnect_instance(instance.vtable.handle);
+    }
+
+    pub(crate) fn queue_disconnect_instance(&mut self, id: VirtualTableId) {
+        let Some(instance) = self.instances.iter_mut().find(|item| item.vtable.handle == id) else {
             return;
         };
         if instance.attachment.unlink() {
             instance.disconnect_next = self.disconnect;
             self.disconnect = Some(instance.vtable.handle);
         }
+    }
+
+    pub(crate) fn constructing_table(&self) -> Option<TableId> {
+        self.contexts.last().map(|frame| frame.context.table)
     }
 }
 
@@ -253,9 +264,21 @@ pub trait VtabHost {
     ) -> DbResult<()>;
     fn import_vtab_sync_error(
         &mut self,
-        statement: core::sqliteint::StatementId,
+        _statement: core::sqliteint::StatementId,
+        _id: VirtualTableId,
+    ) {
+    }
+    fn invoke_vtab_sync(
+        &mut self,
+        module: &Self::Callbacks,
         id: VirtualTableId,
-    );
+        statement: core::sqliteint::StatementId,
+        _message: &mut Option<Cow<'static, [u8]>>,
+    ) -> DbResult<()> {
+        let result = self.invoke_vtab(module, id, VtabCall::Sync);
+        self.import_vtab_sync_error(statement, id);
+        result
+    }
     fn vtab_savepoint_depth(&self) -> i32;
     fn vtab_defensive(&self) -> bool;
     fn set_vtab_defensive(&mut self, enabled: bool);
@@ -941,6 +964,14 @@ pub fn sqlite3_vtab_sync(
     host: &mut impl VtabHost,
     stmt: core::sqliteint::StatementId,
 ) -> DbResult<()> {
+    sqlite3_vtab_sync_with_message(host, stmt, &mut None)
+}
+
+pub(crate) fn sqlite3_vtab_sync_with_message(
+    host: &mut impl VtabHost,
+    stmt: core::sqliteint::StatementId,
+    message: &mut Option<Cow<'static, [u8]>>,
+) -> DbResult<()> {
     if host.vtabs().in_sync() {
         return Err(DbError::new(
             ResultCode::LOCKED,
@@ -951,9 +982,7 @@ pub fn sqlite3_vtab_sync(
     host.vtabs().suspended_transactions = transaction.len();
     let result = transaction.iter().try_for_each(|&id| {
         if let Some(module) = live_module(host, id).filter(|module| module.methods.sync) {
-            let result = host.invoke_vtab(&module.callbacks, id, VtabCall::Sync);
-            host.import_vtab_sync_error(stmt, id);
-            result?;
+            host.invoke_vtab_sync(&module.callbacks, id, stmt, message)?;
         }
         Ok(())
     });

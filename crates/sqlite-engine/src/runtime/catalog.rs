@@ -1297,7 +1297,7 @@ impl PrepareHost for ConnectionRuntime {
     }
 
     fn drain_vtab_disconnects(&mut self) -> DbResult<()> {
-        vtab::sqlite3_vtab_unlock_list(self)
+        self.drain_runtime_vtab_disconnects()
     }
 
     fn reset_schema(&mut self, db: Option<DbId>) -> DbResult<()> {

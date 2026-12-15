@@ -253,7 +253,7 @@ impl Fts3AuxHost for ConnectionRuntime {
             .vtabs
             .instances
             .iter()
-            .find_map(|(instance, table)| (*instance == id).then_some(table.as_ref()))
+            .find_map(|instance| (instance.id == id).then_some(instance.table.as_ref()))
         else {
             return Ok(None);
         };

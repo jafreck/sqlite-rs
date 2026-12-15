@@ -11,13 +11,17 @@ use compiler::CompileHost;
 use core::malloc::ConnectionMemory;
 use core::sqliteint::*;
 use core::vdbemem::{FunctionHost, Mem};
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::ffi::OsStr;
 use std::num::{NonZeroU16, NonZeroU32};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::Arc;
 use storage::btmutex::{BtreeAdmission, BtreeGuard, BtreeId};
 use storage::btree::{mutation, transaction, BtCursor, Btree, TransactionRequest};
-use storage::pager::ClosePolicy;
-use vfs::os::OpenFlags;
+use storage::pager::{ClosePolicy, PagerFilenames, PAGER_SYNCHRONOUS_OFF};
+use vfs::os::{self, Access, OpenFlags, OsFile, SyncFlags, Vfs};
 use vm::exec::exit::AbortError;
 use vm::exec::sorter_index_schema::{
     DdlActivity, DeferredForeignKeys, IndexAccess, IndexFallback, IndexRecords, IndexSourceRun,
@@ -34,7 +38,10 @@ use vm::vdbe::{
     VirtualTransaction, VmHost, VmSite, VmState,
 };
 use vm::vdbeapi::StatementHost;
-use vm::vdbeaux::part_01::PreparedCode;
+use vm::vdbeaux::part_01::{
+    self as vdbeaux, CommitDatabase, CommitServices, PreparedCode, SuperJournalCollision,
+    SuperJournalFile,
+};
 use vm::vdbeaux::part_02::{
     compare_collated_text, ReprepareInput, StatementExpiration, StatementMetadata,
 };
@@ -184,22 +191,25 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
         if active {
             db.active_statements += 1;
             db.read_statements += u32::from(self.reader);
+            self.runtime.active_writers += u32::from(self.writer);
         } else {
             db.active_statements -= 1;
             db.read_statements -= u32::from(self.reader);
+            self.runtime.active_writers -= u32::from(self.writer);
         }
     }
 
-    pub(super) fn account_continuation(&mut self, reader: Option<bool>) {
-        if reader == self.was_active.then_some(self.reader) {
+    pub(super) fn account_continuation(&mut self, flags: Option<(bool, bool)>) {
+        if flags == self.was_active.then_some((self.reader, self.writer)) {
             return;
         }
         if self.was_active {
             self.count_execution(false);
         }
-        self.was_active = reader.is_some();
-        if let Some(reader) = reader {
+        self.was_active = flags.is_some();
+        if let Some((reader, writer)) = flags {
             self.reader = reader;
+            self.writer = writer;
             self.count_execution(true);
         }
     }
@@ -222,13 +232,12 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
             .map_err(|_| unsupported("invalid statement savepoint"))?;
         let mut result = Ok(());
         for tree in db.trees.iter().flatten() {
-            if rollback {
-                let status =
-                    transaction::savepoint(tree, self.scope.guard(), SavepointOp::Rollback, index);
-                result = result.and(status);
-            }
-            let status =
-                transaction::savepoint(tree, self.scope.guard(), SavepointOp::Release, index);
+            let status = (|| {
+                if rollback {
+                    transaction::savepoint(tree, self.scope.guard(), SavepointOp::Rollback, index)?;
+                }
+                transaction::savepoint(tree, self.scope.guard(), SavepointOp::Release, index)
+            })();
             result = result.and(status);
         }
         db.statement_savepoints = db.statement_savepoints.saturating_sub(1);
@@ -251,44 +260,22 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
         result
     }
 
-    fn commit(&mut self, keep_read: bool) -> DbResult<()> {
-        vm::vdbeaux::part_01::check_fk_deferred((
-            self.runtime.db.deferred_constraints,
-            self.runtime.db.deferred_immediate_constraints,
-        ))?;
-        vtab::sqlite3_vtab_sync(self.runtime, self.id)?;
-        let db = &mut self.runtime.db;
-        let has_write = db.trees.iter().flatten().any(|tree| {
-            mutation::transaction_state(Some(tree)) == storage::btree::TransactionState::Write
-        });
-        if has_write
-            && db
-                .hooks
-                .commit_veto
-                .as_ref()
-                .is_some_and(|callback| callback())
-        {
-            return Err(DbError::new(
-                ResultCode(ResultCode::CONSTRAINT.0 | (2 << 8)),
-                "constraint failed",
-            ));
+    fn commit(&mut self, keep_read: bool, message: &mut Option<Cow<'static, [u8]>>) -> DbResult<()> {
+        let db = &self.runtime.db;
+        vdbeaux::check_fk_deferred((db.deferred_constraints, db.deferred_immediate_constraints))?;
+        if self.runtime.db.flags.contains(ConnectionFlags::CORRUPT_READONLY) {
+            return Err(DbError::new(ResultCode::CORRUPT, "database disk image is malformed"));
         }
-        let mut options = transaction::CommitOptions {
-            busy: Some(&mut db.busy),
+        vdbeaux::commit(&mut LiveCommit {
+            runtime: self.runtime,
+            admission: self.scope.admission,
+            guard: None,
+            statement: self.id,
             keep_read,
-            ..Default::default()
-        };
-        for tree in db.trees.iter_mut().flatten() {
-            if mutation::transaction_state(Some(tree)) == storage::btree::TransactionState::Write {
-                transaction::commit_phase_one(tree, self.scope.guard(), None, &mut options)?;
-            }
-        }
-        for tree in db.trees.iter_mut().flatten() {
-            if mutation::transaction_state(Some(tree)) != storage::btree::TransactionState::None {
-                transaction::commit_phase_two(tree, self.scope.guard(), false, keep_read)?;
-            }
-        }
-        vtab::sqlite3_vtab_commit(self.runtime)?;
+            databases: std::array::from_fn(|_| None),
+            message,
+            random_error: None,
+        })?;
         let db = &mut self.runtime.db;
         db.deferred_constraints = 0;
         db.deferred_immediate_constraints = 0;
@@ -308,12 +295,189 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
             if let Err(error) = runtime.reset_schema(None) {
                 report(&error);
             }
-            if run_hook {
-                if let Some(callback) = runtime.db.hooks.rollback.clone() {
-                    callback();
-                }
+        }
+        if run_hook {
+            if let Some(callback) = runtime.db.hooks.rollback.clone() {
+                callback();
             }
         }
+    }
+
+    fn rollback_and_close_savepoints(&mut self) {
+        self.rollback(ResultCode(ResultCode::ABORT.0 | (2 << 8)));
+        sqlite3_close_savepoints(&mut self.runtime.db);
+        self.runtime.db.auto_commit = true;
+    }
+}
+
+struct LiveCommit<'a, 'guard> {
+    runtime: &'a mut ConnectionRuntime,
+    admission: &'guard BtreeAdmission,
+    guard: Option<BtreeGuard<'guard>>,
+    statement: StatementId,
+    keep_read: bool,
+    databases: [Option<(CommitDatabase, Arc<PagerFilenames>)>; SQLITE_MAX_DB],
+    message: &'a mut Option<Cow<'static, [u8]>>,
+    random_error: Option<DbError>,
+}
+
+impl LiveCommit<'_, '_> {
+    fn vfs(&self) -> DbResult<&dyn Vfs> {
+        self.runtime.db.vfs.as_deref().ok_or_else(|| {
+            DbError::new(ResultCode::INTERNAL, "connection has no VFS for super-journal")
+        })
+    }
+}
+
+struct LiveSuperJournal(OsFile);
+
+impl SuperJournalFile for LiveSuperJournal {
+    fn write(&mut self, offset: u64, data: &[u8]) -> DbResult<()> {
+        self.0.write(offset, data)
+    }
+
+    fn is_sequential(&self) -> bool {
+        const IOCAP_SEQUENTIAL: u32 = 0x0400;
+        self.0.device_characteristics() & IOCAP_SEQUENTIAL != 0
+    }
+
+    fn sync_normal(&mut self) -> DbResult<()> {
+        self.0.sync(SyncFlags::NORMAL)
+    }
+
+    fn close(self) -> DbResult<()> {
+        self.0.close_free();
+        Ok(())
+    }
+}
+
+impl CommitServices for LiveCommit<'_, '_> {
+    type Journal = LiveSuperJournal;
+
+    fn virtual_sync(&mut self, message: &mut Option<Cow<'static, [u8]>>) -> DbResult<()> {
+        let result = vtab::sqlite3_vtab_sync_with_message(self.runtime, self.statement, self.message);
+        if let Some(diagnostic) = self.message.as_ref() {
+            *message = Some(match diagnostic {
+                Cow::Borrowed(bytes) => Cow::Borrowed(bytes),
+                Cow::Owned(bytes) => Cow::Owned(copy_bytes(bytes)?),
+            });
+        }
+        result?;
+        // xSync may attach a database that was not in the VM's original admission.
+        let guard = self.admission.enter_all()?;
+        let db = &self.runtime.db;
+        for (index, tree) in db.trees.iter().enumerate() {
+            if let Some(tree) = tree {
+                let pager = mutation::pager_diagnostics(tree, &guard)?;
+                self.databases[index] = Some((
+                    CommitDatabase {
+                        transaction: mutation::transaction_state(Some(tree)),
+                        journal_mode: pager.journal_mode,
+                        synchronous: db.databases[index].safety_level != PAGER_SYNCHRONOUS_OFF,
+                        in_memory: pager.is_memdb,
+                    },
+                    tree.pager_filenames()?,
+                ));
+            }
+        }
+        self.guard = Some(guard);
+        Ok(())
+    }
+
+    fn virtual_commit(&mut self) {
+        if let Err(error) = vtab::sqlite3_vtab_commit(self.runtime) {
+            report(&error);
+        }
+    }
+
+    fn database(&self, db: DbId) -> Option<CommitDatabase> {
+        self.databases[db.index()].as_ref().map(|(state, _)| *state)
+    }
+
+    fn exclusive_lock(&mut self, db: DbId) -> DbResult<()> {
+        let connection = &mut self.runtime.db;
+        let tree = connection.trees[db.index()].as_ref().expect("commit participant");
+        let guard = self.guard.as_ref().expect("commit admission established by xSync");
+        transaction::exclusive_lock(tree, guard, Some(&mut connection.busy))
+    }
+
+    fn commit_hook_vetoed(&mut self) -> bool {
+        self.runtime.db.hooks.commit_veto.as_ref().is_some_and(|hook| hook())
+    }
+
+    fn phase_one(&mut self, db: DbId, super_journal: Option<&FileName>) -> DbResult<()> {
+        let connection = &mut self.runtime.db;
+        let tree = connection.trees[db.index()].as_ref().expect("commit participant");
+        let guard = self.guard.as_ref().expect("commit admission established by xSync");
+        let mut options = transaction::CommitOptions {
+            busy: Some(&mut connection.busy),
+            keep_read: self.keep_read,
+            ..Default::default()
+        };
+        transaction::commit_phase_one(tree, guard, super_journal, &mut options)
+    }
+
+    fn phase_two(&mut self, db: DbId, cleanup: bool) -> DbResult<()> {
+        let tree = self.runtime.db.trees[db.index()].as_mut().expect("commit participant");
+        let guard = self.guard.as_ref().expect("commit admission established by xSync");
+        transaction::commit_phase_two(tree, guard, cleanup, self.keep_read)
+    }
+
+    fn main_filename(&self) -> Option<&FileName> {
+        self.databases[DbId::MAIN.index()].as_ref()?.1.database()
+    }
+
+    fn journal_filename(&self, db: DbId) -> Option<&FileName> {
+        self.databases[db.index()].as_ref()?.1.journal()
+    }
+
+    fn random_u32(&mut self) -> u32 {
+        let mut random = [0; 4];
+        self.random_error = self.vfs().and_then(|vfs| {
+            core::random::sqlite3_randomness(Some(&os::VfsEntropy(vfs)), Some(&mut random))
+        }).err();
+        u32::from_ne_bytes(random)
+    }
+
+    fn adjust_super_journal_suffix(&self, _: &mut Vec<u8>) {
+        // The default Unix build does not enable SQLITE_ENABLE_8_3_NAMES.
+    }
+
+    fn super_journal_exists(&mut self, name: &FileName) -> DbResult<bool> {
+        if let Some(error) = self.random_error.take() {
+            return Err(error);
+        }
+        os::os_access(self.vfs()?, Path::new(OsStr::from_bytes(&name.path)), Access::Exists)
+    }
+
+    fn open_super_journal(&mut self, name: &FileName) -> DbResult<Self::Journal> {
+        let (file, _) = os::os_open(
+            self.vfs()?,
+            Some(name),
+            OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::SUPER_JOURNAL,
+        )?;
+        Ok(LiveSuperJournal(file))
+    }
+
+    fn delete_super_journal(&mut self, name: &FileName, sync_directory: bool) -> DbResult<()> {
+        os::os_delete(self.vfs()?, Path::new(OsStr::from_bytes(&name.path)), sync_directory)
+    }
+
+    fn report_super_journal_collision(&mut self, path: &FileName, action: SuperJournalCollision) {
+        let format = match action {
+            SuperJournalCollision::Retry => b"MJ collide: %s".as_slice(),
+            SuperJournalCollision::Remove => b"MJ delete: %s".as_slice(),
+        };
+        let _ = core::printf::sqlite3_log(
+            ResultCode::FULL,
+            format,
+            &[core::printf::PrintfArg::Text(Some(&path.path))],
+            &mut core::printf::PrintfContext::default(),
+        );
+    }
+
+    fn report_cleanup_error(&mut self, error: &DbError) {
+        report(error);
     }
 }
 
@@ -580,78 +744,121 @@ impl VmHost for NativeVm<'_, '_> {
     fn finish_statement(&mut self, halt: HaltContext<'_>) -> HaltOutcome {
         self.sync_transaction();
         let autocommit_change = self.auto_commit.take();
-        let rollback = halt.error.is_some() && halt.action != ConflictAction::Fail;
-        let interrupted_write = halt.program.is_reader()
-            && !halt.program.read_only()
-            && halt
-                .error
-                .is_some_and(|error| error.code.primary() == ResultCode::INTERRUPT);
-        let keep_read = self.other_reader();
-        let schema_load = self.runtime.db.schema_load.busy != SchemaLoadState::Idle;
-        let result = if interrupted_write {
-            const ABORT_ROLLBACK: ResultCode = ResultCode(ResultCode::ABORT.0 | (2 << 8));
-            self.rollback(ABORT_ROLLBACK);
-            sqlite3_close_savepoints(&mut self.runtime.db);
-            self.runtime.db.auto_commit = true;
-            Ok(())
-        } else if halt.error.is_some() && halt.action == ConflictAction::Rollback {
-            self.rollback(ResultCode::ABORT);
-            self.runtime.db.auto_commit = true;
-            Ok(())
-        } else if halt.program.is_reader()
-            && self.runtime.db.auto_commit
-            && !schema_load
-            // Reentrant shadow SQL participates in the enclosing VM's transaction.
-            && (self.runtime.vtabs.callback_depth == 0 || self.runtime.execution_depth <= 1)
-            && (!keep_read || self.writer || autocommit_change.is_some())
-        {
-            if rollback {
-                self.rollback(ResultCode::OK);
-                Ok(())
+        if !halt.program.is_reader() {
+            return HaltOutcome::Complete;
+        }
+        let primary = halt.error.map_or(ResultCode::OK, |error| error.code.primary());
+        let special = matches!(
+            primary,
+            ResultCode::NOMEM | ResultCode::IOERR | ResultCode::INTERRUPT | ResultCode::FULL
+                | ResultCode::TOOBIG
+        );
+        let read_only = halt.program.read_only();
+        let try_commit = halt.error.is_none() || (halt.action == ConflictAction::Fail && !special);
+        let mut outcome = HaltOutcome::Complete;
+        let mut rolled_back = false;
+        let mut rollback_statement = false;
+        let mut closed_savepoints = false;
+        if special && (!read_only || !matches!(primary, ResultCode::INTERRUPT | ResultCode::TOOBIG)) {
+            if self.journal && matches!(primary, ResultCode::NOMEM | ResultCode::FULL | ResultCode::TOOBIG) {
+                rollback_statement = true;
             } else {
-                match self.commit(keep_read) {
-                    Err(error) if error.code == ResultCode::BUSY && halt.program.read_only() => {
-                        if autocommit_change.is_some() {
-                            self.runtime.db.auto_commit = false;
+                self.rollback_and_close_savepoints();
+                closed_savepoints = true;
+                rolled_back = true;
+            }
+        }
+        if !closed_savepoints {
+            let can_commit = self.runtime.db.auto_commit
+                && self.runtime.db.schema_load.busy == SchemaLoadState::Idle
+                && !self.runtime.vtabs.registry.in_sync()
+                // Reentrant shadow SQL participates in the enclosing VM's transaction.
+                && (self.runtime.vtabs.callback_depth == 0 || self.runtime.execution_depth <= 1)
+                && self.runtime.active_writers == u32::from(!read_only);
+            if can_commit {
+                if try_commit {
+                    let mut message = None;
+                    match self.commit(self.other_reader(), &mut message) {
+                        Err(error) if error.code == ResultCode::BUSY && read_only => {
+                            let retry = if message.is_some() {
+                                HaltOutcome::RetryWithMessage(error)
+                            } else {
+                                HaltOutcome::Retry(error)
+                            };
+                            if let Some(change) = autocommit_change {
+                                change.finish(self.transaction_state(), &retry, true);
+                                self.sync_transaction();
+                            }
+                            return retry;
                         }
-                        return HaltOutcome::Retry(error);
+                        Err(error) => {
+                            DiagnosticHost::system_error(self.runtime, error.code);
+                            self.rollback(ResultCode::OK);
+                            rolled_back = true;
+                            outcome = HaltOutcome::ReplaceError(error);
+                        }
+                        Ok(()) => {
+                            self.runtime.db.db_flags.remove(DbFlags::SCHEMA_CHANGE);
+                            if let Some(message) = message {
+                                outcome = HaltOutcome::ReplaceMessage(message);
+                            }
+                        }
                     }
-                    Err(error) => {
+                } else {
+                    if !halt.error.is_some_and(|error| error.code == ResultCode::SCHEMA)
+                        || self.runtime.db.active_statements <= 1
+                    {
                         self.rollback(ResultCode::OK);
-                        Err(error)
                     }
-                    Ok(()) => {
-                        self.runtime.db.db_flags.remove(DbFlags::SCHEMA_CHANGE);
-                        Ok(())
+                    rolled_back = true;
+                }
+                self.runtime.db.statement_savepoints = 0;
+            } else if !rollback_statement && halt.error.is_some() {
+                match halt.action {
+                    ConflictAction::Fail => {}
+                    ConflictAction::Abort => rollback_statement = true,
+                    _ => {
+                        self.rollback_and_close_savepoints();
+                        closed_savepoints = true;
+                        rolled_back = true;
                     }
                 }
             }
-        } else {
-            Ok(())
-        };
-        let journal = halt
-            .statement_journal
-            .filter(|_| !interrupted_write)
-            .map_or(Ok(()), |token| self.close_journal(token, rollback));
-        if let Some(change) = autocommit_change {
-            change.finish(
-                self.transaction_state(),
-                &HaltOutcome::Complete,
-                halt.error.is_some() || result.is_err(),
-            );
-            self.sync_transaction();
+        }
+        if let Some(token) = halt.statement_journal {
+            if self.runtime.db.statement_savepoints != 0 {
+                if let Err(error) = self.close_journal(token, rollback_statement) {
+                    outcome = if matches!(primary, ResultCode::OK | ResultCode::CONSTRAINT) {
+                        HaltOutcome::ReplaceError(DbError::new(error.code, super::sqlite3_errstr(error.code)))
+                    } else {
+                        HaltOutcome::CleanupError(error)
+                    };
+                    self.rollback_and_close_savepoints();
+                    closed_savepoints = true;
+                    rolled_back = true;
+                }
+                rolled_back |= rollback_statement;
+            } else if let Some(slot) = self.runtime.slot(self.id) {
+                self.runtime.statements[slot].journal_deferred = None;
+            }
+        }
+        if !closed_savepoints {
+            if let Some(change) = autocommit_change {
+                change.finish(
+                    self.transaction_state(),
+                    &HaltOutcome::Complete,
+                    halt.error.is_some() || rolled_back,
+                );
+                self.sync_transaction();
+            }
         }
         if let Some(changes) = self
             .metadata
-            .changes_to_publish(&halt, rollback || result.is_err() || journal.is_err())
+            .changes_to_publish(&halt, rolled_back)
         {
             self.publish_trigger_changes(changes);
         }
-        match (result, journal) {
-            (Err(error), _) => HaltOutcome::ReplaceError(error),
-            (Ok(()), Err(error)) => HaltOutcome::CleanupError(error),
-            (Ok(()), Ok(())) => HaltOutcome::Complete,
-        }
+        outcome
     }
     fn release_statement_journal(&mut self, token: NonZeroU32) -> DbResult<()> {
         self.close_journal(token, false)
@@ -1052,19 +1259,13 @@ impl TransactionCursorServices for NativeVm<'_, '_> {
                         .set(DbId::new(index as u8).expect("installed database has a valid slot"));
                 }
             }
-            let busy = self
-                .runtime
-                .statements
-                .iter()
-                .filter_map(|slot| slot.statement.as_ref())
-                .filter(|stmt| stmt.busy());
             TransactionState {
                 autocommit: db.auto_commit,
                 transaction_savepoint: db.transaction_savepoint,
                 savepoints: std::mem::take(&mut db.savepoints),
                 statements: db.statement_savepoints,
                 active_readers: db.read_statements,
-                active_writers: busy.filter(|s| !s.readonly()).count() as u32,
+                active_writers: self.runtime.active_writers,
                 foreign_keys: DeferredForeignKeys {
                     defer_immediate: db.flags.contains(ConnectionFlags::DEFER_FOREIGN_KEYS),
                     deferred: db.deferred_constraints,
