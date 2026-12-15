@@ -1,5 +1,6 @@
 #include "src/sqlite3ext.h"
 #include <stddef.h>
+#include <string.h>
 
 SQLITE_EXTENSION_INIT1
 
@@ -22,15 +23,24 @@ static void blob_value(sqlite3_context *context, int argc, sqlite3_value **argv)
     sqlite3_result_blob(context, buffer, 3, sqlite3_free);
 }
 
+static void utf16_error(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    (void)argc;
+    const unsigned short message[] = {0x03bb, '!', 0};
+    int length = sqlite3_value_int(argv[0]) ? 2 : -1;
+    sqlite3_result_error16(context, message, length);
+}
+
 int sqlite3_abiprobe_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
     (void)error;
     SQLITE_EXTENSION_INIT2(api);
     if (!api->get_autocommit || !api->db_mutex || !api->mutex_enter ||
         !api->mutex_leave || !api->compileoption_used || !api->enable_shared_cache ||
-        !api->realloc || !api->result_blob) {
+        !api->realloc || !api->result_blob || !api->result_error16 || !api->db_name ||
+        !api->vfs_find || !api->vfs_register || !api->vfs_unregister) {
         return SQLITE_ERROR;
     }
-    if (!sqlite3_get_autocommit(db) || !sqlite3_compileoption_used("THREADSAFE")) {
+    if (!sqlite3_get_autocommit(db) || !sqlite3_compileoption_used("THREADSAFE") ||
+        strcmp(sqlite3_db_name(db, 0), "main") != 0 || !sqlite3_vfs_find(NULL)) {
         return SQLITE_ERROR;
     }
     sqlite3_mutex *mutex = sqlite3_db_mutex(db);
@@ -38,6 +48,9 @@ int sqlite3_abiprobe_init(sqlite3 *db, char **error, const sqlite3_api_routines 
     int result = sqlite3_create_function_v2(db, "abi_add_one", 1, SQLITE_UTF8, 0, add_one, 0, 0, 0);
     if (result == SQLITE_OK) {
         result = sqlite3_create_function_v2(db, "abi_blob", 0, SQLITE_UTF8, 0, blob_value, 0, 0, 0);
+    }
+    if (result == SQLITE_OK) {
+        result = sqlite3_create_function_v2(db, "abi_utf16_error", 1, SQLITE_UTF8, 0, utf16_error, 0, 0, 0);
     }
     sqlite3_mutex_leave(mutex);
     return result;

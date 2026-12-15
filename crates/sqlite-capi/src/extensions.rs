@@ -204,17 +204,76 @@ fn loader_error(fallback: &'static str) -> DbError {
     DbError::from_bytes(ResultCode::ERROR, copy)
 }
 
+pub(super) unsafe extern "C" fn vfs_dl_open(
+    _vfs: *mut crate::sqlite3::sqlite3_vfs,
+    path: *const c_char,
+) -> *mut c_void {
+    const RTLD_NOW: c_int = 2;
+    const RTLD_GLOBAL: c_int = if cfg!(target_vendor = "apple") { 8 } else { 0x100 };
+    unsafe { dlopen(path, RTLD_NOW | RTLD_GLOBAL) }
+}
+
+pub(super) unsafe extern "C" fn vfs_dl_error(
+    _vfs: *mut crate::sqlite3::sqlite3_vfs,
+    size: c_int,
+    out: *mut c_char,
+) {
+    if size > 0 && !out.is_null() {
+        let message = unsafe { c_bytes(dlerror()) }.unwrap_or_default();
+        let count = message.len().min(size as usize - 1);
+        unsafe {
+            ptr::copy_nonoverlapping(message.as_ptr(), out.cast(), count);
+            out.add(count).write(0);
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn vfs_dl_sym(
+    _vfs: *mut crate::sqlite3::sqlite3_vfs,
+    handle: *mut c_void,
+    name: *const c_char,
+) -> crate::sqlite3::sqlite3_syscall_ptr {
+    let symbol = unsafe { dlsym(handle, name) };
+    (!symbol.is_null()).then(|| unsafe {
+        std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(symbol)
+    })
+}
+
+pub(super) unsafe extern "C" fn vfs_dl_close(
+    _vfs: *mut crate::sqlite3::sqlite3_vfs,
+    handle: *mut c_void,
+) {
+    if unsafe { dlclose(handle) } != 0 {
+        let error = loader_error("could not close extension library");
+        log(error.code, error.message_bytes());
+    }
+}
+
+pub(super) unsafe fn native_extension_entry(symbol: unsafe extern "C" fn()) -> ExtensionEntry {
+    // The named symbol must be a SQLite extension initializer.
+    let entry = unsafe { std::mem::transmute::<unsafe extern "C" fn(), Entry>(symbol) };
+    ExtensionEntry::new_adapter(move |_| {
+        let db = LOADING_DB.get();
+        if db.is_null() {
+            return Err(DbError::new(
+                ResultCode::MISUSE,
+                "missing extension connection",
+            ));
+        }
+        let (code, message) = invoke(entry, db);
+        match code.0 {
+            0 => Ok(ExtensionLifetime::Connection),
+            SQLITE_OK_LOAD_PERMANENTLY => Ok(ExtensionLifetime::Process),
+            _ => Err(entry_error(code, message)?),
+        }
+    })
+}
+
 impl ExtensionLoader for Loader {
     fn open(&self, path: &Path) -> DbResult<Box<dyn ExtensionLibrary>> {
-        const RTLD_NOW: c_int = 2;
-        const RTLD_GLOBAL: c_int = if cfg!(target_vendor = "apple") {
-            8
-        } else {
-            0x100
-        };
         let path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| DbError::new(ResultCode::ERROR, "invalid extension filename"))?;
-        let handle = NonNull::new(unsafe { dlopen(path.as_ptr(), RTLD_NOW | RTLD_GLOBAL) })
+        let handle = NonNull::new(unsafe { vfs_dl_open(ptr::null_mut(), path.as_ptr()) })
             .ok_or_else(|| loader_error("could not open extension library"))?;
         Ok(Box::new(Library(handle)))
     }
@@ -224,27 +283,9 @@ impl ExtensionLibrary for Library {
     fn symbol(&self, name: &[u8]) -> DbResult<Box<dyn Any + Send>> {
         let name = CString::new(name)
             .map_err(|_| DbError::new(ResultCode::ERROR, "invalid extension entry name"))?;
-        let address = unsafe { dlsym(self.0.as_ptr(), name.as_ptr()) };
-        if address.is_null() {
-            return Err(loader_error("extension entry point not found"));
-        }
-        // The caller supplies the name of a SQLite extension initializer.
-        let entry = unsafe { std::mem::transmute::<*mut c_void, Entry>(address) };
-        Ok(Box::new(ExtensionEntry::new_adapter(move |_| {
-            let db = LOADING_DB.get();
-            if db.is_null() {
-                return Err(DbError::new(
-                    ResultCode::MISUSE,
-                    "missing extension connection",
-                ));
-            }
-            let (code, message) = invoke(entry, db);
-            match code.0 {
-                0 => Ok(ExtensionLifetime::Connection),
-                SQLITE_OK_LOAD_PERMANENTLY => Ok(ExtensionLifetime::Process),
-                _ => Err(entry_error(code, message)?),
-            }
-        })))
+        let symbol = unsafe { vfs_dl_sym(ptr::null_mut(), self.0.as_ptr(), name.as_ptr()) }
+            .ok_or_else(|| loader_error("extension entry point not found"))?;
+        Ok(Box::new(unsafe { native_extension_entry(symbol) }))
     }
 
     fn close(self: Box<Self>) {
@@ -254,10 +295,7 @@ impl ExtensionLibrary for Library {
 
 impl Drop for Library {
     fn drop(&mut self) {
-        if unsafe { dlclose(self.0.as_ptr()) } != 0 {
-            let error = loader_error("could not close extension library");
-            log(error.code, error.message_bytes());
-        }
+        unsafe { vfs_dl_close(ptr::null_mut(), self.0.as_ptr()) };
     }
 }
 

@@ -714,9 +714,74 @@ static void check_file_control(const char *prefix) {
     char *vfs = NULL;
     assert(sqlite3_file_control(db, "main", SQLITE_FCNTL_VFSNAME, &vfs) == SQLITE_OK);
     assert(vfs != NULL && vfs[0] != '\0');
+    sqlite3_vfs *active = NULL;
+    assert(sqlite3_file_control(db, "main", SQLITE_FCNTL_VFS_POINTER, &active) == SQLITE_OK);
+    assert(active == sqlite3_vfs_find(vfs));
     sqlite3_free(vfs);
     assert(sqlite3_close(db) == SQLITE_OK);
     assert(remove(filename) == 0);
+    sqlite3_free(filename);
+}
+
+static sqlite3_vfs *base_vfs;
+static int vfs_main_opens;
+static const sqlite3_io_methods *base_file_methods;
+static sqlite3_io_methods forwarding_file_methods;
+
+static int forwarding_control(sqlite3_file *file, int op, void *arg) {
+    if (op == 9999) {
+        *(int *)arg = 0x514;
+        return SQLITE_OK;
+    }
+    return base_file_methods->xFileControl(file, op, arg);
+}
+
+static int forwarding_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *file,
+                           int flags, int *out_flags) {
+    assert(vfs == sqlite3_vfs_find("abi-forwarding"));
+    if (flags & SQLITE_OPEN_MAIN_DB) {
+        const char *probe = sqlite3_uri_parameter(name, "probe");
+        assert(probe != NULL && strcmp(probe, "kept") == 0);
+        vfs_main_opens++;
+    }
+    int rc = base_vfs->xOpen(base_vfs, name, file, flags, out_flags);
+    if (rc == SQLITE_OK && (flags & SQLITE_OPEN_MAIN_DB)) {
+        base_file_methods = file->pMethods;
+        forwarding_file_methods = *base_file_methods;
+        forwarding_file_methods.xFileControl = forwarding_control;
+        file->pMethods = &forwarding_file_methods;
+    }
+    return rc;
+}
+
+static void check_vfs_registry(const char *prefix) {
+    base_vfs = sqlite3_vfs_find(NULL);
+    assert(base_vfs != NULL && sqlite3_vfs_find(base_vfs->zName) == base_vfs);
+    sqlite3_vfs forwarding = *base_vfs;
+    forwarding.zName = "abi-forwarding";
+    forwarding.xOpen = forwarding_open;
+    assert(sqlite3_vfs_register(&forwarding, 1) == SQLITE_OK);
+    assert(sqlite3_vfs_find(NULL) == &forwarding);
+
+    char *filename = sqlite3_mprintf("%s-db", prefix);
+    char *uri = sqlite3_mprintf("file:%s?probe=kept", filename);
+    assert(filename != NULL && uri != NULL);
+    sqlite3 *db = NULL;
+    assert(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
+                           forwarding.zName) == SQLITE_OK);
+    assert(vfs_main_opens == 1);
+    sqlite3_vfs *active = NULL;
+    assert(sqlite3_file_control(db, NULL, SQLITE_FCNTL_VFS_POINTER, &active) == SQLITE_OK);
+    assert(active == &forwarding);
+    int custom = 0;
+    assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom == 0x514);
+    assert(sqlite3_exec(db, "CREATE TABLE v(x); INSERT INTO v VALUES (42)", NULL, NULL, NULL) == SQLITE_OK);
+    assert(read_int(db, "SELECT x FROM v") == 42);
+    assert(sqlite3_close(db) == SQLITE_OK);
+    assert(sqlite3_vfs_unregister(&forwarding) == SQLITE_OK);
+    assert(sqlite3_vfs_find(forwarding.zName) == NULL && sqlite3_vfs_find(NULL) == base_vfs);
+    assert(remove(filename) == 0);
+    sqlite3_free(uri);
     sqlite3_free(filename);
 }
 
@@ -767,12 +832,22 @@ static void check_extensions(const char *path) {
     sqlite3_free(error);
     assert(sqlite3_load_extension(db, path, NULL, &error) == SQLITE_OK);
     assert(error == NULL && read_int(db, "SELECT abi_add_one(41)") == 42);
+    const char *main_name = sqlite3_db_name(db, 0);
+    assert(main_name != NULL && strcmp(main_name, "main") == 0);
+    assert(sqlite3_db_name(db, -1) == NULL && sqlite3_db_name(db, 2) == NULL);
+    assert(sqlite3_db_name(db, 0) == main_name);
     sqlite3_stmt *stmt = NULL;
     assert(sqlite3_prepare_v2(db, "SELECT abi_blob()", -1, &stmt, NULL) == SQLITE_OK);
     assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) == SQLITE_BLOB);
     assert(sqlite3_column_bytes(stmt, 0) == 3);
     assert(memcmp(sqlite3_column_blob(stmt, 0), "A\0B", 3) == 0);
     assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    assert(sqlite3_exec(db, "SELECT abi_utf16_error(0)", NULL, NULL, &error) == SQLITE_ERROR);
+    assert(error != NULL && strcmp(error, "\xce\xbb!") == 0);
+    sqlite3_free(error);
+    assert(sqlite3_exec(db, "SELECT abi_utf16_error(1)", NULL, NULL, &error) == SQLITE_ERROR);
+    assert(error != NULL && strcmp(error, "\xce\xbb") == 0);
+    sqlite3_free(error);
     assert(sqlite3_close(db) == SQLITE_OK);
 
     assert(sqlite3_auto_extension((void (*)(void))auto_reject) == SQLITE_OK);
@@ -916,6 +991,7 @@ int main(int argc, char **argv) {
     check_reentrant_aggregate();
     check_additional_exports();
     check_file_control(argv[1]);
+    check_vfs_registry(argv[1]);
     check_extensions(argv[1]);
     check_sql_extension(argv[1]);
     check_preupdate();

@@ -39,7 +39,7 @@ impl Cache {
     }
 }
 
-fn database_pointer(file: &CreatedFilename) -> sqlite3_filename {
+pub(super) fn database_pointer(file: &CreatedFilename) -> sqlite3_filename {
     file.packed_bytes()[CreatedFilename::DATABASE_OFFSET..].as_ptr().cast()
 }
 
@@ -144,7 +144,7 @@ unsafe fn after_field(field: *const c_char) -> *const c_char {
     unsafe { field.add(bytes.len() + 1) }
 }
 
-unsafe fn parameters(
+pub(super) unsafe fn parameters(
     name: sqlite3_filename,
 ) -> impl Iterator<Item = (*const c_char, *const c_char)> {
     let db = unsafe { database_start(name) };

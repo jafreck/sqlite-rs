@@ -59,9 +59,13 @@ impl Context<'_> {
     }
 
     fn set_result_error(&mut self, code: ResultCode, message: Option<&[u8]>) {
+        self.set_encoded_error(code, message, Encoding::Utf8);
+    }
+
+    fn set_encoded_error(&mut self, code: ResultCode, message: Option<&[u8]>, encoding: Encoding) {
         if let Some(text) = message {
-            self.remember_bytes(text, Some(Encoding::Utf8));
-            self.native.set_result_transient(text, Some(Encoding::Utf8));
+            self.remember_bytes(text, Some(encoding));
+            self.native.set_result_transient(text, Some(encoding));
         } else {
             self.set_result(Value::Null);
         }
@@ -506,6 +510,29 @@ pub unsafe extern "C" fn sqlite3_result_error(
         unsafe { c_bytes(message) }
     };
     unsafe { context(ctx) }.set_result_error(ResultCode::ERROR, text);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_error16(
+    ctx: *mut sqlite3_context,
+    message: *const c_void,
+    size: c_int,
+) {
+    let ctx = unsafe { context(ctx) };
+    let limit = ctx.native.result_length_limit();
+    let text = if message.is_null() {
+        None
+    } else if let Ok(size) = usize::try_from(size) {
+        (size <= limit).then(|| unsafe { slice::from_raw_parts(message.cast(), size & !1) })
+    } else {
+        let message = message.cast::<[u8; 2]>();
+        let mut bytes = 0;
+        while bytes <= limit && unsafe { message.add(bytes / 2).read() } != [0, 0] {
+            bytes += 2;
+        }
+        (bytes <= limit).then(|| unsafe { slice::from_raw_parts(message.cast(), bytes) })
+    };
+    ctx.set_encoded_error(ResultCode::ERROR, text, SQLITE_UTF16NATIVE);
 }
 
 #[unsafe(no_mangle)]

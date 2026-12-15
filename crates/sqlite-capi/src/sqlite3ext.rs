@@ -13,7 +13,7 @@ use super::sqlite3::{
     sqlite3_module, sqlite3_mutex, sqlite3_stmt, sqlite3_str, sqlite3_syscall_ptr, sqlite3_uint64,
     sqlite3_value, sqlite3_vfs, DestructorCallback, SqlFinal, SqlFunction, VaList,
 };
-use crate::connection::filename;
+use crate::connection::{c_vfs, filename};
 use crate::{
     backup, blob, connection, exec, extensions, functions, hooks, image, library, mutex,
     sqlite3 as public_abi, statement, variadic,
@@ -416,6 +416,7 @@ implemented_slots! {
         close_v2 => sqlite3_close_v2,
         db_cacheflush => sqlite3_db_cacheflush,
         db_mutex => sqlite3_db_mutex,
+        db_name => sqlite3_db_name,
         db_readonly => sqlite3_db_readonly,
         db_release_memory => sqlite3_db_release_memory,
         errcode => sqlite3_errcode,
@@ -455,6 +456,11 @@ implemented_slots! {
         uri_key => sqlite3_uri_key,
         uri_parameter => sqlite3_uri_parameter,
     }
+    c_vfs {
+        vfs_find => sqlite3_vfs_find,
+        vfs_register => sqlite3_vfs_register,
+        vfs_unregister => sqlite3_vfs_unregister,
+    }
     extensions {
         auto_extension => sqlite3_auto_extension,
         cancel_auto_extension => sqlite3_cancel_auto_extension,
@@ -472,6 +478,7 @@ implemented_slots! {
         result_blob64 => sqlite3_result_blob64,
         result_double => sqlite3_result_double,
         result_error => sqlite3_result_error,
+        result_error16 => sqlite3_result_error16,
         result_error_code => sqlite3_result_error_code,
         result_error_nomem => sqlite3_result_error_nomem,
         result_error_toobig => sqlite3_result_error_toobig,
