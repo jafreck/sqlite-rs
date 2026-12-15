@@ -342,6 +342,9 @@ macro_rules! value_api {
 value_api!(sqlite3_value_type, c_int, SQLITE_NULL, |value| {
     vdbeapi::value_type(value).map(|kind| kind as c_int)
 });
+value_api!(sqlite3_value_numeric_type, c_int, SQLITE_NULL, |value| {
+    vdbeapi::value_numeric_type(value).map(|kind| kind as c_int)
+});
 value_api!(sqlite3_value_double, c_double, 0.0, vdbeapi::value_double);
 value_api!(sqlite3_value_int, c_int, 0, |value| Ok(vdbeapi::value_int(value)));
 value_api!(sqlite3_value_int64, i64, 0, |value| Ok(

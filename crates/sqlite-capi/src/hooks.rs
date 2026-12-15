@@ -766,7 +766,7 @@ mod tests {
     fn trace_v2_reports_outer_metadata_and_native_nested_statements() {
         use crate::statement::{
             sqlite3_bind_parameter_count, sqlite3_column_count, sqlite3_column_name,
-            sqlite3_db_handle, sqlite3_sql,
+            sqlite3_db_handle, sqlite3_expanded_sql, sqlite3_sql,
         };
         use std::collections::HashMap;
 
@@ -800,6 +800,13 @@ mod tests {
                             unsafe { c_bytes(sqlite3_column_name(stmt, 0)) }.map(<[u8]>::to_vec);
                     } else if let Some(sql) = sql.strip_prefix(b"-- ") {
                         assert_eq!(unsafe { c_bytes(sqlite3_sql(stmt)) }, Some(sql));
+                        let expanded = unsafe { sqlite3_expanded_sql(stmt) };
+                        let expected: Vec<_> = sql
+                            .split_inclusive(|&byte| byte == b'\n')
+                            .flat_map(|line| b"-- ".iter().chain(line).copied())
+                            .collect();
+                        assert_eq!(unsafe { c_bytes(expanded) }, Some(expected.as_slice()));
+                        unsafe { crate::library::sqlite3_free(expanded.cast()) };
                         trace.nested.insert(id, sql.to_vec());
                     }
                 }
@@ -939,11 +946,21 @@ mod tests {
         unsafe extern "C" fn trace_v2(
             kind: c_uint,
             arg: *mut c_void,
-            _: *mut c_void,
+            stmt: *mut c_void,
             sql: *mut c_void,
         ) -> c_int {
             assert_eq!(kind, SQLITE_TRACE_STMT as c_uint);
-            unsafe { trace(arg, sql.cast()) };
+            unsafe {
+                trace(arg, sql.cast());
+                if c_bytes(sql.cast()).is_some_and(|sql| sql.starts_with(b"-- ")) {
+                    let expanded = crate::statement::sqlite3_expanded_sql(stmt.cast());
+                    assert_eq!(
+                        c_bytes(expanded),
+                        Some(b"-- SELECT sum(a) + coalesce(:inner, 0)\n-- FROM t".as_slice())
+                    );
+                    crate::library::sqlite3_free(expanded.cast());
+                }
+            }
             0
         }
 

@@ -507,6 +507,57 @@ pub unsafe extern "C" fn sqlite3_interrupt(db: *mut sqlite3) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_is_interrupted(db: *mut sqlite3) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        misuse("is_interrupted requires a connection");
+        return 0;
+    };
+    c_int::from(main::sqlite3_is_interrupted(&handle.interrupt))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_txn_state(db: *mut sqlite3, schema: *const c_char) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        misuse("txn_state requires a connection");
+        return -1;
+    };
+    main::sqlite3_txn_state(handle.lock().runtime.connection(), unsafe { c_bytes(schema) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_cacheflush(db: *mut sqlite3) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        return misuse("db_cacheflush requires a connection");
+    };
+    code(main::sqlite3_db_cacheflush(handle.lock().runtime.connection_mut()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_release_memory(db: *mut sqlite3) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        return misuse("db_release_memory requires a connection");
+    };
+    code(main::sqlite3_db_release_memory(handle.lock().runtime.connection()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_system_errno(db: *mut sqlite3) -> c_int {
+    unsafe { Handle::get(db) }.map_or(0, |handle| {
+        main::sqlite3_system_errno(Some(handle.lock().runtime.connection()))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_set_errmsg(db: *mut sqlite3, rc: c_int, message: *const c_char) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        return misuse("set_errmsg requires a connection");
+    };
+    main::sqlite3_set_errmsg(
+        handle.lock().runtime.connection_mut(), ResultCode(rc), unsafe { c_bytes(message) },
+    ).0
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_enable_load_extension(db: *mut sqlite3, enabled: c_int) -> c_int {
     let Some(db) = (unsafe { Handle::get(db) }) else {
         return misuse("enable_load_extension requires a connection");

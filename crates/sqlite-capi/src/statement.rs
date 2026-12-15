@@ -38,6 +38,7 @@ pub(super) struct HandleStmt {
     readonly: AtomicBool,
     strings: Mutex<StatementStrings>,
     trace_only: bool,
+    nested_trace_limit: Option<u32>,
 }
 
 pub(super) struct OwnedStmt(NonNull<HandleStmt>);
@@ -58,6 +59,7 @@ impl OwnedStmt {
             readonly: AtomicBool::new(statement.readonly()),
             strings: Mutex::default(),
             trace_only: false,
+            nested_trace_limit: None,
         });
         let pointer = NonNull::from(Box::leak(handle));
         statements.push(CallbackArg(pointer.as_ptr().cast()));
@@ -99,6 +101,53 @@ enum StringKey {
 thread_local! {
     static TRACED: Cell<*const TraceFrame> = const { Cell::new(ptr::null()) };
     static NULL_COLUMN: RefCell<core::vdbemem::Mem<'static>> = RefCell::default();
+    static BINDING_RELEASES: RefCell<Option<BindingReleases>> = const { RefCell::new(None) };
+}
+
+#[derive(Default)]
+struct BindingReleases(Option<Box<BindingRelease>>);
+
+struct BindingRelease {
+    arg: CallbackArg,
+    call: DestructorCallback,
+    next: Option<Box<Self>>,
+}
+
+fn binding_destructor(arg: CallbackArg, call: DestructorCallback) -> FuncDestructor {
+    // Allocate the queue node when binding, not when clearing the bindings.
+    let node = Box::new(BindingRelease { arg, call, next: None });
+    FuncDestructor::new(move || {
+        let run = BINDING_RELEASES.with(|releases| {
+            let mut releases = releases.borrow_mut();
+            let mut node = node;
+            if let Some(releases) = releases.as_mut() {
+                node.next = releases.0.take();
+                releases.0 = Some(node);
+                None
+            } else {
+                Some(node)
+            }
+        });
+        if let Some(node) = run {
+            unsafe { (node.call)(node.arg.get()) };
+        }
+    })
+}
+
+impl BindingReleases {
+    fn run(self) {
+        // ClearBindings visits slots in index order; preserve destructor order.
+        let (mut pending, mut ordered) = (self.0, None);
+        while let Some(mut node) = pending {
+            pending = node.next.take();
+            node.next = ordered;
+            ordered = Some(node);
+        }
+        while let Some(mut node) = ordered {
+            ordered = node.next.take();
+            unsafe { (node.call)(node.arg.get()) };
+        }
+    }
 }
 
 struct TraceFrame {
@@ -106,6 +155,7 @@ struct TraceFrame {
     columns: c_int,
     event: Cell<c_int>,
     expanded: DbResult<Option<Vec<u8>>>,
+    length_limit: u32,
     row: Cell<Option<RowTrace>>,
     nested: RefCell<HashMap<u32, Box<HandleStmt>>>,
     previous: *const Self,
@@ -138,7 +188,7 @@ pub(super) fn with_traced_statement(
     callback: impl FnOnce(*mut c_void),
 ) {
     let mut current = TRACED.get();
-    let new_handle = || HandleStmt {
+    let new_handle = |length_limit: Option<u32>| HandleStmt {
         // The trace hook runs while its C connection still has a live owner.
         db: unsafe { Handle::retain(db) },
         id,
@@ -151,6 +201,7 @@ pub(super) fn with_traced_statement(
         readonly: AtomicBool::new(false),
         strings: Mutex::default(),
         trace_only: true,
+        nested_trace_limit: length_limit.filter(|_| sql.is_some_and(|sql| sql.starts_with(b"-- "))),
     };
     while let Some(frame) = unsafe { current.as_ref() } {
         let outer = unsafe { &*frame.outer };
@@ -172,7 +223,11 @@ pub(super) fn with_traced_statement(
                 super::library::log(ResultCode::NOMEM, b"cannot retain nested trace handle");
                 break;
             }
-            let stmt = ptr::from_ref(&**nested.entry(id.0).or_insert_with(|| Box::new(new_handle())));
+            let stmt = ptr::from_ref(
+                &**nested
+                    .entry(id.0)
+                    .or_insert_with(|| Box::new(new_handle(Some(frame.length_limit)))),
+            );
             drop(nested);
             callback(stmt.cast_mut().cast());
             if event == SQLITE_TRACE_PROFILE {
@@ -182,7 +237,7 @@ pub(super) fn with_traced_statement(
         }
         current = frame.previous;
     }
-    let stmt = new_handle();
+    let stmt = new_handle(None);
     callback(ptr::from_ref(&stmt).cast_mut().cast());
 }
 
@@ -264,9 +319,18 @@ impl HandleStmt {
             }
             columns
         });
+        let length_limit = state.runtime.connection().limits[0] as u32;
+        let previous = TRACED.get();
         let expanded = if trace_mask & (super::sqlite3::SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE) != 0 {
-            let limit = state.runtime.connection().limits[0] as u32;
-            state.runtime.statement(self.id).and_then(|stmt| stmt.expanded_sql(0, limit))
+            let mut depth = 1;
+            let mut current = previous;
+            while let Some(frame) = unsafe { current.as_ref() } {
+                if Arc::ptr_eq(&unsafe { &*frame.outer }.db, &self.db) {
+                    depth += 1;
+                }
+                current = frame.previous;
+            }
+            state.runtime.statement(self.id).and_then(|stmt| stmt.expanded_sql(depth, length_limit))
         } else {
             Ok(None)
         };
@@ -275,9 +339,10 @@ impl HandleStmt {
             columns,
             event: Cell::new(0),
             expanded,
+            length_limit,
             row: Cell::new(None),
             nested: RefCell::default(),
-            previous: TRACED.get(),
+            previous,
         };
         let result = {
             let _restore = Restore(TRACED.replace(&frame));
@@ -644,7 +709,7 @@ pub unsafe extern "C" fn sqlite3_bind_pointer(
     destroy: Option<DestructorCallback>,
 ) -> c_int {
     let value = CallbackArg(value);
-    let destructor = value.destructor(destroy);
+    let destructor = destroy.map(|call| binding_destructor(value, call));
     let (Some(stmt), Some(tag)) = (unsafe { HandleStmt::get(stmt) }, unsafe { c_bytes(tag) }) else {
         return misuse("bind_pointer requires a statement and a type tag");
     };
@@ -666,12 +731,18 @@ pub unsafe extern "C" fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_in
     let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
         return misuse("clear_bindings requires a prepared statement");
     };
-    if stmt.trace_only {
-        return misuse("cannot clear bindings on a nested trace handle");
+    if stmt.trace_only || stmt.trace_frame().is_some() {
+        return misuse("cannot clear bindings on a running trace handle");
     }
-    code(stmt.db.lock().runtime.with_statement(stmt.id, |statement, _| {
+    let db = Arc::clone(&stmt.db);
+    let _admission = db.admit();
+    let previous = BINDING_RELEASES.replace(Some(BindingReleases::default()));
+    let result = db.lock().runtime.with_statement(stmt.id, |statement, _| {
         statement.clear_bindings()
-    }))
+    });
+    let releases = BINDING_RELEASES.replace(previous).expect("binding release queue");
+    releases.run();
+    code(result)
 }
 
 unsafe fn bind_data(
@@ -685,7 +756,7 @@ unsafe fn bind_data(
     let destroy = unsafe { destroy.decode() };
     let destructor = if let (false, Destructor::Callback(destroy)) = (data.is_null(), destroy) {
         let data = CallbackArg(data.cast_mut());
-        Some(FuncDestructor::new(move || unsafe { destroy(data.get()) }))
+        Some(binding_destructor(data, destroy))
     } else {
         None
     };
@@ -859,6 +930,16 @@ fn inspect(stmt: &HandleStmt, read: impl FnOnce(&Statement) -> c_int) -> c_int {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_busy(stmt: *mut sqlite3_stmt) -> c_int {
+    unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| {
+        stmt.trace_frame().map_or_else(
+            || inspect(stmt, |native| c_int::from(native.busy())),
+            |frame| c_int::from(frame.event.get() == super::sqlite3::SQLITE_TRACE_STMT),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_parameter_count(stmt: *mut sqlite3_stmt) -> c_int {
     unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| stmt.parameters)
 }
@@ -901,7 +982,25 @@ pub unsafe extern "C" fn sqlite3_expanded_sql(stmt: *mut sqlite3_stmt) -> *mut c
         return expanded_c_string(frame.expanded.as_ref());
     }
     if stmt.trace_only {
-        return ptr::null_mut();
+        let expanded = stmt
+            .sql
+            .as_deref()
+            .zip(stmt.nested_trace_limit)
+            .map(|(sql, length_limit)| {
+                vm::vdbetrace::expand_sql(
+                    sql,
+                    &[],
+                    &vm::vdbetrace::TraceExpander {
+                        names: &core::util::VList::default(),
+                        execution_depth: 2,
+                        length_limit,
+                        trace_size_limit: None,
+                    },
+                )
+            })
+            .transpose()
+            .map(|sql| sql.filter(|sql| !sql.is_empty()));
+        return expanded_c_string(expanded.as_ref());
     }
     let expanded = {
         let state = stmt.db.lock();

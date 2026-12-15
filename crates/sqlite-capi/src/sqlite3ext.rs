@@ -414,8 +414,10 @@ implemented_slots! {
         changes64 => sqlite3_changes64,
         close => sqlite3_close,
         close_v2 => sqlite3_close_v2,
+        db_cacheflush => sqlite3_db_cacheflush,
         db_mutex => sqlite3_db_mutex,
         db_readonly => sqlite3_db_readonly,
+        db_release_memory => sqlite3_db_release_memory,
         errcode => sqlite3_errcode,
         errmsg => sqlite3_errmsg,
         error_offset => sqlite3_error_offset,
@@ -424,15 +426,19 @@ implemented_slots! {
         file_control => sqlite3_file_control,
         get_autocommit => sqlite3_get_autocommit,
         interruptx => sqlite3_interrupt,
+        is_interrupted => sqlite3_is_interrupted,
         last_insert_rowid => sqlite3_last_insert_rowid,
         limit => sqlite3_limit,
         open => sqlite3_open,
         open16 => sqlite3_open16,
         open_v2 => sqlite3_open_v2,
+        set_errmsg => sqlite3_set_errmsg,
         set_last_insert_rowid => sqlite3_set_last_insert_rowid,
+        system_errno => sqlite3_system_errno,
         table_column_metadata => sqlite3_table_column_metadata,
         total_changes => sqlite3_total_changes,
         total_changes64 => sqlite3_total_changes64,
+        txn_state => sqlite3_txn_state,
     }
     exec {
         exec => sqlite3_exec,
@@ -495,6 +501,7 @@ implemented_slots! {
         value_int => sqlite3_value_int,
         value_int64 => sqlite3_value_int64,
         value_nochange => sqlite3_value_nochange,
+        value_numeric_type => sqlite3_value_numeric_type,
         value_pointer => sqlite3_value_pointer,
         value_subtype => sqlite3_value_subtype,
         value_text => sqlite3_value_text,
@@ -603,6 +610,7 @@ implemented_slots! {
         reset => sqlite3_reset,
         sql => sqlite3_sql,
         step => sqlite3_step,
+        stmt_busy => sqlite3_stmt_busy,
         stmt_readonly => sqlite3_stmt_readonly,
         stmt_status => sqlite3_stmt_status,
     }
@@ -1056,6 +1064,156 @@ mod tests {
             assert_eq!(api.data_count.unwrap()(stmt), 0);
             assert_eq!(api.finalize.unwrap()(stmt), SQLITE_OK);
             assert_eq!(freed, 2);
+            assert_eq!(api.close.unwrap()(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn clear_bindings_destructors_can_read_the_serialized_connection() {
+        struct Payload {
+            db: *mut sqlite3,
+            order: *mut Vec<c_int>,
+            slot: c_int,
+        }
+
+        unsafe extern "C" fn destroy(pointer: *mut c_void) {
+            let payload = unsafe { &*pointer.cast::<Payload>() };
+            assert_eq!(unsafe { SQLITE3_APIS.get_autocommit.unwrap()(payload.db) }, 0);
+            unsafe { (*payload.order).push(payload.slot) };
+        }
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || unsafe {
+            let api = &SQLITE3_APIS;
+            let mut db = ptr::null_mut();
+            let mut stmt = ptr::null_mut();
+            let mut order = Vec::new();
+            assert_eq!(
+                api.open_v2.unwrap()(
+                    c":memory:".as_ptr(), &mut db,
+                    crate::sqlite3::SQLITE_OPEN_READWRITE
+                        | crate::sqlite3::SQLITE_OPEN_CREATE
+                        | crate::sqlite3::SQLITE_OPEN_FULLMUTEX,
+                    ptr::null(),
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                api.exec.unwrap()(db, c"BEGIN".as_ptr(), None, ptr::null_mut(), ptr::null_mut()),
+                SQLITE_OK
+            );
+            assert_eq!(
+                api.prepare_v2.unwrap()(
+                    db, c"SELECT ?1, ?2".as_ptr(), -1, &mut stmt, ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            let mut payloads = [Payload { db, order: &mut order, slot: 2 },
+                                Payload { db, order: &mut order, slot: 1 }];
+            for payload in &mut payloads {
+                assert_eq!(
+                    api.bind_pointer.unwrap()(
+                        stmt, payload.slot, ptr::from_mut(payload).cast(), c"payload".as_ptr(),
+                        Some(destroy),
+                    ),
+                    SQLITE_OK
+                );
+            }
+            assert_eq!(api.clear_bindings.unwrap()(stmt), SQLITE_OK);
+            assert_eq!(order, [1, 2]);
+            assert_eq!(api.finalize.unwrap()(stmt), SQLITE_OK);
+            assert_eq!(api.close.unwrap()(db), SQLITE_OK);
+            assert_eq!(order, [1, 2]);
+            send.send(()).unwrap();
+        });
+        receive.recv_timeout(std::time::Duration::from_secs(10)).expect("binding release blocked");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn extension_table_reports_statement_busy_and_applies_numeric_affinity() {
+        unsafe extern "C" fn number_type(
+            ctx: *mut sqlite3_context,
+            _: c_int,
+            argv: *mut *mut sqlite3_value,
+        ) {
+            let api = &SQLITE3_APIS;
+            unsafe {
+                let arg = argv.read();
+                let kind = api.value_numeric_type.unwrap()(arg);
+                assert_eq!(api.value_type.unwrap()(arg), kind);
+                api.result_int.unwrap()(ctx, kind);
+            }
+        }
+
+        let api = &SQLITE3_APIS;
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut stmt = ptr::null_mut();
+            assert_eq!(api.open.unwrap()(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                api.create_function.unwrap()(
+                    db, c"num_type".as_ptr(), 1, SQLITE_UTF8, ptr::null_mut(),
+                    Some(number_type), None, None,
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                api.prepare_v2.unwrap()(
+                    db, c"SELECT num_type('42'), num_type('4.25'), num_type('42x')".as_ptr(),
+                    -1, &mut stmt, ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(api.stmt_busy.unwrap()(stmt), 0);
+            assert_eq!(api.step.unwrap()(stmt), SQLITE_ROW);
+            assert_eq!(api.stmt_busy.unwrap()(stmt), 1);
+            let kinds = [crate::sqlite3::SQLITE_INTEGER, crate::sqlite3::SQLITE_FLOAT,
+                         crate::sqlite3::SQLITE_TEXT];
+            for (column, kind) in kinds.into_iter().enumerate() {
+                assert_eq!(api.column_int.unwrap()(stmt, column as c_int), kind);
+            }
+            assert_eq!(api.step.unwrap()(stmt), SQLITE_DONE);
+            assert_eq!(api.stmt_busy.unwrap()(stmt), 0);
+            assert_eq!(api.finalize.unwrap()(stmt), SQLITE_OK);
+            assert_eq!(api.close.unwrap()(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn extension_table_exposes_live_transaction_interrupt_and_error_state() {
+        use crate::sqlite3::{SQLITE_INTERRUPT, SQLITE_TXN_NONE, SQLITE_TXN_WRITE};
+
+        let api = &SQLITE3_APIS;
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(api.open.unwrap()(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let txn_state = api.txn_state.unwrap();
+            let exec = |sql: &std::ffi::CStr| {
+                api.exec.unwrap()(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+            };
+            assert_eq!(txn_state(db, c"main".as_ptr()), SQLITE_TXN_NONE);
+            assert_eq!(txn_state(db, c"absent".as_ptr()), -1);
+            assert_eq!(exec(c"BEGIN; CREATE TABLE t(x); INSERT INTO t VALUES (1)"), SQLITE_OK);
+            assert_eq!(txn_state(db, ptr::null()), SQLITE_TXN_WRITE);
+            assert_eq!(api.db_cacheflush.unwrap()(db), SQLITE_OK);
+            assert_eq!(exec(c"ROLLBACK"), SQLITE_OK);
+            assert_eq!(txn_state(db, c"main".as_ptr()), SQLITE_TXN_NONE);
+
+            assert_eq!(api.is_interrupted.unwrap()(db), 0);
+            api.interruptx.unwrap()(db);
+            assert_eq!(api.is_interrupted.unwrap()(db), 1);
+            assert_eq!(exec(c"SELECT 1"), SQLITE_OK);
+            assert_eq!(api.is_interrupted.unwrap()(db), 0);
+
+            assert_eq!(
+                api.set_errmsg.unwrap()(db, SQLITE_INTERRUPT, c"an explicit diagnostic".as_ptr()),
+                SQLITE_OK
+            );
+            assert_eq!(api.errcode.unwrap()(db), SQLITE_INTERRUPT);
+            assert_eq!(
+                crate::library::c_bytes(api.errmsg.unwrap()(db)), Some(b"an explicit diagnostic".as_slice())
+            );
             assert_eq!(api.close.unwrap()(db), SQLITE_OK);
         }
     }
