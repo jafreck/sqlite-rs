@@ -21,6 +21,14 @@ use vm::vdbeaux::part_02::StatementExpiration;
 pub(super) struct SessionConnection {
     db: Arc<Handle>,
     filter_error: Mutex<Option<DbError>>,
+    apply_error: Mutex<ApplyError>,
+}
+
+#[derive(Default)]
+enum ApplyError {
+    #[default]
+    Immediate,
+    Deferred(Option<DbError>),
 }
 
 impl SessionConnection {
@@ -31,7 +39,46 @@ impl SessionConnection {
         Ok(Self {
             db: unsafe { Handle::retain(db) },
             filter_error: Mutex::default(),
+            apply_error: Mutex::default(),
         })
+    }
+
+    pub(super) fn with_rebase_savepoint<T>(&self, apply: impl FnOnce() -> DbResult<T>) -> DbResult<T> {
+        const RELEASE: &[u8] = b"RELEASE changeset_apply";
+        let _admission = self.db.admit();
+        if let Err(error) = self.execute(b"SAVEPOINT changeset_apply") {
+            self.set_apply_error(Some(&error));
+            return Err(error);
+        }
+
+        *self.apply_error.lock().expect("changeset apply error") = ApplyError::Deferred(None);
+        let result = apply().and_then(|output| {
+            self.execute(RELEASE)?;
+            Ok(output)
+        });
+        if result.is_err() {
+            for sql in [b"ROLLBACK TO changeset_apply".as_slice(), RELEASE] {
+                if let Err(error) = self.execute(sql) {
+                    log(error.code, error.message_bytes());
+                }
+            }
+        }
+        let ApplyError::Deferred(error) =
+            std::mem::take(&mut *self.apply_error.lock().expect("changeset apply error"))
+        else {
+            unreachable!("rebase apply owns its error publication");
+        };
+        self.set_apply_error(error.as_ref().or_else(|| result.as_ref().err()));
+        result
+    }
+
+    fn execute(&self, sql: &[u8]) -> DbResult<()> {
+        let mut stmt = self.prepare(sql)?;
+        let result = (|| {
+            while stmt.step()?.is_some() {}
+            Ok(())
+        })();
+        session::sqlite3session::part_01::session_finalize_stmt(stmt, result)
     }
 
     pub(super) fn record_filter_error(&self, error: DbError) {
@@ -263,6 +310,13 @@ impl SessionApplyHost for SessionConnection {
     }
 
     fn set_apply_error(&self, error: Option<&DbError>) {
+        {
+            let mut publication = self.apply_error.lock().expect("changeset apply error");
+            if let ApplyError::Deferred(pending) = &mut *publication {
+                *pending = error.cloned();
+                return;
+            }
+        }
         let (code, message) = error.map_or((ResultCode::OK, None), |error| {
             (error.code, Some(error.message_bytes()))
         });

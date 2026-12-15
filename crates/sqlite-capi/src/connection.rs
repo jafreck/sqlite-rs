@@ -166,6 +166,7 @@ struct FileControlSnapshot {
     last_insert_rowid: i64,
     limits: [i32; SQLITE_N_LIMIT],
     statements: *const [FileControlStatement],
+    status: *const [DbResult<(i64, i64)>; core::status::SQLITE_DBSTATUS_MAX as usize + 1],
     previous: *const Self,
 }
 
@@ -336,6 +337,7 @@ impl Handle {
         // state without lending the callback the active runtime or file.
         let statements = crate::statement::snapshot_file_control_statements(self, runtime)?;
         let connection = runtime.connection_mut();
+        let status = std::array::from_fn(|op| db_status(connection, op as c_int, false));
         let databases = connection.databases();
         {
             let mut names = self.schema_names.lock().expect("C schema names");
@@ -363,6 +365,7 @@ impl Handle {
             last_insert_rowid: main::sqlite3_last_insert_rowid(connection),
             limits: connection.limits,
             statements: statements.as_slice(),
+            status: &status,
             previous: FILE_CONTROL_STATE.get(),
         };
         let _restore = RestoreFileControlState(FILE_CONTROL_STATE.replace(&snapshot));
@@ -933,10 +936,16 @@ pub unsafe extern "C" fn sqlite3_db_status64(
     if current.is_null() || highwater.is_null() {
         return misuse("db_status requires both output pointers");
     }
-    if db.in_file_control_callback() {
-        return ResultCode::LOCKED.0;
-    }
-    let result = {
+    let result = if let Some(snapshot) = db.file_control_snapshot() {
+        if reset != 0 {
+            return ResultCode::LOCKED.0;
+        }
+        // The status array lives for the duration of the synchronous xFileControl.
+        unsafe { &*snapshot.status }
+            .get(op as usize)
+            .cloned()
+            .unwrap_or_else(|| Err(DbError::new(ResultCode::ERROR, "invalid connection status ID")))
+    } else {
         let state = db.lock();
         db_status(state.runtime.connection(), op, reset != 0)
     };

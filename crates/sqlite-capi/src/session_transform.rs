@@ -1,6 +1,6 @@
 //! C session changeset operations.
 
-use crate::library::{alloc_string, c_bytes, code, misuse, sqlite3_malloc64, terminated};
+use crate::library::{alloc_string, c_bytes, code, misuse, sqlite3_free, sqlite3_malloc64, terminated};
 use crate::sqlite3::{
     sqlite3, sqlite3_changegroup, sqlite3_changeset_iter, sqlite3_rebaser, sqlite3_value,
     ChangesetConflict, ChangesetFilter, ChangesetInput, ChangesetOutput, ChangesetTableFilter,
@@ -412,6 +412,28 @@ struct ApplyArgs {
 }
 
 fn apply(host: &SessionConnection, input: ApplyInput<'_>, args: ApplyArgs) -> DbResult<()> {
+    apply_with_output(host, input, args, |bytes| {
+        allocate_output(bytes).map(|(size, buffer)| RebaseBuffer { size, buffer })
+    })
+}
+
+struct RebaseBuffer {
+    size: c_int,
+    buffer: *mut c_void,
+}
+
+impl Drop for RebaseBuffer {
+    fn drop(&mut self) {
+        unsafe { sqlite3_free(self.buffer) };
+    }
+}
+
+fn apply_with_output(
+    host: &SessionConnection,
+    input: ApplyInput<'_>,
+    args: ApplyArgs,
+    allocate: impl FnOnce(&[u8]) -> DbResult<RebaseBuffer>,
+) -> DbResult<()> {
     let conflict = args.conflict.ok_or_else(|| invalid("changeset apply requires a conflict callback"))?;
     let mut conflict = |kind: session::sqlite3session::ConflictKind, iter: &ChangesetIterator<'_>| {
         with_callback_iterator(iter, |iter| {
@@ -420,7 +442,7 @@ fn apply(host: &SessionConnection, input: ApplyInput<'_>, args: ApplyArgs) -> Db
     };
     let requested = !args.rebase.is_null() && !args.rebase_size.is_null();
     let flags = ChangesetApplyFlags(args.flags);
-    let outcome = match args.filter {
+    let run = |flags| match args.filter {
         ApplyFilter::Table(callback) => {
             let mut filter = |table: &[u8]| {
                 if host.filter_failed() {
@@ -462,12 +484,24 @@ fn apply(host: &SessionConnection, input: ApplyInput<'_>, args: ApplyArgs) -> Db
                 ),
             }
         }
+    };
+    let prepare = |outcome| match outcome {
+        RebaseOutcome::Written(bytes) => allocate(&bytes).map(Some),
+        RebaseOutcome::Untouched => Ok(None),
+    };
+    let output = if requested && !flags.contains(ChangesetApplyFlags::NOSAVEPOINT) {
+        // Own the outer apply savepoint so the transferable buffer can be
+        // allocated before commit, without changing the native row apply.
+        host.with_rebase_savepoint(|| {
+            run(ChangesetApplyFlags(flags.0 | ChangesetApplyFlags::NOSAVEPOINT.0)).and_then(prepare)
+        })
+    } else {
+        run(flags).and_then(prepare)
     }?;
-    if let RebaseOutcome::Written(bytes) = outcome {
-        let (size, buffer) = allocate_output(&bytes)?;
+    if let Some(mut output) = output {
         unsafe {
-            args.rebase.write(buffer);
-            args.rebase_size.write(size);
+            args.rebase.write(std::mem::replace(&mut output.buffer, ptr::null_mut()));
+            args.rebase_size.write(output.size);
         }
     }
     Ok(())
@@ -920,7 +954,6 @@ pub unsafe extern "C" fn sqlite3rebaser_delete(handle: *mut sqlite3_rebaser) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::sqlite3_free;
     use crate::sqlite3 as abi;
 
     // An insertion and its inverse for a one-column integer primary key.
@@ -1007,6 +1040,56 @@ mod tests {
         }
     }
     const DELETE: &[u8] = b"T\x01\x01t\0\x09\0\x01\0\0\0\0\0\0\0\x2a";
+
+    #[test]
+    fn rebase_allocation_failure_rolls_back_changeset_apply() {
+        unsafe extern "C" fn omit(_: *mut c_void, kind: c_int, _: *mut sqlite3_changeset_iter) -> c_int {
+            assert_eq!(kind, abi::SQLITE_CHANGESET_CONFLICT);
+            abi::SQLITE_CHANGESET_OMIT
+        }
+
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(abi::sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let exec = |sql: &std::ffi::CStr| {
+                abi::sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+            };
+            assert_eq!(exec(c"CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(42)"), SQLITE_OK);
+
+            // Insert 41, then conflict on the existing 42, generating rebase bytes.
+            let (header, record) = INSERT.split_at(5);
+            let mut changeset = header.to_vec();
+            changeset.extend(record);
+            *changeset.last_mut().unwrap() = 41;
+            changeset.extend(record);
+            let (mut size, mut output) = (-1, ptr::null_mut());
+            let host = SessionConnection::new(db).unwrap();
+            let error = apply_with_output(
+                &host,
+                ApplyInput::Bytes(&changeset),
+                ApplyArgs {
+                    filter: ApplyFilter::Table(None),
+                    conflict: Some(omit),
+                    arg: ptr::null_mut(),
+                    rebase: &mut output,
+                    rebase_size: &mut size,
+                    flags: 0,
+                },
+                |bytes| {
+                    assert!(!bytes.is_empty());
+                    Err(DbError::new(ResultCode::NOMEM, "cannot allocate changeset output"))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ResultCode::NOMEM);
+            assert_eq!(abi::sqlite3_errcode(db), abi::SQLITE_NOMEM);
+            assert_eq!((size, output), (-1, ptr::null_mut()));
+            assert_eq!(abi::sqlite3_get_autocommit(db), 1);
+            assert_eq!(exec(c"INSERT INTO t VALUES(41)"), SQLITE_OK);
+            drop(host);
+            assert_eq!(abi::sqlite3_close(db), SQLITE_OK);
+        }
+    }
 
     #[test]
     fn exported_changeset_transforms_return_sqlite_allocations() {

@@ -15,7 +15,7 @@ use core::sqliteint::{
     DbError, DbResult, Encoding, FuncDestructor, ResultCode, StatementId, StepOutcome,
     SQLITE_UTF16NATIVE,
 };
-use core::vdbemem::{ByteLength, ByteSource};
+use core::vdbemem::{ByteLength, ByteSource, Mem};
 use engine::main::part_01::sqlite3_set_errmsg;
 use engine::ConnectionRuntime;
 use std::cell::{Cell, RefCell};
@@ -40,6 +40,7 @@ pub(super) struct HandleStmt {
     readonly: AtomicBool,
     explain: AtomicI32,
     strings: Mutex<StatementStrings>,
+    file_control_row: Mutex<Vec<Mem<'static>>>,
     trace_only: bool,
     nested_trace_limit: Option<u32>,
 }
@@ -71,6 +72,7 @@ impl OwnedStmt {
             readonly: AtomicBool::new(statement.readonly()),
             explain: AtomicI32::new(statement.is_explain()),
             strings: Mutex::default(),
+            file_control_row: Mutex::default(),
             trace_only: false,
             nested_trace_limit: None,
         });
@@ -233,6 +235,7 @@ pub(super) fn with_traced_statement(
         readonly: AtomicBool::new(false),
         explain: AtomicI32::new(0),
         strings: Mutex::default(),
+        file_control_row: Mutex::default(),
         trace_only: true,
         nested_trace_limit: length_limit.filter(|_| sql.is_some_and(|sql| sql.starts_with(b"-- "))),
     };
@@ -384,11 +387,25 @@ pub(super) fn snapshot_file_control_statements(
         if let Ok(native) = runtime.statement(stmt.id) {
             let columns = native.column_count() as c_int;
             strings.cache_columns(native, columns)?;
-            // A yielded row has the statement's width. Borrow its first cell
-            // to check for a row without converting values or mutating the VM.
+            let data_count = if native.borrow_column_value(0).is_ok() {
+                let mut cached = stmt.file_control_row.lock().expect("C yielded row");
+                if cached.is_empty() {
+                    let mut row = Vec::new();
+                    row.try_reserve_exact(columns as usize)?;
+                    for index in 0..columns as usize {
+                        let mut cell = Mem::default();
+                        cell.copy_from(&native.borrow_column_value(index)?.copy_cell()?)?;
+                        row.push(cell);
+                    }
+                    *cached = row;
+                }
+                columns
+            } else {
+                0
+            };
             snapshot.push(FileControlStatement {
                 id: stmt.id,
-                data_count: if native.borrow_column_value(0).is_ok() { columns } else { 0 },
+                data_count,
                 busy: native.busy(),
                 expanded: native.expanded_sql(0, length_limit),
             });
@@ -398,6 +415,26 @@ pub(super) fn snapshot_file_control_statements(
 }
 
 impl HandleStmt {
+    fn clear_file_control_row(&self) {
+        self.file_control_row.lock().expect("C yielded row").clear();
+    }
+
+    fn with_file_control_cell<T>(
+        &self,
+        column: c_int,
+        read: impl FnOnce(&mut Mem<'static>) -> DbResult<T>,
+    ) -> Option<T> {
+        let count = self.db.with_file_control_statement(self.id, |stmt| stmt.data_count)?;
+        if !(0..count).contains(&column) {
+            return None;
+        }
+        // Keep converted buffers alive until step/reset, not just until xFileControl returns.
+        let mut row = self.file_control_row.lock().expect("C yielded row");
+        read(&mut row[column as usize])
+            .inspect_err(|error| log(error.code, error.message_bytes()))
+            .ok()
+    }
+
     pub(super) fn with_trace<T>(&self, run: impl FnOnce(&mut ConnectionRuntime) -> T) -> T {
         let mut state = self.db.lock();
         struct Restore(*const TraceFrame);
@@ -468,6 +505,7 @@ impl HandleStmt {
 
     pub(super) fn step(&self) -> DbResult<StepOutcome> {
         let _admission = self.db.admit();
+        self.clear_file_control_row();
         let result = self.with_trace(|runtime| {
             let previous = import_temp_directory();
             let result = runtime.step_before_wal(self.id);
@@ -745,6 +783,7 @@ pub unsafe extern "C" fn sqlite3_stmt_explain(stmt: *mut sqlite3_stmt, mode: c_i
         let include_triggers = host.trigger_eqp();
         native.explain(host, mode, include_triggers)?;
         if native.is_explain() != old_mode {
+            stmt.clear_file_control_row();
             stmt.explain.store(native.is_explain(), Ordering::Relaxed);
             stmt.columns
                 .store(native.column_count() as c_int, Ordering::Relaxed);
@@ -776,7 +815,10 @@ pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
         if stmt.trace_only {
             return misuse("cannot reset a nested trace handle");
         }
-        code(stmt.with_trace(|runtime| runtime.reset(stmt.id)))
+        code(stmt.with_trace(|runtime| {
+            stmt.clear_file_control_row();
+            runtime.reset(stmt.id)
+        }))
     })
 }
 
@@ -1216,9 +1258,18 @@ unsafe fn with_stmt<T>(
 }
 
 macro_rules! column_result {
-    ($api:ident, $native:ident, $ret:ty, $default:expr, $to_c:expr $(, $arg:expr)?) => {
+    ($api:ident, $native:ident, $reader:expr, $ret:ty, $default:expr, $to_c:expr $(, $arg:expr)?) => {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $api(stmt: *mut sqlite3_stmt, column: c_int) -> $ret {
+            if let Some(handle) = unsafe { HandleStmt::get(stmt) } {
+                if handle.db.in_file_control_callback() {
+                    return handle
+                        .with_file_control_cell(column, |cell| {
+                            ($reader)(cell $(, $arg)?).map($to_c)
+                        })
+                        .unwrap_or($default);
+                }
+            }
             unsafe {
                 with_stmt(stmt, $default, |runtime, id| {
                     runtime.with_statement(id, |statement, host| {
@@ -1233,6 +1284,7 @@ macro_rules! column_result {
 column_result!(
     sqlite3_column_double,
     column_double,
+    vm::vdbeapi::value_double,
     c_double,
     0.0,
     std::convert::identity
@@ -1240,6 +1292,7 @@ column_result!(
 column_result!(
     sqlite3_column_int,
     column_int,
+    |cell: &mut Mem<'static>| Ok(vm::vdbeapi::value_int(cell)),
     c_int,
     0,
     std::convert::identity
@@ -1247,6 +1300,7 @@ column_result!(
 column_result!(
     sqlite3_column_int64,
     column_int64,
+    |cell: &mut Mem<'static>| Ok(vm::vdbeapi::value_int64(cell)),
     i64,
     0,
     std::convert::identity
@@ -1254,6 +1308,7 @@ column_result!(
 column_result!(
     sqlite3_column_type,
     column_type,
+    |cell: &mut Mem<'static>| vm::vdbeapi::value_type(cell),
     c_int,
     SQLITE_NULL,
     |kind| kind as c_int
@@ -1261,6 +1316,7 @@ column_result!(
 column_result!(
     sqlite3_column_bytes,
     column_bytes,
+    vm::vdbeapi::value_bytes,
     c_int,
     0,
     |n| n as c_int,
@@ -1269,6 +1325,7 @@ column_result!(
 column_result!(
     sqlite3_column_bytes16,
     column_bytes,
+    vm::vdbeapi::value_bytes,
     c_int,
     0,
     |n| n as c_int,
@@ -1277,6 +1334,7 @@ column_result!(
 column_result!(
     sqlite3_column_blob,
     column_blob,
+    vm::vdbeapi::value_blob,
     *const c_void,
     ptr::null(),
     |data: Option<&[u8]>| data
@@ -1286,6 +1344,7 @@ column_result!(
 column_result!(
     sqlite3_column_text,
     column_terminated_text,
+    Mem::terminated_text,
     *const c_uchar,
     ptr::null(),
     |data: Option<&[u8]>| data.map_or(ptr::null(), <[u8]>::as_ptr),
@@ -1294,6 +1353,7 @@ column_result!(
 column_result!(
     sqlite3_column_text16,
     column_terminated_text,
+    Mem::terminated_text,
     *const c_void,
     ptr::null(),
     |data: Option<&[u8]>| data.map_or(ptr::null(), |bytes| bytes.as_ptr().cast()),
@@ -1305,16 +1365,24 @@ pub unsafe extern "C" fn sqlite3_column_value(
     stmt: *mut sqlite3_stmt,
     column: c_int,
 ) -> *mut sqlite3_value {
-    let value: *mut sqlite3_value = unsafe {
-        with_stmt(stmt, ptr::null_mut(), |runtime, id| {
-            runtime
-                .with_statement(id, |statement, host| {
-                    statement
-                        .column_value(host, column)
-                        .map(|value| ptr::from_mut(value).cast())
-                })
-                .ok()
-        })
+    let reentrant = unsafe { HandleStmt::get(stmt) }
+        .filter(|handle| handle.db.in_file_control_callback());
+    let value: *mut sqlite3_value = if let Some(handle) = reentrant {
+        handle
+            .with_file_control_cell(column, |cell| Ok(ptr::from_mut(cell).cast()))
+            .unwrap_or(ptr::null_mut())
+    } else {
+        unsafe {
+            with_stmt(stmt, ptr::null_mut(), |runtime, id| {
+                runtime
+                    .with_statement(id, |statement, host| {
+                        statement
+                            .column_value(host, column)
+                            .map(|value| ptr::from_mut(value).cast())
+                    })
+                    .ok()
+            })
+        }
     };
     if value.is_null() {
         NULL_COLUMN.with(|value| value.as_ptr().cast())
