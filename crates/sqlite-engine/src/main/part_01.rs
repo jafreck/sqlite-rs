@@ -2707,6 +2707,77 @@ mod tests {
     }
 
     #[test]
+    fn live_pragma_case_sensitive_like_updates_builtin_plans_while_busy() {
+        use core::sqliteint::StepOutcome;
+
+        if !isolated("live_pragma_case_sensitive_like_updates_builtin_plans_while_busy") {
+            return;
+        }
+        let open = || {
+            let mut db = ConnectionRuntime::open(Some(b":memory:"))
+                .connection
+                .unwrap();
+            db.exec(
+                Some(b"CREATE TABLE t(s TEXT); CREATE INDEX t_bin ON t(s);
+                       INSERT INTO t VALUES ('abc'), ('Abc')"),
+                None,
+            )
+            .unwrap();
+            db
+        };
+        let rows = |db: &mut ConnectionRuntime, sql: &[u8]| {
+            let mut rows = Vec::new();
+            db.exec(
+                Some(sql),
+                Some(&mut |_, _, row| {
+                    rows.push(row.unwrap()[0].clone().unwrap());
+                    false
+                }),
+            )
+            .unwrap();
+            rows
+        };
+        let mut db = open();
+        let mut peer = open();
+        let indexed: [&[u8]; 2] = [
+            b"SELECT s FROM t INDEXED BY t_bin WHERE s LIKE 'a%' ORDER BY s",
+            b"SELECT s FROM t INDEXED BY t_bin WHERE s LIKE 'a%' ESCAPE '!' ORDER BY s",
+        ];
+        assert_eq!(rows(&mut db, indexed[0]), [b"Abc", b"abc"]);
+
+        let paused = db
+            .prepare_v2(Some(b"SELECT 1 UNION ALL SELECT 2"), -1)
+            .unwrap()
+            .statement
+            .unwrap();
+        assert_eq!(db.step(paused).unwrap(), StepOutcome::Row);
+        let setting = db
+            .prepare_v2(Some(b"PRAGMA case_sensitive_like=ON"), -1)
+            .unwrap()
+            .statement
+            .unwrap();
+
+        for connection in [&mut db, &mut peer] {
+            for query in indexed {
+                assert_eq!(rows(connection, query), [b"abc"]);
+            }
+            assert_eq!(
+                rows(connection, b"SELECT 'A' LIKE 'a' AND 'A%' LIKE 'a!%' ESCAPE '!'"),
+                [b"1".as_slice()]
+            );
+        }
+        db.with_statement(paused, |stmt, _| {
+            assert!(!stmt.expired());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.step(paused).unwrap(), StepOutcome::Row);
+        assert_eq!(db.step(setting).unwrap(), StepOutcome::Done);
+        db.finalize(paused).unwrap();
+        db.finalize(setting).unwrap();
+    }
+
+    #[test]
     fn live_pragma_temp_store_directory_publishes_only_valid_paths() {
         if !isolated("live_pragma_temp_store_directory_publishes_only_valid_paths") {
             return;

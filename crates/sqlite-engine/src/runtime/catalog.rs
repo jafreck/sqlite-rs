@@ -36,12 +36,39 @@ use std::ops::{ControlFlow, Range};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use storage::btmutex::{BtreeGuard, BtreeLocks};
 use storage::btree::{mutation, transaction, Btree, TransactionRequest, TransactionState};
 use storage::pager::{ClosePolicy, LockingMode};
 use vfs::os::{os_access, Access, FileControl};
 use vm::vdbeaux::part_02::StatementExpiration;
+
+struct FlaggedBuiltinLike {
+    definition: FuncDef,
+    id: FunctionId,
+}
+
+// A busy LIKE registration can set CASE on the shared built-ins without
+// replacing their callbacks. Publish stable variants of the immutable entries.
+static BUILTIN_LIKE_WITH_CASE: [OnceLock<FlaggedBuiltinLike>; 2] =
+    [OnceLock::new(), OnceLock::new()];
+
+fn builtin_like_case_slot(def: &FuncDef) -> Option<&'static OnceLock<FlaggedBuiltinLike>> {
+    if def.flags & SQLITE_FUNC_BUILTIN == 0 || def.name.as_ref() != b"like" {
+        return None;
+    }
+    match def.arity {
+        2 => Some(&BUILTIN_LIKE_WITH_CASE[0]),
+        3 => Some(&BUILTIN_LIKE_WITH_CASE[1]),
+        _ => None,
+    }
+}
+
+fn effective_function(def: &FuncDef) -> &FuncDef {
+    builtin_like_case_slot(def)
+        .and_then(OnceLock::get)
+        .map_or(def, |flagged| &flagged.definition)
+}
 
 #[derive(Default)]
 pub(super) struct Catalog {
@@ -918,9 +945,16 @@ impl CompileHost for ConnectionRuntime {
         encoding: Encoding,
         prefer: bool,
     ) -> FunctionResolution<'_> {
-        self.db
+        match self
+            .db
             .functions
-            .find_function(super::super::builtins(), name, arity, encoding, prefer)
+            .find_function(builtins(), name, arity, encoding, prefer)
+        {
+            FunctionResolution::Callable(def) => {
+                FunctionResolution::Callable(effective_function(def))
+            }
+            other => other,
+        }
     }
 
     fn attachment_function(&self, attach: bool) -> DbResult<Arc<FuncDef>> {
@@ -928,7 +962,10 @@ impl CompileHost for ConnectionRuntime {
     }
 
     fn function_id(&self, function: &FuncDef) -> DbResult<FunctionId> {
-        self.db.functions.function_id(super::super::builtins(), function)
+        match builtin_like_case_slot(function).and_then(OnceLock::get) {
+            Some(flagged) if std::ptr::eq(function, &flagged.definition) => Ok(flagged.id),
+            _ => self.db.functions.function_id(builtins(), function),
+        }
     }
 
     fn collations(&mut self) -> &mut dyn CollationHost {
@@ -1384,9 +1421,24 @@ impl CompileHost for ConnectionRuntime {
                 .callable()
                 .filter(|def| def.arity == arity && def.encoding == Encoding::Utf8);
             if let Some(existing) = existing {
-                // This replacement would return BUSY. Update local flags without touching the
-                // callback or expiring statements, then process the next arity.
-                if existing.flags & SQLITE_FUNC_BUILTIN == 0 {
+                // This replacement would return BUSY, but the selected entry's
+                // flags still change without touching the callback or expiring statements.
+                if let Some(slot) = builtin_like_case_slot(existing) {
+                    if case_sensitive && slot.get().is_none() {
+                        let id = registry.function_id(builtins, existing)?;
+                        slot.get_or_init(|| FlaggedBuiltinLike {
+                            definition: FuncDef {
+                                name: existing.name.clone(),
+                                arity: existing.arity,
+                                encoding: existing.encoding,
+                                flags: (existing.flags | flags) & !SQLITE_FUNC_UNSAFE,
+                                implementation: existing.implementation.clone(),
+                                destructor: existing.destructor.clone(),
+                            },
+                            id,
+                        });
+                    }
+                } else {
                     let entry = registry.find_or_create_exact(b"like", arity, Encoding::Utf8)?;
                     entry.flags = (entry.flags | flags) & !SQLITE_FUNC_UNSAFE;
                 }
@@ -1424,8 +1476,8 @@ impl CompileHost for ConnectionRuntime {
         &self,
         visit: &mut dyn FnMut(&FuncDef, bool) -> DbResult<()>,
     ) -> DbResult<()> {
-        for definition in crate::main::part_01::builtins().definitions() {
-            visit(definition, true)?;
+        for definition in builtins().definitions() {
+            visit(effective_function(definition), true)?;
         }
         for definition in self.db.functions.functions_in_hash_order() {
             visit(definition, false)?;
