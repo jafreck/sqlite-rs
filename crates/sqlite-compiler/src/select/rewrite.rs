@@ -53,6 +53,12 @@ pub(crate) trait SelectRewriteAst {
         compile: &mut Context<'_, '_, '_>,
         select: &Select,
     ) -> DbResult<Select>;
+
+    fn duplicate_pushed_predicate(
+        &mut self,
+        compile: &mut Context<'_, '_, '_>,
+        predicate: &Expr,
+    ) -> DbResult<Expr>;
 }
 
 fn internal(message: &'static str) -> DbError {
@@ -844,7 +850,7 @@ fn result_collation_is_binary(compile: &mut Context<'_, '_, '_>, expr: &Expr) ->
 
 pub(crate) fn push_down_where_terms(
     compile: &mut Context<'_, '_, '_>,
-    services: &mut (impl SubqueryServices + SelectOutputCatalog),
+    services: &mut (impl SelectRewriteAst + SubqueryServices + SelectOutputCatalog),
     parent: &mut Select,
     index: usize,
 ) -> DbResult<usize> {
@@ -877,7 +883,7 @@ pub(crate) fn push_down_where_terms(
 
 fn push_down_terms(
     compile: &mut Context<'_, '_, '_>,
-    services: &mut (impl SubqueryServices + SelectOutputCatalog),
+    services: &mut (impl SelectRewriteAst + SubqueryServices + SelectOutputCatalog),
     subquery: &mut Select,
     mut predicate: &mut Expr,
     sources: &SrcList,
@@ -969,13 +975,13 @@ fn push_down_terms(
 
 fn push_down_arm(
     compile: &mut Context<'_, '_, '_>,
-    services: &mut impl SubqueryServices,
+    services: &mut (impl SelectRewriteAst + SubqueryServices),
     arm: &mut Select,
     predicate: &mut Expr,
     cursor: CursorId,
     collations: Option<&ExprList>,
 ) -> DbResult<bool> {
-    let mut copy = services.duplicate_expr(predicate)?;
+    let mut copy = services.duplicate_pushed_predicate(compile, predicate)?;
     unset_join_expr(&mut copy, None, true);
     let mut duplicate = |expr: &Expr| services.duplicate_expr(expr);
     let mut substitution = SubstContext::new(
@@ -2035,6 +2041,14 @@ mod tests {
         ) -> DbResult<Select> {
             use crate::expr::ast_affinity::AstCopy;
             AstCopy::new(&mut |_| unreachable!(), &mut || unreachable!()).select_dup(select, false)
+        }
+
+        fn duplicate_pushed_predicate(
+            &mut self,
+            _: &mut Context<'_, '_, '_>,
+            predicate: &Expr,
+        ) -> DbResult<Expr> {
+            ExprEmitServices::duplicate_expr(self, predicate)
         }
     }
 

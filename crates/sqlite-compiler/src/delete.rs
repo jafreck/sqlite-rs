@@ -2116,6 +2116,14 @@ pub(crate) mod tests {
         ) -> DbResult<Select> {
             self.with_ast_copy(|copy| copy.select_dup(select, false))
         }
+
+        fn duplicate_pushed_predicate(
+            &mut self,
+            _: &mut Context<'_, '_, '_>,
+            predicate: &Expr,
+        ) -> DbResult<Expr> {
+            self.with_ast_copy(|copy| copy.expr_dup(predicate, false))
+        }
     }
     impl crate::expr::analysis_subqueries::SubqueryServices for Services {
         fn select(

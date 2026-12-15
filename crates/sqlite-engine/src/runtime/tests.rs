@@ -16,6 +16,81 @@ fn memory() -> ConnectionRuntime {
 }
 
 #[test]
+fn update_from_row_value_keeps_correlated_aggregate_at_the_outer_level() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE src(x,y); CREATE TABLE dst(a,b);
+               INSERT INTO src VALUES (1000,2000); INSERT INTO dst VALUES (NULL,NULL);
+               UPDATE dst SET (a,b) =
+                 (SELECT max(src.x) OVER (PARTITION BY sum((SELECT src.y))), 2)
+               FROM src;",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"SELECT a,b FROM dst"),
+        Some(&mut |_, _, row| {
+            let row = row.unwrap();
+            rows.push((row[0].clone(), row[1].clone()));
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [(Some(b"1000".to_vec()), Some(b"2".to_vec()))]);
+}
+
+#[test]
+fn compound_pushdown_counts_copied_cte_references_for_materialization() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE l(w,x,y,z); CREATE TABLE r(w,x,y,z);
+               CREATE INDEX lx ON l(w,x,y); CREATE INDEX rx ON r(w,x,y);
+               CREATE VIEW both AS SELECT * FROM l UNION ALL SELECT * FROM r;",
+        ),
+        None,
+    )
+    .unwrap();
+    for (sql, expected) in [
+        (
+            b"EXPLAIN QUERY PLAN WITH k(n) AS (VALUES(77),(88),(99))
+              SELECT max(z) FROM both WHERE w=123 AND x IN k AND y BETWEEN 44 AND 55"
+                .as_slice(),
+            b"MATERIALIZE k".as_slice(),
+        ),
+        (
+            b"EXPLAIN QUERY PLAN WITH k(n) AS NOT MATERIALIZED (VALUES(77),(88),(99))
+              SELECT max(z) FROM both WHERE w=123 AND x IN k AND y BETWEEN 44 AND 55",
+            b"CO-ROUTINE k",
+        ),
+    ] {
+        let mut details = Vec::new();
+        db.exec(
+            Some(sql),
+            Some(&mut |_, _, row| {
+                details.push(row.unwrap()[3].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+        assert!(
+            details.iter().any(|detail| detail == expected),
+            "{details:?}"
+        );
+        assert_eq!(
+            details
+                .iter()
+                .filter(|detail| detail.starts_with(b"REUSE LIST SUBQUERY"))
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
 fn json_virtual_tables_filter_correlated_arguments_and_preserve_outer_rows() {
     let mut db = memory();
     db.exec(

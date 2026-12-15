@@ -101,6 +101,24 @@ impl CompilerActions {
     ) -> DbResult<T> {
         copy(&mut AstCopy::new(retain, &mut || self.next_expression_id()))
     }
+
+    fn copy_query_references<T>(
+        &mut self,
+        ctx: &mut Context<'_, '_, '_>,
+        copy: impl FnOnce(&mut AstCopy<'_>) -> DbResult<T>,
+    ) -> DbResult<T> {
+        self.ast_copy(
+            &mut |id| {
+                let usage = ctx.cte_use_mut(id)?;
+                usage.uses = usage
+                    .uses
+                    .checked_add(1)
+                    .ok_or_else(|| DbError::new(ResultCode::TOOBIG, "too many CTE references"))?;
+                Ok(())
+            },
+            copy,
+        )
+    }
 }
 
 impl RenameProvenance for CompilerActions {
@@ -541,23 +559,15 @@ impl rewrite::SelectRewriteAst for CompilerActions {
         ctx: &mut Context<'_, '_, '_>,
         select: &Select,
     ) -> DbResult<Select> {
-        let mut references = Vec::new();
-        let result = self.ast_copy(
-            &mut |id| {
-                references.try_reserve(1)?;
-                references.push(id);
-                Ok(())
-            },
-            |copy| copy.select_dup(select, false),
-        )?;
-        for id in references {
-            let usage = ctx.cte_use_mut(id)?;
-            usage.uses = usage
-                .uses
-                .checked_add(1)
-                .ok_or_else(|| DbError::new(ResultCode::TOOBIG, "too many CTE references"))?;
-        }
-        Ok(result)
+        self.copy_query_references(ctx, |copy| copy.select_dup(select, false))
+    }
+
+    fn duplicate_pushed_predicate(
+        &mut self,
+        ctx: &mut Context<'_, '_, '_>,
+        predicate: &Expr,
+    ) -> DbResult<Expr> {
+        self.copy_query_references(ctx, |copy| copy.expr_dup(predicate, false))
     }
 }
 

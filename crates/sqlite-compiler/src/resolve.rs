@@ -2627,11 +2627,6 @@ impl<S: ResolverServices> Resolver<'_, '_, S> {
     ) -> DbResult<()> {
         let scope = Scope::Local(frame);
         self.resolve_list(compile, scope, &mut select.result)?;
-        if select.flags.contains(SelectFlags::UPDATE_FROM) {
-            bind_vector_assignments(compile, &mut select.result, |expr| {
-                self.services.duplicate_expr(expr)
-            })?;
-        }
         self.flags(scope).remove(NameFlags::ALLOW_WIN);
         let seen = *self.flags(scope);
         if !select.group_by.0.is_empty() || seen.contains(NameFlags::HAS_AGG) {
@@ -2641,6 +2636,11 @@ impl<S: ResolverServices> Resolver<'_, '_, S> {
                 .insert(SelectFlags::AGGREGATE.union(SelectFlags(aggregate)));
         } else {
             self.flags(scope).remove(NameFlags::ALLOW_AGG);
+            if select.flags.contains(SelectFlags::UPDATE_FROM) {
+                bind_vector_assignments(compile, &mut select.result, |expr| {
+                    self.services.duplicate_expr(expr)
+                })?;
+            }
         }
         self.local[frame].aliases = Some(mem::take(&mut select.result));
         self.flags(scope).insert(NameFlags::U_ELIST);

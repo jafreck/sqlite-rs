@@ -31,7 +31,10 @@ use crate::auth::record_error;
 use crate::build::tables::affinity_type;
 use crate::expr::{
     analysis_subqueries::expr_is_integer,
-    ast_affinity::{check_function_arg_limit, key_collation, with_expr_collation, FUNCTION_ARG_LIMIT},
+    ast_affinity::{
+        bind_vector_assignments, check_function_arg_limit, key_collation, with_expr_collation,
+        FUNCTION_ARG_LIMIT,
+    },
     emit::{ExprEmitServices, ExprEmitter},
     matching_aggregates::{get_temp_range, get_temp_reg, release_temp_range, release_temp_reg},
 };
@@ -1996,6 +1999,15 @@ pub(crate) fn select_inner_loop(
     loop_: SelectLoop<'_>,
 ) -> DbResult<()> {
     use SelectDestKind::*;
+    if select
+        .flags
+        .contains(SelectFlags::UPDATE_FROM.union(SelectFlags::AGGREGATE))
+    {
+        // Keep the RHS in the tree until aggregate analysis can see correlated calls.
+        bind_vector_assignments(compile, &mut select.result, |expr| {
+            services.duplicate_expr(expr)
+        })?;
+    }
     let SelectLoop {
         source,
         sort,
