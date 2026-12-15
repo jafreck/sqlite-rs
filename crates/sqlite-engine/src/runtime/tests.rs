@@ -870,7 +870,14 @@ fn vacuum_into_writes_an_independent_attached_database_image() {
     db.exec(
         Some(
             b"CREATE TABLE t(k); INSERT INTO t VALUES(1);\
-              ATTACH ':memory:' AS aux; CREATE TABLE aux.t(k); INSERT INTO aux.t VALUES(42);",
+              ATTACH ':memory:' AS aux;\
+              CREATE TABLE aux.t(k);\
+              CREATE INDEX aux.t_k ON t(k);\
+              CREATE VIEW aux.visible AS SELECT k FROM t INDEXED BY t_k WHERE k=42;\
+              CREATE TABLE aux.history(k);\
+              CREATE TRIGGER aux.record_insert AFTER INSERT ON t \
+                BEGIN INSERT INTO history VALUES(new.k); END;\
+              INSERT INTO aux.t VALUES(42);",
         ),
         None,
     )
@@ -911,7 +918,7 @@ fn vacuum_into_writes_an_independent_attached_database_image() {
     assert_eq!(opened.code, ResultCode::OK);
     let mut output = opened.connection.unwrap();
     let stmt = output
-        .prepare_v2(Some(b"SELECT k FROM t"), -1)
+        .prepare_v2(Some(b"SELECT k FROM visible"), -1)
         .unwrap()
         .statement
         .unwrap();
@@ -919,6 +926,17 @@ fn vacuum_into_writes_an_independent_attached_database_image() {
     assert_eq!(output.with_statement(stmt, |s, h| s.column_int64(h, 0)).unwrap(), 42);
     assert_eq!(output.step(stmt).unwrap(), StepOutcome::Done);
     output.finalize(stmt).unwrap();
+    let mut history = Vec::new();
+    output
+        .exec(
+            Some(b"INSERT INTO t VALUES(71); SELECT k FROM history ORDER BY k;"),
+            Some(&mut |_, _, row| {
+                history.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(history, [b"42".to_vec(), b"71".to_vec()]);
     assert_eq!(output.close(), ResultCode::OK);
 }
 

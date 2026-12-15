@@ -3459,14 +3459,8 @@ impl StdShmState {
                 .map_err(|error| coord_error(ResultCode::CANTOPEN, "open WAL index", path, &error))
         };
         let gate = if force_read_only {
-            match inode.gate("shm-gate", false, IOERR_SHMOPEN)? {
-                Some(gate) => Some(gate),
-                None => {
-                    // Do not create coordination files for a nonexistent read-only index.
-                    open_read_only()?;
-                    acquire("shm-gate")?
-                }
-            }
+            // Only writable attachments initialize the index and its sidecars.
+            inode.gate("shm-gate", false, IOERR_SHMOPEN)?
         } else {
             acquire("shm-gate")?
         };
@@ -4923,9 +4917,7 @@ mod tests {
         let inode = StdInode::get(&path, &File::open(&path).unwrap()).unwrap();
         let lifetime = inode.coordination_path("shm-live");
         let gate = inode.coordination_path("shm-gate");
-        assert!(!lifetime.exists());
-        fs::remove_file(gate.join("gate")).unwrap();
-        fs::remove_dir(&gate).unwrap();
+        assert!(!gate.exists() && !lifetime.exists());
         unix_set_system_call(Some("unlink"), Some(UnixSyscall::Unlink(deny_unlink))).unwrap();
         reader.shm_unmap(true).unwrap();
         assert_eq!(UNLINKS.load(Ordering::Relaxed), 1);
@@ -4940,6 +4932,15 @@ mod tests {
         );
         reader.shm_unmap(true).unwrap();
         assert_eq!(UNLINKS.load(Ordering::Relaxed), 1);
+
+        unix_set_system_call(Some("unlink"), None).unwrap();
+        assert_eq!(
+            reader.shm_map(0, 32_768, false).err().unwrap().code,
+            READONLY_CANTINIT
+        );
+        reader.shm_unmap(true).unwrap();
+        assert!(!shm.exists());
+        assert!(!gate.exists() && !lifetime.exists());
     }
 
     #[test]
