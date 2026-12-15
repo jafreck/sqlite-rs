@@ -338,6 +338,19 @@ impl BtCursor {
         })
     }
 
+    /// Read the on-page record prefix together with the total payload size.
+    /// The callback must not reenter storage or invoke application code.
+    pub fn with_record_prefix<T>(
+        &mut self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        read: impl FnOnce(u32, &[u8]) -> DbResult<T>,
+    ) -> DbResult<T> {
+        self.with_positioned_state(tree, guard, |shared, data| {
+            with_payload_prefix(shared, data, read)?
+        })
+    }
+
     /// Copy an in-bounds range of the current row's payload, without restoring
     /// a moved cursor or lending a view of a pinned page to the caller.
     pub fn read_payload(
@@ -1316,13 +1329,24 @@ pub fn with_local_payload<T>(
     cursor: &mut CursorData,
     read: impl FnOnce(&[u8]) -> T,
 ) -> DbResult<T> {
+    with_payload_prefix(shared, cursor, |_, bytes| read(bytes))
+}
+
+fn with_payload_prefix<T>(
+    shared: &BtSharedState,
+    cursor: &mut CursorData,
+    read: impl FnOnce(u32, &[u8]) -> T,
+) -> DbResult<T> {
     let usable = shared.geometry.usable_size() as usize;
     let info = get_cell_info(shared, cursor)?;
     let range = info.local_payload_range()?;
     with_page_bytes(shared, &current(cursor)?.page.page, |bytes| {
         let bytes = usable_page(bytes, usable)?;
         let start = range.start.min(bytes.len());
-        Ok(read(&bytes[start..range.end.min(bytes.len())]))
+        Ok(read(
+            info.payload_size,
+            &bytes[start..range.end.min(bytes.len())],
+        ))
     })
 }
 
@@ -1394,23 +1418,19 @@ impl PayloadReader for CursorPayloadReader<'_> {
     }
 }
 
-fn local_index_cell_fits(shared: &BtSharedState, position: &CursorPage) -> DbResult<bool> {
-    let CursorPage { page, index } = position;
-    with_page_bytes(shared, &page.page, |bytes| {
-        let bytes = usable_page(bytes, shared.geometry.usable_size() as usize)?;
-        let Ok(start) = checked_cell_offset(page, *index, bytes) else {
-            return Ok(false);
-        };
-        let Some(cell) = bytes.get(start + usize::from(page.child_pointer_size)..) else {
-            return Ok(false);
-        };
-        let Ok((size, prefix)) = get_varint(cell) else {
-            return Ok(false);
-        };
-        Ok(prefix <= 2
-            && (2..=u64::from(page.max_local)).contains(&size)
-            && (usize::from(prefix) + size as usize).max(4) <= cell.len())
-    })
+fn local_index_cell_fits(page: &MemPage, index: u16, bytes: &[u8]) -> bool {
+    let Ok(start) = checked_cell_offset(page, index, bytes) else {
+        return false;
+    };
+    let Some(cell) = bytes.get(start + usize::from(page.child_pointer_size)..) else {
+        return false;
+    };
+    let Ok((size, prefix)) = get_varint(cell) else {
+        return false;
+    };
+    prefix <= 2
+        && (2..=u64::from(page.max_local)).contains(&size)
+        && (usize::from(prefix) + size as usize).max(4) <= cell.len()
 }
 
 // The last-page probe is only defined for small local records. The full
@@ -1426,21 +1446,40 @@ fn index_cell_compare(
 ) -> DbResult<Option<Ordering>> {
     let page = with_cursor_state(tree, cursor, |shared, data| {
         set_index(data, index)?;
-        if local_only && !local_index_cell_fits(shared, current(data)?)? {
+        if !is_valid(data) {
+            return Err(corrupt("cursor is not positioned on a row"));
+        }
+        let position = current(data)?;
+        let usable = shared.geometry.usable_size() as usize;
+        let cell = with_page_bytes(shared, &position.page.page, |bytes| {
+            let bytes = usable_page(bytes, usable)?;
+            if local_only && !local_index_cell_fits(&position.page, index, bytes) {
+                return Ok(None);
+            }
+            let cell = parse_cell(position, bytes)?;
+            let size = cell.payload_size as usize;
+            if size < 2 || size > i32::MAX as usize || size / usable > shared.page_count as usize {
+                return Err(corrupt("invalid B-tree index record size"));
+            }
+            record.clear();
+            record.try_reserve(size)?;
+            if u32::from(cell.local_size) == cell.payload_size {
+                let payload = bytes
+                    .get(cell.local_payload_range()?)
+                    .ok_or_else(|| corrupt("local B-tree payload exceeds usable bytes"))?;
+                record.extend_from_slice(payload);
+            }
+            Ok(Some(cell))
+        })?;
+        let Some(cell) = cell else {
             return Ok(None);
+        };
+        data.cell = Some(cell);
+        data.flags |= BTCF_VALID_NKEY;
+        if u32::from(cell.local_size) != cell.payload_size {
+            record.resize(cell.payload_size as usize, 0);
+            read_payload(shared, data, 0, record)?;
         }
-        let cell = get_cell_info(shared, data)?;
-        let size = cell.payload_size as usize;
-        if size < 2
-            || size > i32::MAX as usize
-            || size / shared.geometry.usable_size() as usize > shared.page_count as usize
-        {
-            return Err(corrupt("invalid B-tree index record size"));
-        }
-        record.clear();
-        record.try_reserve(size)?;
-        record.resize(size, 0);
-        read_payload(shared, data, 0, record)?;
         data.flags &= !BTCF_VALID_OVFL;
         Ok(Some(current(data)?.page.page.try_header()?.pgno))
     })?;

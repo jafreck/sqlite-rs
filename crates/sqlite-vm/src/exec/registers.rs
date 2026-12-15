@@ -1449,12 +1449,43 @@ fn column(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> DbResult
                         return Ok(ColumnRead::NullRow);
                     }
                     let (tree, guard) = host.btree(source)?;
-                    let size = if valid {
-                        exec.column_cache.payload_size
-                    } else {
-                        cursor.payload_size(tree, guard)?
-                    };
-                    let local = cursor.local_payload_size(tree, guard)?;
+                    let (size, local, result) =
+                        cursor.with_record_prefix(tree, guard, |size, prefix| {
+                            let local = prefix.len() as u32;
+                            let size = if valid {
+                                exec.column_cache.payload_size
+                            } else {
+                                size
+                            };
+                            let result = if local == size {
+                                Some(read_column(
+                                    &mut exec.column_cache,
+                                    valid,
+                                    size,
+                                    local,
+                                    &request,
+                                    |offset, dest| {
+                                        let start = offset as usize;
+                                        let bytes = prefix
+                                            .get(start..start + dest.len())
+                                            .ok_or_else(|| {
+                                                DbError::new(
+                                                    ResultCode::CORRUPT,
+                                                    "payload request exceeds record size",
+                                                )
+                                            })?;
+                                        dest.copy_from_slice(bytes);
+                                        Ok(())
+                                    },
+                                )?)
+                            } else {
+                                None
+                            };
+                            Ok((size, local, result))
+                        })?;
+                    if let Some(result) = result {
+                        return Ok(result);
+                    }
                     let result = read_column(
                         &mut exec.column_cache,
                         valid,
@@ -1642,8 +1673,15 @@ fn read_column(
         } else {
             (cache.header_offset, remaining.min(needed))
         };
-        let mut header = zero_bytes(len)?;
-        read(start, &mut header)?;
+        let mut inline_header = [0; 32];
+        let mut allocated_header;
+        let header = if let Some(header) = inline_header.get_mut(..len) {
+            header
+        } else {
+            allocated_header = zero_bytes(len)?;
+            &mut allocated_header[..]
+        };
+        read(start, header)?;
         let bytes = &header[(cache.header_offset - start) as usize..];
         let mut offset = 0;
         let parsed = cache.columns.len();
@@ -2811,18 +2849,34 @@ mod tests {
             2,
             &[3, 18, 15, 1, 2, 3, b'z'],
         );
+        for _ in 0..2 {
+            assert!(matches!(
+                run(&mut statement, &uncovered, &mut host).unwrap(),
+                Flow::Next
+            ));
+            assert_eq!(
+                statement
+                    .register(Register(2))
+                    .unwrap()
+                    .value_ref()
+                    .unwrap(),
+                ValueRef::Text(b"z", Encoding::Utf8)
+            );
+        }
+        let earlier_field = Instruction::new(Opcode::Column, 0, 0, 1);
+        run(&mut statement, &earlier_field, &mut host).unwrap();
         assert!(matches!(
-            run(&mut statement, &uncovered, &mut host).unwrap(),
-            Flow::Next
-        ));
-        assert_eq!(
             statement
-                .register(Register(2))
+                .register(Register(1))
                 .unwrap()
                 .value_ref()
                 .unwrap(),
-            ValueRef::Text(b"z", Encoding::Utf8)
-        );
+            ValueRef::Blob {
+                prefix: &[1, 2, 3],
+                zero_tail: 0,
+                ..
+            }
+        ));
 
         assert_eq!(
             writer.seek_table(host.tree, &guard, 2, false).unwrap(),

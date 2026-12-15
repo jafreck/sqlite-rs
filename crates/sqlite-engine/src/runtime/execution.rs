@@ -1468,9 +1468,24 @@ impl SorterHost for NativeVm<'_, '_> {
             .vfs
             .clone()
             .ok_or_else(|| unsupported("connection has no VFS"))?;
-        let config = vm::vdbesort::SorterConfig {
-            worker_threads: self.runtime.db.limits[11] as u32,
-            ..Default::default()
+        let config = {
+            let page_size = transaction::page_size(self.runtime.tree(DbId::MAIN)?);
+            let cache_size = CompileHost::schema(self.runtime, DbId::MAIN)?
+                .schema
+                .cache_size;
+            let global = core::global::SQLITE3_CONFIG
+                .read()
+                .expect("SQLite configuration lock");
+            vm::vdbesort::SorterConfig {
+                page_size,
+                cache_size,
+                pma_pages: global.sorter_pma_size,
+                temp_in_memory: super::super::sqlite3_temp_in_memory(self.runtime.db.temp_store),
+                small_malloc: global.small_malloc,
+                core_mutex: global.core_mutex,
+                worker_threads: self.runtime.db.limits[11] as u32,
+                ..Default::default()
+            }
         };
         let mut collations = Vec::new();
         collations.try_reserve_exact(self.runtime.db.collations.comparators().len())?;

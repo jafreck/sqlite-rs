@@ -666,6 +666,98 @@ fn recursive_cte_star_preserves_anchor_diagnostic_unless_width_differs() {
 }
 
 #[test]
+fn live_sorter_spills_using_the_main_cache_size_and_temp_store() {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use vfs::os::{Access, FullPath, Vfs, VfsFile};
+
+    struct SpillProbe {
+        base: Arc<dyn Vfs>,
+        opens: AtomicUsize,
+    }
+
+    impl Vfs for SpillProbe {
+        fn name(&self) -> &[u8] {
+            self.base.name()
+        }
+        fn max_pathname(&self) -> usize {
+            self.base.max_pathname()
+        }
+        fn open(
+            &self,
+            name: Option<&core::sqliteint::FileName>,
+            flags: OpenFlags,
+        ) -> DbResult<(Box<dyn VfsFile>, OpenFlags)> {
+            if flags.contains(OpenFlags::TEMP_JOURNAL) {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+            }
+            self.base.open(name, flags)
+        }
+        fn delete(&self, path: &Path, sync_directory: bool) -> DbResult<()> {
+            self.base.delete(path, sync_directory)
+        }
+        fn access(&self, path: &Path, mode: Access) -> DbResult<bool> {
+            self.base.access(path, mode)
+        }
+        fn full_pathname(&self, path: &Path, capacity: usize) -> DbResult<FullPath> {
+            self.base.full_pathname(path, capacity)
+        }
+        fn randomness(&self, output: &mut [u8]) -> DbResult<usize> {
+            self.base.randomness(output)
+        }
+        fn sleep(&self, duration: Duration) -> Duration {
+            self.base.sleep(duration)
+        }
+        fn current_time(&self) -> DbResult<f64> {
+            self.base.current_time()
+        }
+    }
+
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"PRAGMA main.page_size=512; CREATE TABLE items(x, y);
+               WITH r(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM r WHERE x<1024)
+               INSERT INTO items SELECT x, zeroblob(1000) FROM r;",
+        ),
+        None,
+    )
+    .unwrap();
+    let probe = Arc::new(SpillProbe {
+        base: db.db.vfs.clone().unwrap(),
+        opens: AtomicUsize::new(0),
+    });
+    db.db.vfs = Some(probe.clone());
+    for (pragmas, spills) in [
+        (
+            b"PRAGMA temp_store=FILE; PRAGMA main.cache_size=16".as_slice(),
+            true,
+        ),
+        (b"PRAGMA main.cache_size=-4096", false),
+        (
+            b"PRAGMA main.cache_size=16; PRAGMA temp_store=MEMORY",
+            false,
+        ),
+    ] {
+        db.exec(Some(pragmas), None).unwrap();
+        let mut rows = Vec::new();
+        db.exec(
+            Some(b"SELECT count(*), sum(length(y)) FROM items GROUP BY (x % 4)"),
+            Some(&mut |_, _, row| {
+                let row = row.unwrap();
+                rows.push((row[0].clone().unwrap(), row[1].clone().unwrap()));
+                false
+            }),
+        )
+        .unwrap();
+        let group = (b"256".to_vec(), b"256000".to_vec());
+        assert_eq!(rows, vec![group; 4]);
+        assert_eq!(probe.opens.swap(0, Ordering::Relaxed) != 0, spills);
+    }
+}
+
+#[test]
 fn invalid_alias_after_cte_wildcard_reports_the_syntax_error() {
     let mut db = memory();
     let sql = b"WITH i(x) AS (
