@@ -122,10 +122,25 @@ pub(crate) unsafe fn configure(table: *mut sqlite3_mem_methods, get: bool) -> c_
 #[derive(Debug)]
 pub(crate) struct ForeignBlock {
     data: CallbackArg,
-    size: usize,
+    tracked_size: Option<usize>,
     free: unsafe extern "C" fn(*mut c_void),
     methods: Methods,
-    tracked: bool,
+}
+
+pub(super) enum BlockSize {
+    Known(usize),
+    Query(CallbackArg, unsafe extern "C" fn(*mut c_void) -> c_int),
+}
+
+impl BlockSize {
+    /// A queried allocation must remain live while calling its allocator.
+    pub(super) unsafe fn read(self) -> usize {
+        match self {
+            Self::Known(size) => size,
+            Self::Query(data, size) => usize::try_from(unsafe { size(data.get()) })
+                .expect("negative C xSize"),
+        }
+    }
 }
 
 impl std::fmt::Debug for Methods {
@@ -135,11 +150,7 @@ impl std::fmt::Debug for Methods {
 }
 
 impl Methods {
-    fn request(self, size: u64, previous: usize, limit: Option<i64>) -> Option<c_int> {
-        if size == 0 || size > SQLITE_MAX_ALLOCATION_SIZE as u64 {
-            return None;
-        }
-        let size = size as c_int;
+    fn request(self, size: c_int, previous: usize, limit: Option<i64>) -> Option<c_int> {
         let rounded = unsafe { self.0.xRoundup.expect("configured C xRoundup")(size) };
         if rounded < size {
             return None;
@@ -158,6 +169,7 @@ impl Methods {
     }
 
     pub(super) fn allocate(self, size: u64) -> Option<ForeignBlock> {
+        let size = allocation_size(size)?;
         let tracked = SQLITE3_CONFIG
             .read()
             .expect("SQLite configuration")
@@ -165,12 +177,17 @@ impl Methods {
         let hard_limit = tracked.then(|| global_heap().hard_heap_limit(-1));
         let mutex = tracked.then(|| global_heap().malloc_mutex()).flatten();
         let guard = mutex.as_ref().map(MutexHandle::lock);
-        let size = self.request(size, 0, hard_limit)?;
+        let size = if tracked {
+            self.request(size, 0, hard_limit)?
+        } else {
+            size
+        };
         let data = unsafe { self.0.xMalloc.expect("configured C xMalloc")(size) };
         let data = CallbackArg(NonNull::new(data)?.as_ptr());
         let free = self.0.xFree.expect("configured C xFree");
-        let actual = unsafe { self.0.xSize.expect("configured C xSize")(data.get()) };
-        if actual < size || !data.get().cast::<u64>().is_aligned() {
+        let actual =
+            tracked.then(|| unsafe { self.0.xSize.expect("configured C xSize")(data.get()) });
+        if actual.is_some_and(|actual| actual < size) || !data.get().cast::<u64>().is_aligned() {
             unsafe { free(data.get()) };
             drop(guard);
             log(
@@ -179,23 +196,29 @@ impl Methods {
             );
             return None;
         }
-        if tracked {
+        if let Some(actual) = actual {
             status::global_status().up(SQLITE_STATUS_MEMORY_USED, i64::from(actual));
             status::global_status().up(SQLITE_STATUS_MALLOC_COUNT, 1);
         }
         Some(ForeignBlock {
             data,
-            size: actual as usize,
+            tracked_size: actual.map(|size| size as usize),
             free,
             methods: self,
-            tracked,
         })
     }
 }
 
+fn allocation_size(size: u64) -> Option<c_int> {
+    (size != 0 && size <= SQLITE_MAX_ALLOCATION_SIZE as u64).then_some(size as c_int)
+}
+
 impl ForeignBlock {
-    pub(super) fn size(&self) -> usize {
-        self.size
+    pub(super) fn size_query(&self) -> BlockSize {
+        match self.tracked_size {
+            Some(size) => BlockSize::Known(size),
+            None => BlockSize::Query(self.data, self.methods.0.xSize.expect("configured C xSize")),
+        }
     }
 
     pub(super) fn pointer(&self) -> *mut c_void {
@@ -203,13 +226,18 @@ impl ForeignBlock {
     }
 
     pub(super) fn resize(&mut self, size: u64) -> bool {
-        let hard_limit = self.tracked.then(|| global_heap().hard_heap_limit(-1));
-        let mutex = self.tracked.then(|| global_heap().malloc_mutex()).flatten();
-        let _guard = mutex.as_ref().map(MutexHandle::lock);
-        let Some(size) = self.methods.request(size, self.size, hard_limit) else {
+        let Some(size) = allocation_size(size) else {
             return false;
         };
-        if size as usize == self.size {
+        let previous = unsafe { self.size_query().read() };
+        let tracked = self.tracked_size.is_some();
+        let hard_limit = tracked.then(|| global_heap().hard_heap_limit(-1));
+        let mutex = tracked.then(|| global_heap().malloc_mutex()).flatten();
+        let _guard = mutex.as_ref().map(MutexHandle::lock);
+        let Some(size) = self.methods.request(size, previous, hard_limit) else {
+            return false;
+        };
+        if size as usize == previous {
             return true;
         }
         let methods = self.methods.0;
@@ -218,30 +246,28 @@ impl ForeignBlock {
         if pointer.is_null() {
             return false;
         }
-        let actual = unsafe { methods.xSize.expect("configured C xSize")(pointer) };
-        assert!(
-            actual >= size && pointer.cast::<u64>().is_aligned(),
-            "invalid C xRealloc buffer"
-        );
-        if self.tracked {
+        assert!(pointer.cast::<u64>().is_aligned(), "invalid C xRealloc buffer");
+        if tracked {
+            let actual = unsafe { methods.xSize.expect("configured C xSize")(pointer) };
+            assert!(actual >= size, "undersized C xRealloc buffer");
             status::global_status().up(
                 SQLITE_STATUS_MEMORY_USED,
-                i64::from(actual) - self.size as i64,
+                i64::from(actual) - previous as i64,
             );
+            self.tracked_size = Some(actual as usize);
         }
         self.data = CallbackArg(pointer);
-        self.size = actual as usize;
         true
     }
 }
 
 impl Drop for ForeignBlock {
     fn drop(&mut self) {
-        let mutex = self.tracked.then(|| global_heap().malloc_mutex()).flatten();
+        let mutex = self.tracked_size.and_then(|_| global_heap().malloc_mutex());
         let _guard = mutex.as_ref().map(MutexHandle::lock);
         unsafe { (self.free)(self.pointer()) };
-        if self.tracked {
-            status::global_status().down(SQLITE_STATUS_MEMORY_USED, self.size as i64);
+        if let Some(size) = self.tracked_size {
+            status::global_status().down(SQLITE_STATUS_MEMORY_USED, size as i64);
             status::global_status().down(SQLITE_STATUS_MALLOC_COUNT, 1);
         }
     }
@@ -317,21 +343,41 @@ const DEFAULT: sqlite3_mem_methods = sqlite3_mem_methods {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite3 as abi;
     use crate::sqlite3::{
         sqlite3_config, sqlite3_free, sqlite3_malloc, sqlite3_msize, sqlite3_realloc,
-        sqlite3_shutdown, SQLITE_CONFIG_GETMALLOC, SQLITE_CONFIG_MALLOC, SQLITE_OK,
+        sqlite3_shutdown, SQLITE_CONFIG_GETMALLOC, SQLITE_CONFIG_MALLOC, SQLITE_CONFIG_MEMSTATUS,
+        SQLITE_OK,
     };
     use std::cell::Cell;
     use std::mem::MaybeUninit;
 
     thread_local! {
         static ALLOCATED: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+        static REQUEST: Cell<c_int> = const { Cell::new(0) };
+        static ROUNDUPS: Cell<usize> = const { Cell::new(0) };
+        static SIZE_CALLS: Cell<usize> = const { Cell::new(0) };
+        static RESIZE_LIMIT: Cell<c_int> = const { Cell::new(256) };
     }
 
     unsafe extern "C" fn allocate(size: c_int) -> *mut c_void {
+        REQUEST.set(size);
+        if !ALLOCATED.get().is_null() {
+            return ptr::null_mut();
+        }
         let data = unsafe { default_malloc(size) };
         ALLOCATED.set(data);
         data
+    }
+
+    unsafe extern "C" fn roundup(size: c_int) -> c_int {
+        ROUNDUPS.set(ROUNDUPS.get() + 1);
+        unsafe { default_roundup(size) }
+    }
+
+    unsafe extern "C" fn actual_size(data: *mut c_void) -> c_int {
+        SIZE_CALLS.set(SIZE_CALLS.get() + 1);
+        unsafe { default_size(data) }
     }
 
     unsafe extern "C" fn release(data: *mut c_void) {
@@ -341,7 +387,7 @@ mod tests {
 
     unsafe extern "C" fn resize(data: *mut c_void, size: c_int) -> *mut c_void {
         assert_eq!(ALLOCATED.get(), data);
-        if size > 256 {
+        if size > RESIZE_LIMIT.get() {
             return ptr::null_mut();
         }
         let resized = unsafe { default_realloc(data, size) };
@@ -379,16 +425,16 @@ mod tests {
                 sqlite3_config(SQLITE_CONFIG_GETMALLOC, methods.as_mut_ptr()),
                 SQLITE_OK
             );
-            let native = methods.assume_init();
             let lifecycle = Cell::new(0);
             let mut custom = sqlite3_mem_methods {
                 xMalloc: Some(allocate),
                 xFree: Some(release),
                 xRealloc: Some(resize),
+                xRoundup: Some(roundup),
+                xSize: Some(actual_size),
                 xInit: Some(initialize),
                 xShutdown: Some(shutdown),
                 pAppData: ptr::from_ref(&lifecycle).cast_mut().cast(),
-                ..native
             };
             assert_eq!(
                 sqlite3_config(SQLITE_CONFIG_MALLOC, ptr::from_mut(&mut custom)),
@@ -416,6 +462,59 @@ mod tests {
             assert!(ALLOCATED.get().is_null());
             assert_eq!(sqlite3_shutdown(), SQLITE_OK);
             assert_eq!(lifecycle.get(), 2);
+
+            assert_eq!(sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0), SQLITE_OK);
+            ROUNDUPS.set(0);
+            SIZE_CALLS.set(0);
+            let data = sqlite3_malloc(17);
+            assert!(!data.is_null());
+            assert_eq!((REQUEST.get(), ROUNDUPS.get(), SIZE_CALLS.get()), (17, 0, 0));
+            let data = sqlite3_realloc(data, 25);
+            assert!(!data.is_null());
+            assert_eq!((ROUNDUPS.get(), SIZE_CALLS.get()), (1, 1));
+            assert_eq!(sqlite3_msize(data), 32);
+            sqlite3_free(data);
+
+            let mut db = ptr::null_mut();
+            assert_eq!(abi::sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let exec = |sql: &std::ffi::CStr| {
+                abi::sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+            };
+            assert_eq!(exec(c"CREATE TABLE t(data)"), SQLITE_OK);
+            let mut size = 0;
+            let image = abi::sqlite3_serialize(db, ptr::null(), &mut size, 0);
+            assert!(!image.is_null());
+            assert_eq!(
+                abi::sqlite3_deserialize(
+                    db,
+                    ptr::null(),
+                    image,
+                    size,
+                    size,
+                    (abi::SQLITE_DESERIALIZE_FREEONCLOSE | abi::SQLITE_DESERIALIZE_RESIZEABLE) as u32,
+                ),
+                SQLITE_OK
+            );
+            let mut size_after = 0;
+            let current_image = |size| {
+                abi::sqlite3_serialize(db, ptr::null(), size, abi::SQLITE_SERIALIZE_NOCOPY as u32)
+            };
+            assert_eq!(current_image(&mut size_after), image);
+            let insert = c"INSERT INTO t VALUES (zeroblob(65536))";
+            let roundup_before = ROUNDUPS.get();
+            assert_ne!(exec(insert), SQLITE_OK);
+            assert!(ROUNDUPS.get() > roundup_before);
+            assert_eq!(current_image(&mut size_after), image);
+            assert_eq!(size_after, size);
+            assert_eq!(ALLOCATED.get(), image.cast());
+
+            RESIZE_LIMIT.set(c_int::MAX);
+            assert_eq!(exec(insert), SQLITE_OK);
+            assert_eq!(current_image(&mut size_after).cast(), ALLOCATED.get());
+            assert!(size_after > size);
+            assert_eq!(abi::sqlite3_close(db), SQLITE_OK);
+            assert!(ALLOCATED.get().is_null());
+            assert_eq!(sqlite3_shutdown(), SQLITE_OK);
         }
     }
 }

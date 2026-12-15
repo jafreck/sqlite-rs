@@ -1420,7 +1420,8 @@ mod tests {
     };
     use crate::exec::sqlite3_exec;
     use crate::sqlite3::{
-        sqlite3, sqlite3_stmt, SQLITE_LIMIT_COLUMN, SQLITE_LIMIT_LENGTH, SQLITE_OK,
+        sqlite3, sqlite3_stmt, SQLITE_ERROR, SQLITE_FCNTL_DATA_VERSION, SQLITE_LIMIT_COLUMN,
+        SQLITE_LIMIT_LENGTH, SQLITE_OK,
         SQLITE_OPEN_CREATE, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_READWRITE,
         SQLITE_ROW, SQLITE_STMTSTATUS_VM_STEP,
     };
@@ -1458,6 +1459,7 @@ mod tests {
         txn: [c_int; 3],
         filenames: [*const c_char; 3],
         table_column: (c_int, *const c_char, *const c_char, c_int),
+        data_versions: [(c_int, u32); 3],
     }
 
     thread_local! {
@@ -1528,6 +1530,15 @@ mod tests {
             {
                 queries.txn[index] = unsafe { sqlite3_txn_state(queries.db, schema) };
                 queries.filenames[index] = unsafe { sqlite3_db_filename(queries.db, schema) };
+                let (rc, version) = &mut queries.data_versions[index];
+                *rc = unsafe {
+                    sqlite3_file_control(
+                        queries.db,
+                        schema,
+                        SQLITE_FCNTL_DATA_VERSION,
+                        ptr::from_mut(version).cast(),
+                    )
+                };
             }
             SQLITE_OK
         } else {
@@ -1682,6 +1693,7 @@ mod tests {
                     txn: [0; 3],
                     filenames: [ptr::null(); 3],
                     table_column: (-1, ptr::null(), ptr::null(), -1),
+                    data_versions: [(-1, u32::MAX); 3],
                 };
                 assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
                 let vm_steps = sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_VM_STEP, 0);
@@ -1705,6 +1717,17 @@ mod tests {
                 assert_eq!(output.limits, [4096, 80, -1]);
                 assert_eq!(output.txn, [2, 2, -1]);
                 assert_eq!(output.filenames, [filename, filename, ptr::null()]);
+                let mut version = 0u32;
+                assert_eq!(
+                    sqlite3_file_control(
+                        db, ptr::null(), SQLITE_FCNTL_DATA_VERSION, ptr::from_mut(&mut version).cast(),
+                    ),
+                    SQLITE_OK
+                );
+                assert_eq!(
+                    output.data_versions,
+                    [(SQLITE_OK, version), (SQLITE_OK, version), (SQLITE_ERROR, u32::MAX)]
+                );
                 let (rc, kind, coll, pk) = output.table_column;
                 assert_eq!((rc, c_bytes(kind), c_bytes(coll), pk),
                     (SQLITE_OK, Some(b"INTEGER".as_slice()), Some(b"BINARY".as_slice()), 1));

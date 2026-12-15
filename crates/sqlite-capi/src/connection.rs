@@ -1184,8 +1184,35 @@ pub unsafe extern "C" fn sqlite3_file_control(
     let Some(db) = (unsafe { Handle::get(db) }) else {
         return misuse("file_control requires a connection");
     };
-    let mut state = db.lock();
     let schema = unsafe { c_bytes(schema) };
+    let callback_version = if op == SQLITE_FCNTL_DATA_VERSION {
+        db.with_file_control_runtime(|runtime| {
+            let connection = runtime.connection();
+            let tree = part_02::db_name_to_btree(connection, schema)
+                .ok_or_else(|| DbError::new(ResultCode::ERROR, "file control database is not open"))?;
+            if arg.is_null() {
+                return Err(DbError::new(
+                    ResultCode::MISUSE,
+                    "file_control requires a version output",
+                ));
+            }
+            // The outer VFS call borrows the file, not the pager's version.
+            let guard = tree.enter(&connection.locks)?;
+            let version = storage::btree::mutation::pager_diagnostics(tree, &guard)?.data_version;
+            unsafe { arg.cast::<c_uint>().write(version) };
+            Ok(())
+        })
+    } else {
+        None
+    };
+    if let Some(result) = callback_version {
+        return code(result.inspect_err(|error| {
+            if error.code == ResultCode::MISUSE {
+                log(error.code, error.message_bytes());
+            }
+        }));
+    }
+    let mut state = db.lock();
     if part_02::db_name_to_btree(state.runtime.connection(), schema).is_none() {
         return ResultCode::ERROR.0;
     }

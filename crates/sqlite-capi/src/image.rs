@@ -32,16 +32,20 @@ impl ImageBuffer for ForeignImage {
     }
 
     fn grow(&mut self, size: usize) -> DbResult<()> {
-        let data = sqlite3_malloc64(size as u64);
-        let Some(replacement) = take_allocation(data) else {
-            return Err(DbError::new(
-                ResultCode::NOMEM,
-                "cannot grow deserialized image",
-            ));
+        let oom = || DbError::new(ResultCode::NOMEM, "cannot grow deserialized image");
+        let owner = if let Some(owner) = self.owner.take() {
+            let (owner, resized) = owner.resize(size as u64);
+            self.owner = Some(owner);
+            if !resized {
+                return Err(oom());
+            }
+            self.owner.as_mut().expect("resized image allocation")
+        } else {
+            debug_assert_eq!(self.initialized, 0);
+            let data = sqlite3_malloc64(size as u64);
+            self.owner.insert(take_allocation(data).ok_or_else(oom)?)
         };
-        unsafe { ptr::copy_nonoverlapping(self.data, data.cast(), self.initialized) };
-        self.data = data.cast();
-        self.owner = Some(replacement);
+        self.data = owner.pointer().cast();
         self.capacity = size;
         Ok(())
     }

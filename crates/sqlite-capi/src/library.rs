@@ -509,16 +509,39 @@ pub(super) enum CAllocation {
 
 impl CAllocation {
     pub(super) fn size(&self) -> usize {
+        unsafe { self.size_query().read() }
+    }
+
+    fn size_query(&self) -> allocator_config::BlockSize {
         match self {
-            Self::Rust(allocation) => allocation.size(),
-            Self::Foreign(allocation) => allocation.size(),
+            Self::Rust(allocation) => allocator_config::BlockSize::Known(allocation.size()),
+            Self::Foreign(allocation) => allocation.size_query(),
         }
     }
 
-    fn pointer(&mut self) -> *mut c_void {
+    pub(super) fn pointer(&mut self) -> *mut c_void {
         match self {
             Self::Rust(allocation) => allocation.as_mut().as_mut_ptr().cast(),
             Self::Foreign(allocation) => allocation.pointer(),
+        }
+    }
+
+    // Both backends keep the original allocation on a failed nonzero resize.
+    pub(super) fn resize(self, size: u64) -> (Self, bool) {
+        assert_ne!(size, 0);
+        match self {
+            Self::Rust(allocation) => {
+                let mut allocation = Some(allocation);
+                let result = malloc::sqlite3_realloc64(&mut allocation, size);
+                (
+                    Self::Rust(allocation.expect("nonzero realloc retains an allocation")),
+                    result.is_ok(),
+                )
+            }
+            Self::Foreign(mut allocation) => {
+                let resized = allocation.resize(size);
+                (Self::Foreign(allocation), resized)
+            }
         }
     }
 }
@@ -612,17 +635,7 @@ pub unsafe extern "C" fn sqlite3_realloc64(data: *mut c_void, size: u64) -> *mut
     let allocation = registry.blocks.remove(&data.addr()).expect("registered C allocation");
     drop(registry);
 
-    let (mut allocation, resized) = match allocation {
-        CAllocation::Rust(allocation) => {
-            let mut allocation = Some(allocation);
-            let result = malloc::sqlite3_realloc64(&mut allocation, size);
-            (CAllocation::Rust(allocation.expect("nonzero realloc retains an allocation")), result.is_ok())
-        }
-        CAllocation::Foreign(mut allocation) => {
-            let resized = allocation.resize(size);
-            (CAllocation::Foreign(allocation), resized)
-        }
-    };
+    let (mut allocation, resized) = allocation.resize(size);
     let pointer = allocation.pointer();
     let mut registry = ALLOCATIONS.lock().expect("C allocation registry");
     registry.blocks.insert(pointer.addr(), allocation);
@@ -655,9 +668,11 @@ pub unsafe extern "C" fn sqlite3_msize(data: *mut c_void) -> u64 {
         .expect("C allocation registry")
         .blocks
         .get(&data.addr())
-        .map(CAllocation::size);
+        .map(CAllocation::size_query);
     match size {
-        Some(size) => size as u64,
+        // The caller keeps the allocation live. Do not hold the registry
+        // lock across an allocator callback.
+        Some(size) => unsafe { size.read() as u64 },
         None => {
             misuse("sqlite3_msize requires a SQLite allocation");
             0
