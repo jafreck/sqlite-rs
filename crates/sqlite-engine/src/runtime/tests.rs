@@ -2224,6 +2224,97 @@ fn live_pragma_case_sensitive_like_replaces_both_overloads_during_prepare() {
 }
 
 #[test]
+fn live_pragma_case_sensitive_like_keeps_both_callbacks_while_statement_is_active() {
+    use super::super::{builtins, sqlite3_create_function, FunctionCallbacks};
+    use core::sqliteint::{SQLITE_FUNC_CASE, SQLITE_FUNC_LIKE};
+
+    let mut db = memory();
+    db.exec(Some(b"PRAGMA case_sensitive_like=OFF"), None).unwrap();
+    let paused = db
+        .prepare_v2(Some(b"SELECT 1 UNION ALL SELECT 2"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    assert_eq!(db.step(paused).unwrap(), StepOutcome::Row);
+
+    let setting = db
+        .prepare_v2(Some(b"PRAGMA case_sensitive_like=ON"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    assert_eq!(db.step(setting).unwrap(), StepOutcome::Done);
+    db.finalize(setting).unwrap();
+    db.exec(Some(b"PRAGMA case_sensitive_like=OFF"), None).unwrap();
+    for arity in [2, 3] {
+        let definition = db
+            .connection()
+            .functions
+            .find_function(builtins(), b"like", arity, Encoding::Utf8, false)
+            .callable()
+            .unwrap();
+        assert_eq!(
+            definition.flags & (SQLITE_FUNC_LIKE | SQLITE_FUNC_CASE),
+            SQLITE_FUNC_LIKE | SQLITE_FUNC_CASE
+        );
+    }
+    assert_eq!(
+        sqlite3_create_function(
+            db.connection_mut(), b"like", 2, Encoding::Utf8 as u32, FunctionCallbacks::Remove,
+        ),
+        ResultCode::BUSY
+    );
+    assert_eq!(
+        live_pragma_rows(&mut db, b"SELECT 'A' LIKE 'a', 'A%' LIKE 'a!%' ESCAPE '!'"),
+        [[b"1".as_slice(); 2]]
+    );
+    assert_eq!(db.step(paused).unwrap(), StepOutcome::Row);
+    db.finalize(paused).unwrap();
+}
+
+#[test]
+fn live_pragma_case_sensitive_like_installs_other_arity_after_busy_refusal() {
+    use super::super::{builtins, sqlite3_create_function, FunctionCallbacks};
+    use core::sqliteint::{
+        SQLITE_FUNC_CASE, SQLITE_FUNC_CONSTANT, SQLITE_FUNC_LIKE, SQLITE_FUNC_UNSAFE,
+    };
+
+    let mut db = memory();
+    assert_eq!(
+        sqlite3_create_function(
+            db.connection_mut(), b"like", 2, Encoding::Utf8 as u32 | SQLITE_FUNC_CONSTANT,
+            FunctionCallbacks::Scalar(Arc::new(|context, _| {
+                context.set_result(Value::Integer(42));
+            })),
+        ),
+        ResultCode::OK
+    );
+    assert_eq!(
+        sqlite3_create_function(
+            db.connection_mut(), b"like", 3, Encoding::Utf8 as u32, FunctionCallbacks::Remove,
+        ),
+        ResultCode::OK
+    );
+    let paused = db.prepare_v2(Some(b"SELECT 1"), -1).unwrap().statement.unwrap();
+    assert_eq!(db.step(paused).unwrap(), StepOutcome::Row);
+    assert_eq!(
+        live_pragma_rows(
+            &mut db,
+            b"PRAGMA case_sensitive_like=ON; SELECT 'A' LIKE 'a', 'A%' LIKE 'a!%' ESCAPE '!'",
+        ),
+        [[b"42".as_slice(), b"0"]]
+    );
+    let definition = db
+        .connection()
+        .functions
+        .find_function(builtins(), b"like", 2, Encoding::Utf8, false)
+        .callable()
+        .unwrap();
+    let expected = SQLITE_FUNC_LIKE | SQLITE_FUNC_CASE | SQLITE_FUNC_CONSTANT;
+    assert_eq!(definition.flags & (expected | SQLITE_FUNC_UNSAFE), expected);
+    db.finalize(paused).unwrap();
+}
+
+#[test]
 fn live_pragma_shrink_memory_releases_lru_pages_during_prepare() {
     let file = RuntimeTestFile::new("pragma-shrink");
     let mut db = file.open(6);

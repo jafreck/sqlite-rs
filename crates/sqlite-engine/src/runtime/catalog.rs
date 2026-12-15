@@ -1358,15 +1358,62 @@ impl CompileHost for ConnectionRuntime {
     }
 
     fn register_like_functions(&mut self, case_sensitive: bool) -> DbResult<()> {
+        use functions::func::sqlite3_register_like_functions;
+
         let registrations = self.db.function_registrations();
-        functions::func::sqlite3_register_like_functions(
-            registrations.functions,
-            builtins(),
-            case_sensitive,
-            registrations.active,
-            registrations.prefer_builtin,
-            || StatementExpiration::expire_all(registrations.statements.iter_mut(), false),
-        )
+        let builtins = builtins();
+        let registry = registrations.functions;
+        if !registrations.active {
+            return sqlite3_register_like_functions(
+                registry,
+                builtins,
+                case_sensitive,
+                false,
+                registrations.prefer_builtin,
+                || StatementExpiration::expire_all(registrations.statements.iter_mut(), false),
+            );
+        }
+
+        let flags = SQLITE_FUNC_LIKE | if case_sensitive { SQLITE_FUNC_CASE } else { 0 };
+        let mut replacements = None;
+        for arity in [2, 3] {
+            let existing = registry
+                .find_function(
+                    builtins, b"like", arity, Encoding::Utf8, registrations.prefer_builtin,
+                )
+                .callable()
+                .filter(|def| def.arity == arity && def.encoding == Encoding::Utf8);
+            if let Some(existing) = existing {
+                // This replacement would return BUSY. Update local flags without touching the
+                // callback or expiring statements, then process the next arity.
+                if existing.flags & SQLITE_FUNC_BUILTIN == 0 {
+                    let entry = registry.find_or_create_exact(b"like", arity, Encoding::Utf8)?;
+                    entry.flags = (entry.flags | flags) & !SQLITE_FUNC_UNSAFE;
+                }
+                continue;
+            }
+
+            // Generate callbacks only if an arity can be installed despite the active VM.
+            let replacements = match &mut replacements {
+                Some(replacements) => replacements,
+                slot => {
+                    let mut definitions = FunctionRegistry::default();
+                    sqlite3_register_like_functions(
+                        &mut definitions, builtins, case_sensitive, false, false, || {},
+                    )?;
+                    slot.insert(definitions)
+                }
+            };
+            let replacement = replacements
+                .application_functions()
+                .find(|def| def.arity == arity)
+                .expect("installed LIKE overload");
+            let entry = registry.find_or_create_exact(b"like", arity, Encoding::Utf8)?;
+            entry.flags = replacement.flags;
+            entry.implementation = replacement.implementation.clone();
+            entry.destructor = None;
+        }
+        Ok(())
     }
 
     fn visit_pragma_collations(&self, visit: &mut dyn FnMut(&[u8]) -> DbResult<()>) -> DbResult<()> {
