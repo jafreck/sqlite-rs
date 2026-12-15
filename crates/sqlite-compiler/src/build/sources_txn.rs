@@ -125,7 +125,7 @@ pub(crate) fn src_item_attach_subquery(item: &mut SrcItem, select: Box<Select>) 
     Ok(())
 }
 
-pub(super) fn reserve_sources(list: &mut SrcList, additional: usize) -> DbResult<()> {
+pub(crate) fn reserve_sources(list: &mut SrcList, additional: usize) -> DbResult<()> {
     let old = list.0.len();
     let needed = old.saturating_add(additional);
     if needed > list.0.capacity() {

@@ -2630,7 +2630,7 @@ impl StdInode {
         }
         let group_writer = self.mode & 0o060 == 0o060
             && metadata.gid() == self.owner.1
-            && metadata.mode() & 0o066 == self.mode & 0o066;
+            && metadata.mode() & 0o062 == self.mode & 0o062;
         if container.mode() & 0o022 != 0
             || (container.uid() != 0 && container.uid() != metadata.uid())
             || !(metadata.uid() == self.owner.0 || group_writer || self.mode & 0o006 == 0o006)
@@ -2666,9 +2666,11 @@ impl StdInode {
             {
                 system_fchown(&file, uid, self.owner.1)?;
             }
-            // A non-owner may publish a gate for the database's writable group.
-            // Preserve the group's access and retain read access for the creator.
-            let mode = (self.mode & 0o666) | if uid != self.owner.0 { 0o400 } else { 0 };
+            // The database owner need not belong to its writable group.
+            // Gates contain no data and need only a read descriptor for flock.
+            let mode = (self.mode & 0o666)
+                | if uid != self.owner.0 { 0o400 } else { 0 }
+                | if group_writer { 0o004 } else { 0 };
             file.set_permissions(fs::Permissions::from_mode(mode))?;
             fs::set_permissions(&stage, fs::Permissions::from_mode(0o711))?;
             self.open_database_gate(&stage)?;
@@ -3495,6 +3497,20 @@ impl StdShmState {
             let live = StdFileLock::new(live);
             match robust_flock(|| live.file().try_lock()) {
                 Ok(()) => {
+                    // An uncoordinated read-only detach may already be
+                    // deleting this inode. Do not initialize an unlinked index.
+                    let index_lock = state.file.try_clone().map_err(|error| {
+                        coord_error(IOERR_SHMOPEN, "duplicate WAL index", path, &error)
+                    })?;
+                    lock_result(
+                        robust_flock(|| index_lock.try_lock_shared()),
+                        IOERR_SHMOPEN,
+                        path,
+                    )?;
+                    let _index_lock = StdFileLock::new(index_lock);
+                    if !wal_file_is_named(&state.file, path, IOERR_SHMOPEN)? {
+                        return Err(busy());
+                    }
                     // First writable attachment discards the stale index.
                     for slot in (0..WAL_LOCK_COUNT).filter(|&slot| slot != FIRST_WAL_READER_SLOT) {
                         inode.gate(&format!("shm-slot-{slot}"), true, IOERR_SHMOPEN)?;
@@ -3553,14 +3569,7 @@ impl StdShmState {
         )?;
         // The lifetime sidecar survives an unlink of -shm. Do not apply a
         // new initializer's lifetime lock to a different, stale descriptor.
-        let stat_error = |error| coord_error(IOERR_SHMOPEN, "stat WAL index", path, &error);
-        let opened = self.file.metadata().map_err(stat_error)?;
-        let named = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(cant_init()),
-            Err(error) => return Err(stat_error(error)),
-        };
-        if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        if !wal_file_is_named(&self.file, path, IOERR_SHMOPEN)? {
             return Err(cant_init());
         }
         self.live = Some(live);
@@ -3687,10 +3696,7 @@ impl UnixShmBacking for StdShmLocks {
             return Ok(());
         }
         let path = &self.inode.path;
-        // Without the gate, deletion could race a writable initializer.
-        let Some(_gate) = self.inode.lock_shm_gate_if_present(IOERR_SHMLOCK)? else {
-            return Ok(());
-        };
+        let gate = self.inode.lock_shm_gate_if_present(IOERR_SHMLOCK)?;
         let live = match live {
             Some(live) => Some(live),
             None => self
@@ -3727,17 +3733,26 @@ impl UnixShmBacking for StdShmLocks {
             }
         };
         let shm = path_with_suffix(path, "-shm");
-        let stat_error = |error| coord_error(IOERR_DELETE, "stat WAL index", &shm, &error);
-        let opened = self.wal_file.metadata().map_err(stat_error)?;
-        match fs::symlink_metadata(&shm) {
-            Ok(named) if (named.dev(), named.ino()) == (opened.dev(), opened.ino()) => {}
-            Ok(_) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(stat_error(error)),
+        // If a writer installed a gate before we obtained reader zero, defer
+        // to it. A later initializer checks the inode under reader zero.
+        if gate.is_none() && self.inode.gate("shm-gate", false, IOERR_SHMLOCK)?.is_some() {
+            return Ok(());
         }
-        // Like unixShmUnmap, deletion after detaching is best effort.
-        let _ = system_unlink(&shm);
+        if wal_file_is_named(&self.wal_file, &shm, IOERR_DELETE)? {
+            // Like unixShmUnmap, deletion after detaching is best effort.
+            let _ = system_unlink(&shm);
+        }
         Ok(())
+    }
+}
+
+fn wal_file_is_named(file: &File, path: &Path, code: ResultCode) -> DbResult<bool> {
+    let stat_error = |error| coord_error(code, "stat WAL index", path, &error);
+    let opened = file.metadata().map_err(stat_error)?;
+    match fs::symlink_metadata(path) {
+        Ok(named) => Ok((named.dev(), named.ino()) == (opened.dev(), opened.ino())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(stat_error(error)),
     }
 }
 
@@ -4485,6 +4500,7 @@ mod tests {
         let mut inode = Arc::into_inner(StdInode::get(&path, &descriptor).unwrap()).unwrap();
         inode.owner.0 ^= 1;
         let gate = inode.coordination("reserved", true).unwrap();
+        assert_eq!(gate.metadata().unwrap().mode() & 0o777, 0o664);
         gate.try_lock().unwrap();
         let second = inode.coordination("reserved", false).unwrap();
         assert!(matches!(
@@ -4546,7 +4562,7 @@ mod tests {
             command
                 .args(child.get_args())
                 .uid(uid)
-                .gid(GROUP)
+                .gid(if uid == OWNER { OWNER } else { GROUP })
                 .env(LOCK_DIR_ENV, &gates)
                 .env(CHILD_DB, path);
             command
@@ -4906,14 +4922,14 @@ mod tests {
             .unwrap();
         let inode = StdInode::get(&path, &File::open(&path).unwrap()).unwrap();
         let lifetime = inode.coordination_path("shm-live");
+        let gate = inode.coordination_path("shm-gate");
         assert!(!lifetime.exists());
+        fs::remove_file(gate.join("gate")).unwrap();
+        fs::remove_dir(&gate).unwrap();
         unix_set_system_call(Some("unlink"), Some(UnixSyscall::Unlink(deny_unlink))).unwrap();
         reader.shm_unmap(true).unwrap();
         assert_eq!(UNLINKS.load(Ordering::Relaxed), 1);
-        assert!(
-            !lifetime.exists(),
-            "read-only teardown must not create a lifetime gate"
-        );
+        assert!(!gate.exists() && !lifetime.exists());
         assert!(shm.exists());
         assert_eq!(
             reader

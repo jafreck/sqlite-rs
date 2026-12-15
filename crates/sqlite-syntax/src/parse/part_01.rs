@@ -153,6 +153,7 @@ pub struct ParseError {
 /// An error recorded by a reduction without aborting Lemon's current token.
 pub enum ReductionDiagnostic<'sql> {
     Syntax(Token<'sql>),
+    Recorded(ParseError),
     Message {
         message: Cow<'sql, [u8]>,
         span: Option<Range<usize>>,
@@ -351,6 +352,7 @@ impl<'sql, V> Parser<'sql, V> {
                             ReductionDiagnostic::Syntax(token) => {
                                 syntax_diagnostic(token, maximum, memory)
                             }
+                            ReductionDiagnostic::Recorded(error) => ParseFailure::new(error, true),
                             ReductionDiagnostic::Message { message, span } => {
                                 text_diagnostic(&message, span, maximum, memory)
                             }

@@ -73,7 +73,7 @@ const SQL: [&[u8]; 40] = [
     b"SELECT coalesce((SELECT max(blockid) FROM %Q.'%q_segments') + 1, 1)",
     b"REPLACE INTO %Q.'%q_segdir' VALUES(?,?,?,?,?,?)",
     b"SELECT idx, start_block, leaves_end_block, end_block, root FROM %Q.'%q_segdir' WHERE level = ? ORDER BY idx ASC",
-    b"SELECT idx, start_block, leaves_end_block, end_block, root FROM %Q.'%q_segdir' WHERE level BETWEEN ? AND ? ORDER BY level DESC, idx ASC",
+    b"SELECT idx, start_block, leaves_end_block, end_block, root FROM %Q.'%q_segdir' WHERE level BETWEEN ? AND ?ORDER BY level DESC, idx ASC",
     b"SELECT count(*) FROM %Q.'%q_segdir' WHERE level = ?",
     b"SELECT max(level) FROM %Q.'%q_segdir' WHERE level BETWEEN ? AND ?",
     b"DELETE FROM %Q.'%q_segdir' WHERE level = ?",

@@ -1,13 +1,15 @@
 use super::{copy_bytes, unsupported, ConnectionRuntime};
 use crate::attach::{self, AttachmentHost, AttachmentOptions, AttachmentSlots};
 use crate::callback::{close_btree_with_schema, sqlite3_schema_clear, CollationContext, SchemaCleanup};
+use crate::legacy::ExecHost;
+use crate::main::part_02::{table_column_metadata_with_guard, ColumnMetadataHost, TableColumnMetadata};
 use crate::prepare::{self, PrepareHost, SchemaFile, SchemaLoadHost};
 use crate::vacuum::{VacuumHost, VacuumSource, VacuumState};
 use crate::vtab::{self, VtabHost};
 use compiler::alter::RenameDqsGuard;
 use compiler::analyze::{sqlite3_analysis_load, AnalysisHost};
 use compiler::build::{
-    catalog::{rebind_table_expressions, unlink_and_delete_table, SchemaObjects},
+    catalog::{find_table_in_catalog, rebind_table_expressions, unlink_and_delete_table, SchemaObjects},
     tables::root_page_moved,
     SchemaLoadRow,
 };
@@ -1343,6 +1345,49 @@ impl PrepareHost for ConnectionRuntime {
 
     fn prepare_api_exit(&mut self, error: Option<&DbError>, offset: Option<usize>) -> ResultCode {
         self.publish_result(error, offset)
+    }
+}
+
+impl ConnectionRuntime {
+    pub fn table_column_metadata(
+        &mut self,
+        database: Option<&[u8]>,
+        table: &[u8],
+        column: Option<&[u8]>,
+        output: &mut TableColumnMetadata,
+    ) -> ResultCode {
+        self.admit(|runtime| {
+            let admission = runtime.db.locks.admission_handle();
+            let guard = runtime
+                .check_exec_connection()
+                .and_then(|()| admission.enter_all());
+            table_column_metadata_with_guard(guard, runtime, database, table, column, output)
+        })
+    }
+}
+
+impl ColumnMetadataHost for ConnectionRuntime {
+    fn init_schemas(&mut self, _: &BtreeGuard<'_>) -> DbResult<()> {
+        prepare::sqlite3_init(self)
+    }
+
+    fn find_table(
+        &self,
+        _: &BtreeGuard<'_>,
+        table: &[u8],
+        database: Option<&[u8]>,
+    ) -> DbResult<Option<&Table>> {
+        find_table_in_catalog(self, table, database)?
+            .map(|id| self.catalog.table(id))
+            .transpose()
+    }
+
+    fn metadata_error_state(&mut self) -> (&mut core::malloc::DbMemory, &mut util::ConnectionError) {
+        (&mut self.db.memory, &mut self.db.error)
+    }
+
+    fn last_system_error(&self) -> i32 {
+        self.db.vfs.as_deref().map_or(0, vfs::os::os_get_last_error)
     }
 }
 

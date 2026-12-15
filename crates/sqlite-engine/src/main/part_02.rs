@@ -735,10 +735,20 @@ pub fn sqlite3_table_column_metadata(
     column: Option<&[u8]>,
     output: &mut TableColumnMetadata,
 ) -> ResultCode {
+    table_column_metadata_with_guard(Ok(locks.enter_all()), host, database, table, column, output)
+}
+
+pub(crate) fn table_column_metadata_with_guard(
+    guard: DbResult<BtreeGuard<'_>>,
+    host: &mut impl ColumnMetadataHost,
+    database: Option<&[u8]>,
+    table: &[u8],
+    column: Option<&[u8]>,
+    output: &mut TableColumnMetadata,
+) -> ResultCode {
     let table = c_bytes(table);
     let column = column.map(c_bytes);
-    let result = {
-        let guard = locks.enter_all();
+    let result = guard.and_then(|guard| {
         host.init_schemas(&guard).and_then(|()| {
             let Some(found) = host
                 .find_table(&guard, table, database.map(c_bytes))?
@@ -748,7 +758,7 @@ pub fn sqlite3_table_column_metadata(
             };
             column_metadata(found, table, column)
         })
-    };
+    });
     let error = match result {
         Ok(metadata) => {
             *output = metadata;

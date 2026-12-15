@@ -30,7 +30,7 @@ use vm::vdbe::VmFinalizationHost;
 use vm::vdbe::{
     BtreeSource, FinalizationRun, FunctionServices, HaltContext, HaltOutcome, LockedRun,
     Trace, TransactionCursorHost, TriggerCounters, VirtualCursorId,
-    VirtualTransaction, VmHost, VmSite,
+    VirtualTransaction, VmHost, VmSite, VmState,
 };
 use vm::vdbeapi::StatementHost;
 use vm::vdbeaux::part_01::PreparedCode;
@@ -788,6 +788,29 @@ impl VmHost for NativeVm<'_, '_> {
 
     fn close_virtual_cursor_with_status(&mut self, id: VirtualCursorId) -> DbResult<ResultCode> {
         self.runtime.close_vtab_cursor(id)
+    }
+
+    fn trace_statement(&mut self, vm: &VmState, sql: &[u8]) -> DbResult<()> {
+        let db = &self.runtime.db;
+        let depth = self.runtime.execution_depth as usize;
+        if db.trace_mask & SQLITE_TRACE_LEGACY != 0 {
+            match vm.expand_trace_sql(sql, depth, db.limits[0] as u32) {
+                Ok(expanded) => self.trace(Trace::Statement(&expanded)),
+                Err(error) if error.code == ResultCode::TOOBIG => report(&error),
+                Err(error) => return Err(error),
+            }
+        } else if db.trace_mask & super::super::TRACE_STMT != 0 {
+            if depth > 1 {
+                let mut text = Vec::new();
+                text.try_reserve_exact(3 + sql.len())?;
+                text.extend_from_slice(b"-- ");
+                text.extend_from_slice(sql);
+                self.trace(Trace::Statement(&text));
+            } else {
+                self.trace(Trace::Statement(sql));
+            }
+        }
+        Ok(())
     }
 
     fn trace(&mut self, trace: Trace<'_>) {

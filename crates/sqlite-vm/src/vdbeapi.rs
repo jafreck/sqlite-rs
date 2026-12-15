@@ -24,7 +24,6 @@ use crate::vdbeaux::part_02::{
 use crate::vdbeint::{
     ColumnNameSlot, ExplainMode, ListingPosition, VirtualFilterArg, MAX_SCHEMA_RETRY,
 };
-use crate::vdbetrace::{expand_sql, TraceExpander};
 use crate::Pc;
 
 fn misuse(message: &'static str) -> DbError {
@@ -272,15 +271,9 @@ impl Statement {
         execution_depth: usize,
         length_limit: u32,
     ) -> DbResult<Option<Vec<u8>>> {
-        let options = TraceExpander {
-            names: &self.code.variable_names,
-            execution_depth,
-            length_limit,
-            trace_size_limit: None,
-        };
         let expanded = self
             .sql()
-            .map(|sql| expand_sql(sql, self.code.vm.bindings(), &options))
+            .map(|sql| self.code.vm.expand_trace_sql(sql, execution_depth, length_limit))
             .transpose()?;
         Ok(expanded.filter(|sql| !sql.is_empty()))
     }
@@ -368,11 +361,11 @@ impl Statement {
     }
 
     pub fn parameter_name(&self, index: i32) -> Option<&[u8]> {
-        vlist_num_to_name(&self.code.variable_names, index.try_into().ok()?)
+        vlist_num_to_name(self.code.vm.variable_names(), index.try_into().ok()?)
     }
 
     pub fn parameter_index(&self, name: &[u8]) -> Option<u32> {
-        vlist_name_to_num(&self.code.variable_names, &name[..strlen30(Some(name))])
+        vlist_name_to_num(self.code.vm.variable_names(), &name[..strlen30(Some(name))])
             .and_then(|index| index.try_into().ok())
     }
 

@@ -25,6 +25,23 @@ impl SqlExpander for TraceExpander<'_> {
     }
 }
 
+impl VmState {
+    pub fn expand_trace_sql(
+        &self,
+        sql: &[u8],
+        execution_depth: usize,
+        length_limit: u32,
+    ) -> DbResult<Vec<u8>> {
+        let options = TraceExpander {
+            names: self.variable_names(),
+            execution_depth,
+            length_limit,
+            trace_size_limit: None,
+        };
+        options.expand_sql(self, sql)
+    }
+}
+
 fn find_next_host_parameter(sql: &[u8]) -> (usize, usize) {
     // The input is NUL-free. Skip only the token boundaries that can hide
     // parameter markers; parsing and token classification belong to syntax.

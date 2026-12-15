@@ -28,6 +28,7 @@ use super::indexes::read_only_shadow_tables;
 use crate::auth::{auth_check, SQLITE_FUNCTION};
 use crate::delete::{copy_bytes, emit, error_parts, internal, op};
 use crate::dispatch::CompileActions;
+use crate::host::CompileHost;
 use crate::expr::ast_affinity::expr_list_append;
 use crate::expr::emit::{ExprEmitServices, ExprEmitter};
 use crate::insert::sqlite3_autoincrement_begin;
@@ -203,8 +204,37 @@ pub(crate) fn find_table(
             None => Ok(None),
         };
     }
+    find_unqualified_table(count, name, |db, table| {
+        Ok(context.catalog_schema(db)?.schema.tables.find(table).copied())
+    })
+}
+
+/// Resolve a table name without preparing SQL or recording compiler schema use.
+pub fn find_table_in_catalog(
+    host: &impl CompileHost,
+    name: &[u8],
+    database: Option<&[u8]>,
+) -> DbResult<Option<TableId>> {
+    let view = host.connection();
+    if let Some(database) = database {
+        let Some(db) = table_database(view.databases, database)? else {
+            return Ok(None);
+        };
+        return Ok(lookup_table_in_schema(host.schema(db)?.schema, db, name));
+    }
+    Ok(find_unqualified_table(view.databases.len(), name, |db, table| {
+        Ok(host.schema(db)?.schema.tables.find(table).copied())
+    })?
+    .map(|(_, table)| table))
+}
+
+fn find_unqualified_table(
+    count: usize,
+    name: &[u8],
+    mut lookup: impl FnMut(DbId, &[u8]) -> DbResult<Option<TableId>>,
+) -> DbResult<Option<(DbId, TableId)>> {
     for db in search_order(count)? {
-        if let Some(&id) = context.catalog_schema(db)?.schema.tables.find(name) {
+        if let Some(id) = lookup(db, name)? {
             return Ok(Some((db, id)));
         }
     }
@@ -214,8 +244,7 @@ pub(crate) fn find_table(
         (DbId::TEMP, PREFERRED_TEMP_SCHEMA_TABLE),
     ] {
         if db.index() < count && same_name(alias, name) {
-            let tables = &context.catalog_schema(db)?.schema.tables;
-            return Ok(tables.find(schema_table(db)).map(|&id| (db, id)));
+            return Ok(lookup(db, schema_table(db))?.map(|id| (db, id)));
         }
     }
     Ok(None)

@@ -681,6 +681,7 @@ pub type RollbackHook = Arc<dyn Fn() + Send + Sync>;
 pub type LegacyTraceHook = Arc<dyn Fn(&[u8]) + Send + Sync>;
 pub type ProfileHook = Arc<dyn Fn(&[u8], u64) + Send + Sync>;
 
+const TRACE_STMT: u8 = 0x01;
 const TRACE_PROFILE: u8 = 0x02;
 
 static CONNECTION_IDS: AtomicU32 = AtomicU32::new(0);
@@ -1049,7 +1050,7 @@ impl Connection {
                     }
                     return;
                 }
-                1
+                TRACE_STMT
             }
             TraceEvent::Profile { elapsed_ns, .. } => {
                 if self.trace_mask & (SQLITE_TRACE_XPROFILE | TRACE_PROFILE) != 0 {

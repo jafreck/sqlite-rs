@@ -328,10 +328,11 @@ pub struct PreparedCode {
 
 impl PreparedCode {
     pub fn into_ready(self, host: &dyn VmHost) -> DbResult<ReadyStatement> {
+        let mut vm = VmState::new(self.program, host)?;
+        vm.set_variable_names(self.variable_names);
         Ok(ReadyStatement {
-            vm: VmState::new(self.program, host)?,
+            vm,
             columns: self.columns,
-            variable_names: self.variable_names,
             metadata: self.metadata,
             reprepare_on_bind: self.reprepare_on_bind,
             uses_statement_journal: self.uses_statement_journal,
@@ -344,7 +345,6 @@ impl PreparedCode {
 pub struct ReadyStatement {
     pub vm: VmState,
     pub columns: ResultColumns,
-    pub variable_names: VList,
     pub metadata: StatementMetadata,
     pub reprepare_on_bind: ReprepareOnBind,
     pub uses_statement_journal: bool,
@@ -360,7 +360,7 @@ impl ReadyStatement {
     pub fn replace_program(&mut self, compiled: PreparedCode, host: &dyn VmHost) -> DbResult<()> {
         self.vm.replace_program(compiled.program, host)?;
         self.columns = compiled.columns;
-        self.variable_names = compiled.variable_names;
+        self.vm.set_variable_names(compiled.variable_names);
         // Enabling change counts is idempotent and changes only the compiled policy.
         let mut counted = compiled.metadata;
         counted.count_changes();

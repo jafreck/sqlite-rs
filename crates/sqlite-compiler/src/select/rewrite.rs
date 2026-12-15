@@ -27,7 +27,7 @@ use super::compound::{
 use super::output::{columns_from_expr_list, set_join_expr, unset_join_expr, SelectOutputCatalog};
 use super::resolve_aggregate::{select_expander_walk, SelectExpansion, SelectPrepServices};
 use crate::auth::{auth_check, auth_context_pop, auth_context_push, record_error};
-use crate::build::sources_txn::subquery_detach;
+use crate::build::sources_txn::{reserve_sources, subquery_detach};
 use crate::expr::analysis_subqueries::{
     expr_is_constant, expr_is_constant_or_group_by, expr_is_single_table_constraint,
     SubqueryServices,
@@ -366,7 +366,9 @@ fn flatten_arm(
     let outer = join.intersects(JoinType::OUTER.union(JoinType::LEFT_OF_RIGHT_JOIN));
     let new_cursor = cursor(&inner.source.0[0])?;
     let count = inner.source.0.len();
-    parent.source.0.try_reserve(count - 1)?;
+    if count > 1 {
+        reserve_sources(&mut parent.source, count - 1)?;
+    }
     for source in &mut inner.source.0 {
         source
             .join
@@ -1550,7 +1552,8 @@ pub(crate) fn resolve_from_term_to_cte(
         let names = if declared.0.is_empty() {
             inferred
         } else {
-            if inferred.0.len() != declared.0.len() {
+            // A failed bare-star expansion leaves no expression list.
+            if !inferred.0.is_empty() && inferred.0.len() != declared.0.len() {
                 let suffix = format!(
                     " has {} values for {} columns",
                     inferred.0.len(),

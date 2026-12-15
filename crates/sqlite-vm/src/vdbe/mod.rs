@@ -25,6 +25,7 @@ use core::sqliteint::{
     ArgumentAuxDataStore, ConflictAction, DbError, DbId, DbResult, ResultCode,
     StatementAuxDataStore, SubProgramId,
 };
+use core::util::VList;
 use storage::btree::BtCursor;
 
 use crate::exec::exit::{abort_execution, AbortEffects, AbortError, Progress};
@@ -397,6 +398,7 @@ pub struct VmState {
     frame: Frame,
     parents: Vec<ParentFrame>,
     bindings: Vec<Mem<'static>>,
+    variable_names: VList,
     saved_sql: Option<Arc<[u8]>>,
     status: Status,
     statement_time: Option<i64>,
@@ -417,6 +419,7 @@ impl VmState {
         program.require_linked_root()?;
         Ok(Self {
             bindings: slots(program.layout().parameters, || host.make_cell())?,
+            variable_names: VList::default(),
             saved_sql: program.metadata().sql.clone(),
             frame: Frame::new(program, host)?,
             parents: Vec::new(),
@@ -555,6 +558,14 @@ impl VmState {
 
     pub fn bindings(&self) -> &[Mem<'static>] {
         &self.bindings
+    }
+
+    pub(crate) fn variable_names(&self) -> &VList {
+        &self.variable_names
+    }
+
+    pub(crate) fn set_variable_names(&mut self, names: VList) {
+        self.variable_names = names;
     }
 
     pub(crate) fn current_row(&self) -> Option<&[Mem<'static>]> {

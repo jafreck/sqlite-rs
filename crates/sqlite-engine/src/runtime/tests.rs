@@ -16,6 +16,229 @@ fn memory() -> ConnectionRuntime {
 }
 
 #[test]
+fn live_sql_backup_reloads_rows_and_column_metadata() {
+    use crate::main::part_02::{sqlite3_file_control, FileControlRequest, TableColumnMetadata};
+    use storage::backup::BackupStep;
+
+    let mut source = memory();
+    let mut destination = memory();
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&changes);
+    super::super::sqlite3_update_hook(
+        source.connection_mut(),
+        Some(Arc::new(move |event| {
+            recorded.lock().unwrap().push((
+                event.op,
+                event.database.to_vec(),
+                event.table.to_vec(),
+                event.rowid,
+            ));
+        })),
+    );
+    source
+        .exec(
+            Some(
+                b"CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT COLLATE NOCASE NOT NULL);
+                  INSERT INTO t VALUES(7, 'backed up');
+                  CREATE TEMP TABLE t(label BLOB);",
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        *changes.lock().unwrap(),
+        [(ChangeOp::Insert, b"main".to_vec(), b"t".to_vec(), 7)]
+    );
+    let mut metadata = TableColumnMetadata::default();
+    assert_eq!(
+        source.table_column_metadata(None, b"t", Some(b"LABEL"), &mut metadata),
+        ResultCode::OK
+    );
+    assert_eq!(metadata.declared_type.as_deref(), Some(b"BLOB".as_slice()));
+
+    let mut version = u32::MAX;
+    sqlite3_file_control(
+        source.connection_mut(),
+        Some(b"main"),
+        FileControlRequest::DataVersion(&mut version),
+    )
+    .unwrap();
+    assert_ne!(version, u32::MAX);
+
+    let mut backup = Some(
+        ConnectionBackup::init(
+            destination.connection_mut(),
+            b"main",
+            source.connection_mut(),
+            b"main",
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        destination.backup_step(&mut source, backup.as_mut().unwrap(), -1).unwrap(),
+        BackupStep::Done
+    );
+    assert_eq!(source.close_v2(), ResultCode::OK);
+    assert!(!source.is_closed());
+    destination.backup_finish(&mut source, &mut backup).unwrap();
+    assert!(source.is_closed());
+
+    assert_eq!(
+        destination.table_column_metadata(Some(b"MAIN"), b"t", Some(b"label"), &mut metadata),
+        ResultCode::OK
+    );
+    assert_eq!(
+        metadata,
+        TableColumnMetadata {
+            declared_type: Some(b"TEXT".to_vec()),
+            collation: Some(b"NOCASE".to_vec()),
+            not_null: true,
+            ..Default::default()
+        }
+    );
+    let crate::table::GetTableOutcome::Table(result) = crate::table::sqlite3_get_table(
+        &mut destination,
+        Some(b"SELECT label FROM t WHERE id=7"),
+    )
+    .unwrap()
+    else {
+        panic!("expected the copied row");
+    };
+    assert_eq!(result.cells, [Some(b"label".to_vec()), Some(b"backed up".to_vec())]);
+
+    assert_eq!(
+        destination.table_column_metadata(None, b"t", Some(b"missing"), &mut metadata),
+        ResultCode::ERROR
+    );
+    assert_eq!(metadata, TableColumnMetadata::default());
+    assert_eq!(
+        sqlite3_errmsg(Some(destination.connection())),
+        b"no such table column: t.missing"
+    );
+    assert_eq!(destination.close(), ResultCode::OK);
+}
+
+#[test]
+fn recursive_cte_star_preserves_anchor_diagnostic_unless_width_differs() {
+    let mut db = memory();
+    for (sql, expected) in [
+        (
+            b"WITH RECURSIVE c(i) AS (SELECT * UNION ALL SELECT i+1 FROM c WHERE i<10) SELECT i FROM c".as_slice(),
+            b"no tables specified".as_slice(),
+        ),
+        (
+            b"WITH RECURSIVE c(i) AS (SELECT 5,* UNION ALL SELECT i+1 FROM c WHERE i<10) SELECT i FROM c",
+            b"no tables specified",
+        ),
+        (
+            b"WITH RECURSIVE c(i,j) AS (SELECT 5,* UNION ALL SELECT i+1,11 FROM c WHERE i<10) SELECT i FROM c",
+            b"table c has 1 values for 2 columns",
+        ),
+    ] {
+        assert_eq!(db.exec(Some(sql), None).unwrap_err().message_bytes(), expected);
+    }
+}
+
+#[test]
+fn invalid_alias_after_cte_wildcard_reports_the_syntax_error() {
+    let mut db = memory();
+    let sql = b"WITH i(x) AS (
+        VALUES(1) UNION ALL SELECT x+1 FRO, a.b,O. * ,I\xc2\xaci O, a.b,O. * ORDER BY 1
+      )
+      SELECT x,O. * O FROM i \xc2\xacI,I? 10;";
+    assert_eq!(
+        db.exec(Some(sql), None).unwrap_err().message_bytes(),
+        b"near \"O\": syntax error"
+    );
+    assert_eq!(
+        db.exec(Some(b"SELECT nonexistent.* FROM nonexistent"), None)
+            .unwrap_err()
+            .message_bytes(),
+        b"no such table: nonexistent"
+    );
+}
+
+#[test]
+fn flattening_nested_ctes_enforces_the_from_term_limit() {
+    let mut db = memory();
+    let sql = b"
+        WITH RECURSIVE c AS NOT MATERIALIZED (
+            WITH RECURSIVE c AS NOT MATERIALIZED (
+                WITH RECURSIVE c AS NOT MATERIALIZED (
+                    WITH RECURSIVE c AS NOT MATERIALIZED (
+                        WITH c AS (VALUES(0))
+                        SELECT 1 FROM c LEFT JOIN c ON ltrim(1)
+                    )
+                    SELECT 1 FROM c,c,c,c,c,c,c,c,c
+                )
+                SELECT 2 FROM c,c,c,c,c,c,c,c,c
+            )
+            SELECT 3 FROM c,c,c,c,c,c,c,c,c
+        )
+        SELECT 4 FROM c,c,c,c,c,c,c,c,c";
+    assert_eq!(
+        db.exec(Some(sql), None).unwrap_err().message_bytes(),
+        b"too many FROM clause terms, max: 200"
+    );
+}
+
+#[test]
+fn legacy_trace_preserves_fts4_shadow_sql_and_order() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE VIRTUAL TABLE x1 USING fts4;
+              INSERT INTO x1 VALUES('Cloudy, with a high near 16');
+              INSERT INTO x1 VALUES('Wind chill values as low as -13');",
+        ),
+        None,
+    )
+    .unwrap();
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&traces);
+    super::super::sqlite3_trace(
+        &mut db.db,
+        Some(Arc::new(move |sql| recorded.lock().unwrap().push(sql.to_vec()))),
+    );
+    for (sql, expected) in [
+        (
+            b"INSERT INTO x1 VALUES('North northwest wind between 8 and 14 mph');".as_slice(),
+            [
+                b"-- DELETE FROM 'main'.'x1_segdir' WHERE level = ?".as_slice(),
+                b"-- INSERT INTO 'main'.'x1_content' VALUES(?,(?))",
+                b"-- REPLACE INTO 'main'.'x1_docsize' VALUES(?,?)",
+                b"-- SELECT value FROM 'main'.'x1_stat' WHERE id=?",
+                b"-- REPLACE INTO 'main'.'x1_stat' VALUES(?,?)",
+                b"-- SELECT (SELECT max(idx) FROM 'main'.'x1_segdir' WHERE level = ?) + 1",
+                b"-- SELECT coalesce((SELECT max(blockid) FROM 'main'.'x1_segments') + 1, 1)",
+                b"-- REPLACE INTO 'main'.'x1_segdir' VALUES(?,?,?,?,?,?)",
+                b"-- SELECT level, idx, end_block FROM 'main'.'x1_segdir' WHERE level BETWEEN ? AND ? ORDER BY level DESC, idx ASC",
+            ]
+            .as_slice(),
+        ),
+        (
+            b"INSERT INTO x1(x1) VALUES('optimize');",
+            [
+                b"-- SELECT ? UNION SELECT level / (1024 * ?) FROM 'main'.'x1_segdir'".as_slice(),
+                b"-- SELECT idx, start_block, leaves_end_block, end_block, root FROM 'main'.'x1_segdir' WHERE level BETWEEN ? AND ?ORDER BY level DESC, idx ASC",
+                b"-- SELECT max(level) FROM 'main'.'x1_segdir' WHERE level BETWEEN ? AND ?",
+                b"-- SELECT coalesce((SELECT max(blockid) FROM 'main'.'x1_segments') + 1, 1)",
+                b"-- DELETE FROM 'main'.'x1_segdir' WHERE level BETWEEN ? AND ?",
+                b"-- REPLACE INTO 'main'.'x1_segdir' VALUES(?,?,?,?,?,?)",
+            ]
+            .as_slice(),
+        ),
+    ] {
+        db.exec(Some(sql), None).unwrap();
+        let actual = std::mem::take(&mut *traces.lock().unwrap());
+        assert_eq!(
+            actual.iter().map(|sql| String::from_utf8_lossy(sql)).collect::<Vec<_>>(),
+            std::iter::once(sql).chain(expected.iter().copied()).map(String::from_utf8_lossy).collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[test]
 fn update_from_row_value_keeps_correlated_aggregate_at_the_outer_level() {
     let mut db = memory();
     db.exec(

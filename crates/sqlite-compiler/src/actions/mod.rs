@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use core::sqliteint::*;
 use syntax::parse::part_01::{
-    attach_with_to_select, parser_double_link_select, Minor, ParseError, Reduction, Rule,
+    attach_with_to_select, parser_double_link_select, Minor, ParseError, Reduction,
+    ReductionDiagnostic, Rule,
     StackEntry,
 };
 use syntax::parse::*;
@@ -118,6 +119,20 @@ pub(super) fn internal(message: &'static str) -> DbError {
 
 fn sql_error(message: &'static str) -> DbError {
     DbError::new(ResultCode::ERROR, message)
+}
+
+fn report_sql_reduction_result<'sql>(
+    ctx: &mut Context<'_, 'sql, '_>,
+    result: DbResult<()>,
+) -> Result<(), ParseError> {
+    if let Err(error) = result {
+        if !ctx.is_latched_sql_error(&error) {
+            return Err(error.into());
+        }
+        // Lemon can still report a syntax error on this lookahead.
+        ctx.report_reduction_diagnostic(ReductionDiagnostic::Recorded(error.into()));
+    }
+    Ok(())
 }
 
 fn nt<'sql>(value: Value<'sql>) -> Minor<'sql, Value<'sql>> {
@@ -276,7 +291,8 @@ impl CompileActions for CompilerActions {
         let look = reduction.lookahead.token;
         if reduction.rule == Rule::FINISH_STATEMENT {
             if !ctx.tail().mode.is_special() {
-                catalog::finish_coding(ctx, self)?;
+                let result = catalog::finish_coding(ctx, self);
+                report_sql_reduction_result(ctx, result)?;
             }
             return Ok(Minor::Empty);
         }
@@ -337,7 +353,7 @@ impl CompileActions for CompilerActions {
                     SubqueryServices::select(self, ctx, &mut select, &mut dest)
                 })();
                 output::select_delete(*select);
-                result?;
+                report_sql_reduction_result(ctx, result)?;
                 Minor::Empty
             }
             85..=87 => {

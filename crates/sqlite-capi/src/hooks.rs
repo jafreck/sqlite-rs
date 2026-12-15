@@ -566,6 +566,25 @@ mod tests {
 
     #[test]
     fn scalar_callback_can_run_nested_sql_on_the_same_connection() {
+        use crate::statement::sqlite3_bind_int64;
+        use std::ffi::CStr;
+
+        unsafe extern "C" fn trace(arg: *mut c_void, sql: *const c_char) {
+            let traces = unsafe { &mut *arg.cast::<Vec<Vec<u8>>>() };
+            traces.push(unsafe { CStr::from_ptr(sql) }.to_bytes().to_vec());
+        }
+
+        unsafe extern "C" fn trace_v2(
+            kind: c_uint,
+            arg: *mut c_void,
+            _: *mut c_void,
+            sql: *mut c_void,
+        ) -> c_int {
+            assert_eq!(kind, SQLITE_TRACE_STMT as c_uint);
+            unsafe { trace(arg, sql.cast()) };
+            0
+        }
+
         unsafe extern "C" fn sum(
             ctx: *mut sqlite3_context,
             _: c_int,
@@ -576,7 +595,7 @@ mod tests {
                 let mut statement = ptr::null_mut();
                 let rc = sqlite3_prepare_v2(
                     db,
-                    c"SELECT sum(a) FROM t".as_ptr(),
+                    c"SELECT sum(a) + coalesce(:inner, 0)\nFROM t".as_ptr(),
                     -1,
                     &mut statement,
                     ptr::null_mut(),
@@ -618,22 +637,48 @@ mod tests {
                 ),
                 ResultCode::OK.0,
             );
-            assert_eq!(
-                sqlite3_prepare_v2(
-                    db,
-                    c"SELECT nested_sum() + a FROM t ORDER BY a".as_ptr(),
-                    -1,
-                    &mut statement,
-                    ptr::null_mut(),
+            for (legacy, outer, nested) in [
+                (
+                    true,
+                    b"SELECT nested_sum() + a + 0 FROM t ORDER BY a".as_slice(),
+                    b"-- SELECT sum(a) + coalesce(:inner, 0)\n-- FROM t".as_slice(),
                 ),
-                ResultCode::OK.0,
-            );
-            for value in [7, 8, 9] {
-                assert_eq!(sqlite3_step(statement), ResultCode::ROW.0);
-                assert_eq!(sqlite3_column_int64(statement, 0), value);
+                (
+                    false,
+                    b"SELECT nested_sum() + a + :outer FROM t ORDER BY a",
+                    b"-- SELECT sum(a) + coalesce(:inner, 0)\nFROM t",
+                ),
+            ] {
+                let mut traces: Vec<Vec<u8>> = Vec::new();
+                let arg = ptr::from_mut(&mut traces).cast();
+                if legacy {
+                    sqlite3_trace(db, Some(trace), arg);
+                } else {
+                    assert_eq!(
+                        sqlite3_trace_v2(db, SQLITE_TRACE_STMT as c_uint, Some(trace_v2), arg),
+                        ResultCode::OK.0,
+                    );
+                }
+                assert_eq!(
+                    sqlite3_prepare_v2(
+                        db,
+                        c"SELECT nested_sum() + a + :outer FROM t ORDER BY a".as_ptr(),
+                        -1,
+                        &mut statement,
+                        ptr::null_mut(),
+                    ),
+                    ResultCode::OK.0,
+                );
+                assert_eq!(sqlite3_bind_int64(statement, 1, 0), ResultCode::OK.0);
+                for value in [7, 8, 9] {
+                    assert_eq!(sqlite3_step(statement), ResultCode::ROW.0);
+                    assert_eq!(sqlite3_column_int64(statement, 0), value);
+                }
+                assert_eq!(sqlite3_step(statement), ResultCode::DONE.0);
+                assert_eq!(sqlite3_finalize(statement), ResultCode::OK.0);
+                sqlite3_trace_v2(db, 0, None, ptr::null_mut());
+                assert_eq!(traces, [outer, nested, nested, nested]);
             }
-            assert_eq!(sqlite3_step(statement), ResultCode::DONE.0);
-            assert_eq!(sqlite3_finalize(statement), ResultCode::OK.0);
             assert_eq!(sqlite3_close(db), ResultCode::OK.0);
             send.send(()).unwrap();
         });
