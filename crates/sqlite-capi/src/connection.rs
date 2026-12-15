@@ -1185,7 +1185,7 @@ pub unsafe extern "C" fn sqlite3_file_control(
         return misuse("file_control requires a connection");
     };
     let schema = unsafe { c_bytes(schema) };
-    let callback_version = if op == SQLITE_FCNTL_DATA_VERSION {
+    let callback_read = if matches!(op, SQLITE_FCNTL_DATA_VERSION | SQLITE_FCNTL_VFS_POINTER) {
         db.with_file_control_runtime(|runtime| {
             let connection = runtime.connection();
             let tree = part_02::db_name_to_btree(connection, schema)
@@ -1193,19 +1193,29 @@ pub unsafe extern "C" fn sqlite3_file_control(
             if arg.is_null() {
                 return Err(DbError::new(
                     ResultCode::MISUSE,
-                    "file_control requires a version output",
+                    if op == SQLITE_FCNTL_DATA_VERSION {
+                        "file_control requires a version output"
+                    } else {
+                        "file_control requires an argument for this operation"
+                    },
                 ));
             }
-            // The outer VFS call borrows the file, not the pager's version.
+            // Both reads use pager metadata, not the file lent to xFileControl.
             let guard = tree.enter(&connection.locks)?;
-            let version = storage::btree::mutation::pager_diagnostics(tree, &guard)?.data_version;
-            unsafe { arg.cast::<c_uint>().write(version) };
+            if op == SQLITE_FCNTL_VFS_POINTER {
+                let vfs = c_vfs::c_record(tree.pager_vfs(&guard)?)?;
+                unsafe { arg.cast::<*mut sqlite3_vfs>().write(vfs) };
+            } else {
+                let version =
+                    storage::btree::mutation::pager_diagnostics(tree, &guard)?.data_version;
+                unsafe { arg.cast::<c_uint>().write(version) };
+            }
             Ok(())
         })
     } else {
         None
     };
-    if let Some(result) = callback_version {
+    if let Some(result) = callback_read {
         return code(result.inspect_err(|error| {
             if error.code == ResultCode::MISUSE {
                 log(error.code, error.message_bytes());

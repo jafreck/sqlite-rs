@@ -1420,10 +1420,10 @@ mod tests {
     };
     use crate::exec::sqlite3_exec;
     use crate::sqlite3::{
-        sqlite3, sqlite3_stmt, SQLITE_ERROR, SQLITE_FCNTL_DATA_VERSION, SQLITE_LIMIT_COLUMN,
-        SQLITE_LIMIT_LENGTH, SQLITE_OK,
-        SQLITE_OPEN_CREATE, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_READWRITE,
-        SQLITE_ROW, SQLITE_STMTSTATUS_VM_STEP,
+        sqlite3, sqlite3_stmt, SQLITE_ERROR, SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_VFS_POINTER,
+        SQLITE_LIMIT_COLUMN, SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_OPEN_CREATE,
+        SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_READWRITE, SQLITE_ROW,
+        SQLITE_STMTSTATUS_VM_STEP,
     };
     use crate::statement::{
         sqlite3_bind_int, sqlite3_bind_parameter_count, sqlite3_bind_parameter_index,
@@ -1460,6 +1460,7 @@ mod tests {
         filenames: [*const c_char; 3],
         table_column: (c_int, *const c_char, *const c_char, c_int),
         data_versions: [(c_int, u32); 3],
+        vfs_pointers: [(c_int, *mut sqlite3_vfs); 3],
     }
 
     thread_local! {
@@ -1537,6 +1538,15 @@ mod tests {
                         schema,
                         SQLITE_FCNTL_DATA_VERSION,
                         ptr::from_mut(version).cast(),
+                    )
+                };
+                let (rc, vfs) = &mut queries.vfs_pointers[index];
+                *rc = unsafe {
+                    sqlite3_file_control(
+                        queries.db,
+                        schema,
+                        SQLITE_FCNTL_VFS_POINTER,
+                        ptr::from_mut(vfs).cast(),
                     )
                 };
             }
@@ -1694,6 +1704,7 @@ mod tests {
                     filenames: [ptr::null(); 3],
                     table_column: (-1, ptr::null(), ptr::null(), -1),
                     data_versions: [(-1, u32::MAX); 3],
+                    vfs_pointers: [(-1, ptr::null_mut()); 3],
                 };
                 assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
                 let vm_steps = sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_VM_STEP, 0);
@@ -1727,6 +1738,15 @@ mod tests {
                 assert_eq!(
                     output.data_versions,
                     [(SQLITE_OK, version), (SQLITE_OK, version), (SQLITE_ERROR, u32::MAX)]
+                );
+                let selected_vfs = ptr::from_mut(vfs.0.as_mut());
+                assert_eq!(
+                    output.vfs_pointers,
+                    [
+                        (SQLITE_OK, selected_vfs),
+                        (SQLITE_OK, selected_vfs),
+                        (SQLITE_ERROR, ptr::null_mut()),
+                    ]
                 );
                 let (rc, kind, coll, pk) = output.table_column;
                 assert_eq!((rc, c_bytes(kind), c_bytes(coll), pk),
