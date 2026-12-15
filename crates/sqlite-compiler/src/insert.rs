@@ -52,7 +52,7 @@ use crate::upsert::{
     prepare_upsert_update, reject_explicit_nulls, upsert_analyze_target, upsert_next_is_ipk,
     upsert_of_index,
 };
-use crate::wherecode::WhereLowerer;
+use crate::wherecode::{append_source_name, ExplainSourceName, WhereLowerer};
 use crate::whereint::PlanningTable;
 
 type Context<'a, 'b, 'c> = CompileContext<'a, 'b, 'c>;
@@ -727,12 +727,12 @@ fn expr_list_has_collate(list: &ExprList) -> bool {
         .any(|item| item.expr.flags.contains(ExprFlags::COLLATE))
 }
 
-fn values_coroutine(select: &Select) -> Option<&Subquery> {
+fn values_coroutine(select: &Select) -> Option<(&SrcItem, &Subquery)> {
     let [source] = select.source.0.as_slice() else {
         return None;
     };
     match &source.binding {
-        SourceBinding::Subquery(subquery) if source.via_coroutine => Some(subquery),
+        SourceBinding::Subquery(subquery) if source.via_coroutine => Some((source, subquery)),
         _ => None,
     }
 }
@@ -741,7 +741,7 @@ pub(crate) fn sqlite3_multi_values_end(
     context: &mut Context<'_, '_, '_>,
     select: &Select,
 ) -> DbResult<()> {
-    if let Some(subquery) = values_coroutine(select) {
+    if let Some((_, subquery)) = values_coroutine(select) {
         let entry = subquery
             .materialize_entry
             .ok_or_else(|| internal("missing VALUES entry"))?;
@@ -2528,7 +2528,14 @@ fn select_input<S: DmlServices>(
     select: &mut Select,
 ) -> DbResult<Option<InsertInput<'static>>> {
     if select.prior.is_none() {
-        if let Some(subquery) = values_coroutine(select) {
+        if let Some((source, subquery)) = values_coroutine(select) {
+            if context.explain_mode() == 2 {
+                let mut detail = Vec::new();
+                detail.try_reserve_exact(b"SCAN ".len())?;
+                detail.extend_from_slice(b"SCAN ");
+                append_source_name(&mut detail, source, ExplainSourceName::AliasFirst)?;
+                context.with_vdbe(|vdbe| vdbe.explain(false, false, Arc::from(detail)))?;
+            }
             return Ok(Some(InsertInput::Coroutine {
                 first: subquery
                     .result_register

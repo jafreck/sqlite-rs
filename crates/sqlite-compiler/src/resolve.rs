@@ -2091,8 +2091,18 @@ impl<'a, 'scope, S: ResolverServices> Resolver<'a, 'scope, S> {
                 table: Some(table),
                 ..SrcItem::default()
             };
-            let (_, db) = self.services.source_table(compile, &item)?;
-            if db != Some(DbId::TEMP) {
+            let temp_schema = compile
+                .connection()
+                .databases
+                .get(DbId::TEMP.index())
+                .map(|db| db.schema);
+            let (descriptor, db) = self.services.source_table(compile, &item)?;
+            // A CREATE TABLE draft has a schema even before it has a catalog slot.
+            let is_temp = match db {
+                Some(db) => db == DbId::TEMP,
+                None => temp_schema == Some(descriptor.schema),
+            };
+            if !is_temp {
                 flags.insert(NameFlags::FROM_DDL);
             }
             source.0.try_reserve_exact(1)?;

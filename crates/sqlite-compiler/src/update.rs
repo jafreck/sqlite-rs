@@ -1180,7 +1180,9 @@ fn lower_update<S: DmlServices>(
                     op(context, Opcode::RowData, [Cursor(cursor), Reg(reg), ZERO])?;
                 }
             }
-            if !table.is_view {
+            // UPDATE FROM places a view's column values in the work table.
+            // A plain view UPDATE stores only rowids and must seek its snapshot.
+            if !table.is_view || !from {
                 key.seek(context, update.cursors.data, skip)?;
             }
             finish_seek = false;

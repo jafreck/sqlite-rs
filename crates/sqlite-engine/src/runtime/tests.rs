@@ -68,6 +68,53 @@ fn update_from_row_value_survives_flattening_a_union_all_view() {
 }
 
 #[test]
+fn instead_of_update_reads_each_matching_view_row() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(id INTEGER PRIMARY KEY, label, value);
+              INSERT INTO t VALUES (1,'one',10), (2,'two',20), (3,'three',30);
+              CREATE VIEW v AS SELECT id,label,value FROM t;
+              CREATE TRIGGER tr INSTEAD OF UPDATE ON v BEGIN
+                UPDATE t SET value = new.value || ':' || new.label WHERE id = old.id;
+              END;
+              UPDATE v SET value = value + 1 WHERE id IN (1,3);",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut values = Vec::new();
+    db.exec(
+        Some(b"SELECT value FROM t ORDER BY id"),
+        Some(&mut |_, _, row| {
+            values.push(row.unwrap()[0].clone());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        values,
+        [b"11:one".as_slice(), b"20", b"31:three"].map(|value| Some(value.to_vec()))
+    );
+}
+
+#[test]
+fn explain_insert_reports_the_streamed_values_scan() {
+    let mut db = memory();
+    db.exec(Some(b"CREATE TABLE t(a,b)"), None).unwrap();
+    let mut details = Vec::new();
+    db.exec(
+        Some(b"EXPLAIN QUERY PLAN INSERT INTO t VALUES (1,2), (3,4), (7,8)"),
+        Some(&mut |_, _, row| {
+            details.push(row.unwrap()[3].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(details, [b"SCAN 3-ROW VALUES CLAUSE"]);
+}
+
+#[test]
 fn values_resolves_truth_keywords_against_the_outer_query_in_every_row() {
     let mut db = memory();
     db.exec(
@@ -168,6 +215,56 @@ fn minmax_functions_resolve_collation_on_statement_local_values_columns() {
     )
     .unwrap();
     assert_eq!(rows, [b"1", b"2", b"3", b"4", b"5", b"6", b"B"]);
+}
+
+#[test]
+fn direct_only_functions_are_allowed_in_temp_generated_columns_and_checks() {
+    use crate::main::part_01::{sqlite3_create_function, FunctionCallbacks};
+    use core::sqliteint::{Value, SQLITE_FUNC_CONSTANT, SQLITE_FUNC_DIRECT};
+
+    let mut db = memory();
+    assert_eq!(
+        sqlite3_create_function(
+            &mut db.db,
+            b"direct_value",
+            1,
+            Encoding::Utf8 as u32 | SQLITE_FUNC_CONSTANT | SQLITE_FUNC_DIRECT,
+            FunctionCallbacks::Scalar(Arc::new(|ctx, _| {
+                ctx.set_result(Value::Integer(1));
+            })),
+        ),
+        ResultCode::OK
+    );
+    db.exec(Some(b"PRAGMA trusted_schema=OFF"), None).unwrap();
+    for sql in [
+        b"CREATE TABLE permanent(a, b AS (direct_value(a)))".as_slice(),
+        b"CREATE TABLE permanent(a CHECK(direct_value(a)))",
+    ] {
+        let error = db.exec(Some(sql), None).unwrap_err();
+        assert_eq!(
+            error,
+            DbError::new(ResultCode::ERROR, "unsafe use of direct_value()")
+        );
+    }
+
+    db.exec(
+        Some(
+            b"CREATE TEMP TABLE local(a CHECK(direct_value(a)), b AS (direct_value(a)));
+              INSERT INTO local(a) VALUES (9);",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(b"SELECT a,b FROM local"),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap().to_vec());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [vec![Some(b"9".to_vec()), Some(b"1".to_vec())]]);
 }
 
 #[test]
