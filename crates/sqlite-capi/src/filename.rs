@@ -3,7 +3,8 @@
 use super::Handle;
 use crate::library::{c_bytes, log, misuse};
 use crate::sqlite3::{sqlite3, sqlite3_filename};
-use core::sqliteint::{DbError, DbResult, ResultCode};
+use core::sqliteint::{DbError, DbResult, IntegerParse, ResultCode};
+use core::util::{atoi, dec_or_hex_to_i64};
 use engine::main::part_02::{self, CreatedFilename, Filename};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int};
@@ -175,6 +176,46 @@ pub unsafe extern "C" fn sqlite3_uri_parameter(
     unsafe { parameters(name) }
         .find_map(|(name, value)| (unsafe { c_bytes(name) } == Some(key)).then_some(value))
         .unwrap_or(ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_uri_boolean(
+    name: sqlite3_filename,
+    key: *const c_char,
+    default: c_int,
+) -> c_int {
+    let value = unsafe { c_bytes(sqlite3_uri_parameter(name, key)) };
+    let enabled = match value {
+        Some(value) if value.first().is_some_and(u8::is_ascii_digit) => atoi(value) != 0,
+        Some(value)
+            if [b"yes".as_slice(), b"on", b"true"]
+                .iter()
+                .any(|word| value.eq_ignore_ascii_case(word)) =>
+        {
+            true
+        }
+        Some(value)
+            if [b"no".as_slice(), b"off", b"false"]
+                .iter()
+                .any(|word| value.eq_ignore_ascii_case(word)) =>
+        {
+            false
+        }
+        _ => default != 0,
+    };
+    c_int::from(enabled)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_uri_int64(
+    name: sqlite3_filename,
+    key: *const c_char,
+    default: i64,
+) -> i64 {
+    match unsafe { c_bytes(sqlite3_uri_parameter(name, key)) }.map(dec_or_hex_to_i64) {
+        Some(IntegerParse::Exact(value)) => value,
+        _ => default,
+    }
 }
 
 #[unsafe(no_mangle)]

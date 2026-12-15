@@ -16,7 +16,7 @@ use super::sqlite3::{
 use crate::connection::{c_vfs, filename};
 use crate::{
     backup, blob, connection, exec, extensions, functions, hooks, image, library, mutex,
-    sqlite3 as public_abi, statement, variadic,
+    sqlite3 as public_abi, statement, string, variadic,
 };
 use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void};
 
@@ -453,6 +453,8 @@ implemented_slots! {
         filename_journal => sqlite3_filename_journal,
         filename_wal => sqlite3_filename_wal,
         free_filename => sqlite3_free_filename,
+        uri_boolean => sqlite3_uri_boolean,
+        uri_int64 => sqlite3_uri_int64,
         uri_key => sqlite3_uri_key,
         uri_parameter => sqlite3_uri_parameter,
     }
@@ -623,12 +625,28 @@ implemented_slots! {
         stmt_status => sqlite3_stmt_status,
     }
     variadic {
+        str_vappendf => sqlite3_str_vappendf,
         vmprintf => sqlite3_vmprintf,
         xvsnprintf => sqlite3_vsnprintf,
+    }
+    string {
+        result_str => sqlite3_result_str,
+        str_append => sqlite3_str_append,
+        str_appendall => sqlite3_str_appendall,
+        str_appendchar => sqlite3_str_appendchar,
+        str_errcode => sqlite3_str_errcode,
+        str_finish => sqlite3_str_finish,
+        str_free => sqlite3_str_free,
+        str_length => sqlite3_str_length,
+        str_new => sqlite3_str_new,
+        str_reset => sqlite3_str_reset,
+        str_truncate => sqlite3_str_truncate,
+        str_value => sqlite3_str_value,
     }
     declarations {
         db_config => sqlite3_db_config,
         mprintf => sqlite3_mprintf,
+        str_appendf => sqlite3_str_appendf,
         test_control => sqlite3_test_control,
         xsnprintf => sqlite3_snprintf,
     }

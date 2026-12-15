@@ -14,6 +14,7 @@ mod library;
 mod mutex;
 mod rtree;
 mod statement;
+mod string;
 mod variadic;
 
 pub mod sqlite3;

@@ -554,15 +554,29 @@ impl ForeignFile {
         unsafe { (*self.pointer()).pMethods }
     }
     fn native(&self) -> bool {
-        ptr::eq(self.methods(), &NATIVE_IO)
+        self.native_origin
+            && (ptr::eq(self.methods(), &NATIVE_IO) || ptr::eq(self.methods(), &NATIVE_SHM_IO))
     }
     fn native_shm(&self) -> bool {
-        // A forwarding xOpen may copy the native method table and override
-        // ordinary I/O. Use the typed SHM port only for the native allocation
-        // with no foreign SHM table; ordinary I/O still uses the copied table.
-        self.native()
-            || (self.native_origin
-                && unsafe { (*self.methods()).iVersion == NATIVE_IO.iVersion })
+        if !self.native_origin {
+            return false;
+        }
+        let methods = self.methods();
+        // Only inspect the version-2 fields if the wrapper retained them.
+        // The native barrier marks the typed SHM port when no raw mapping is
+        // provided; an explicit downgrade or replacement takes precedence.
+        unsafe {
+            (*methods).iVersion >= 2
+                && (*methods).xShmMap.is_none()
+                && (*methods).xShmLock.is_none()
+                && (*methods).xShmUnmap.is_none()
+                && (*methods).xShmBarrier.is_some_and(|barrier| {
+                    std::ptr::fn_addr_eq(
+                        barrier,
+                        native_shm_barrier as unsafe extern "C" fn(*mut sqlite3_file),
+                    )
+                })
+        }
     }
     fn native_file(&mut self) -> &mut dyn VfsFile {
         // The original method table or the forwarding-open scope identifies
@@ -1027,11 +1041,14 @@ unsafe extern "C" fn native_open(
             })
             .transpose()?;
         let (file, flags) = unsafe { native(vfs) }.open(path.as_ref(), flags)?;
+        let methods = if file.io_methods().shared_memory {
+            &NATIVE_SHM_IO
+        } else {
+            &NATIVE_IO
+        };
         unsafe {
             output.cast::<NativeFile>().write(NativeFile {
-                base: sqlite3_file {
-                    pMethods: &NATIVE_IO,
-                },
+                base: sqlite3_file { pMethods: methods },
                 file: std::mem::ManuallyDrop::new(file),
             });
             if !out_flags.is_null() {
@@ -1312,8 +1329,18 @@ unsafe extern "C" fn native_device(file: *mut sqlite3_file) -> c_int {
     unsafe { native_file(file) }.device_characteristics() as c_int
 }
 
-// Native shared memory is file-backed, not a raw mapped address. The adapter
-// uses the typed SHM port when this table is forwarded, including by copy.
+unsafe extern "C" fn native_shm_barrier(file: *mut sqlite3_file) {
+    unsafe { (**(*file.cast::<NativeFile>()).file).shm_barrier() };
+}
+
+// Native shared memory is file-backed, not a raw mapped address. A forwarding
+// table must retain both the version and the native barrier to use typed SHM.
+static NATIVE_SHM_IO: sqlite3_io_methods = sqlite3_io_methods {
+    iVersion: 2,
+    xShmBarrier: Some(native_shm_barrier),
+    ..NATIVE_IO
+};
+
 static NATIVE_IO: sqlite3_io_methods = sqlite3_io_methods {
     iVersion: 1,
     xClose: Some(native_close),

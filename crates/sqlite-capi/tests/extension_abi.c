@@ -30,6 +30,62 @@ static void utf16_error(sqlite3_context *context, int argc, sqlite3_value **argv
     sqlite3_result_error16(context, message, length);
 }
 
+static void string_result(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    (void)argc;
+    (void)argv;
+    sqlite3_str *str = sqlite3_str_new(sqlite3_context_db_handle(context));
+    const char bytes[] = {'x', '\0', 'y'};
+    sqlite3_str_append(str, bytes, sizeof(bytes));
+    sqlite3_result_str(context, str, SQLITE_XFER);
+    if (sqlite3_str_length(str) != 0) {
+        sqlite3_result_error(context, "string result did not detach its data", -1);
+    }
+    sqlite3_str_free(str);
+}
+
+static void append_format(sqlite3_str *str, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    sqlite3_str_vappendf(str, format, args);
+    va_end(args);
+}
+
+static int check_builders(sqlite3 *db) {
+    const char *params[] = {"flag", "oFf", "number", "0x2a", "unknown", "other"};
+    sqlite3_filename name = sqlite3_create_filename("db", "journal", "wal", 3, params);
+    int ok = name && sqlite3_uri_boolean(name, "flag", 1) == 0 &&
+             sqlite3_uri_boolean(name, "unknown", -1) == 1 &&
+             sqlite3_uri_boolean(name, "absent", 0) == 0 &&
+             sqlite3_uri_int64(name, "number", 0) == 42 &&
+             sqlite3_uri_int64(name, "unknown", -7) == -7;
+    sqlite3_free_filename(name);
+
+    sqlite3_str *str = sqlite3_str_new(db);
+    int printed = -1;
+    sqlite3_str_appendall(str, "tag");
+    sqlite3_str_appendf(str, ":%d", 42);
+    append_format(str, "%n", &printed);
+    sqlite3_str_appendchar(str, 2, '!');
+    sqlite3_str_truncate(str, 7);
+    ok = ok && printed == 6 && sqlite3_str_errcode(str) == SQLITE_OK &&
+         sqlite3_str_length(str) == 7 && strcmp(sqlite3_str_value(str), "tag:42!") == 0;
+    if (ok) sqlite3_str_value(str)[7] = '?';
+    char *text = sqlite3_str_finish(str);
+    ok = ok && text && strcmp(text, "tag:42!") == 0;
+    sqlite3_free(text);
+    int previous = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 16);
+    str = sqlite3_str_new(db);
+    sqlite3_str_appendchar(str, 100, 'x');
+    sqlite3_str_reset(str);
+    sqlite3_str_appendall(str, "still empty");
+    ok = ok && sqlite3_str_errcode(str) == SQLITE_TOOBIG && sqlite3_str_length(str) == 0;
+    text = sqlite3_str_finish(str);
+    ok = ok && text == NULL;
+    sqlite3_free(text);
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, previous);
+    return ok;
+}
+
 static int equal_text(void *arg, int left_len, const void *left, int right_len, const void *right) {
     (void)arg;
     (void)left_len;
@@ -45,11 +101,17 @@ int sqlite3_abiprobe_init(sqlite3 *db, char **error, const sqlite3_api_routines 
     if (!api->get_autocommit || !api->db_mutex || !api->mutex_enter ||
         !api->mutex_leave || !api->compileoption_used || !api->enable_shared_cache ||
         !api->realloc || !api->result_blob || !api->result_error16 || !api->db_name ||
-        !api->vfs_find || !api->vfs_register || !api->vfs_unregister || !api->create_collation_v2) {
+        !api->vfs_find || !api->vfs_register || !api->vfs_unregister || !api->create_collation_v2 ||
+        !api->uri_boolean || !api->uri_int64 || !api->str_new || !api->str_appendall || !api->str_reset ||
+        !api->str_append || !api->str_appendf || !api->str_vappendf ||
+        !api->str_appendchar || !api->str_truncate ||
+        !api->str_errcode || !api->str_length || !api->str_value || !api->str_finish ||
+        !api->str_free || !api->result_str) {
         return SQLITE_ERROR;
     }
     if (!sqlite3_get_autocommit(db) || !sqlite3_compileoption_used("THREADSAFE") ||
-        strcmp(sqlite3_db_name(db, 0), "main") != 0 || !sqlite3_vfs_find(NULL)) {
+        strcmp(sqlite3_db_name(db, 0), "main") != 0 || !sqlite3_vfs_find(NULL) ||
+        !check_builders(db)) {
         return SQLITE_ERROR;
     }
     sqlite3_mutex *mutex = sqlite3_db_mutex(db);
@@ -60,6 +122,9 @@ int sqlite3_abiprobe_init(sqlite3 *db, char **error, const sqlite3_api_routines 
     }
     if (result == SQLITE_OK) {
         result = sqlite3_create_function_v2(db, "abi_utf16_error", 1, SQLITE_UTF8, 0, utf16_error, 0, 0, 0);
+    }
+    if (result == SQLITE_OK) {
+        result = sqlite3_create_function_v2(db, "abi_string", 0, SQLITE_UTF8, 0, string_result, 0, 0, 0);
     }
     if (result == SQLITE_OK) {
         result = sqlite3_create_collation_v2(db, "abi_equal_text", SQLITE_UTF8, 0, equal_text, 0);

@@ -739,6 +739,7 @@ static void check_file_control(const char *prefix) {
 
 static sqlite3_vfs *base_vfs;
 static int vfs_main_opens;
+static int vfs_downgrade_shm;
 static const sqlite3_io_methods *base_file_methods;
 static sqlite3_io_methods forwarding_file_methods;
 
@@ -746,6 +747,7 @@ struct FileControlCheck {
     sqlite3 *db;
     const char *errmsg;
     int errcode;
+    int autocommit;
     int result;
 };
 
@@ -754,6 +756,7 @@ static int forwarding_control(sqlite3_file *file, int op, void *arg) {
         struct FileControlCheck *check = arg;
         assert(sqlite3_errcode(check->db) == check->errcode);
         assert(strcmp(sqlite3_errmsg(check->db), check->errmsg) == 0);
+        assert(sqlite3_get_autocommit(check->db) == check->autocommit);
         check->result = 0x514;
         return SQLITE_OK;
     }
@@ -773,6 +776,13 @@ static int forwarding_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *fil
         base_file_methods = file->pMethods;
         forwarding_file_methods = *base_file_methods;
         forwarding_file_methods.xFileControl = forwarding_control;
+        if (vfs_downgrade_shm) {
+            forwarding_file_methods.iVersion = 1;
+            forwarding_file_methods.xShmMap = NULL;
+            forwarding_file_methods.xShmLock = NULL;
+            forwarding_file_methods.xShmBarrier = NULL;
+            forwarding_file_methods.xShmUnmap = NULL;
+        }
         file->pMethods = &forwarding_file_methods;
     }
     return rc;
@@ -798,8 +808,12 @@ static void check_vfs_registry(const char *prefix) {
     assert(sqlite3_file_control(db, NULL, SQLITE_FCNTL_VFS_POINTER, &active) == SQLITE_OK);
     assert(active == &forwarding);
     assert(sqlite3_exec(db, "SELECT * FROM missing_vfs_table", NULL, NULL, NULL) == SQLITE_ERROR);
-    struct FileControlCheck custom = {db, "no such table: missing_vfs_table", SQLITE_ERROR, 0};
+    struct FileControlCheck custom = {db, "no such table: missing_vfs_table", SQLITE_ERROR, 1, 0};
     assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom.result == 0x514);
+    assert(sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK);
+    custom = (struct FileControlCheck){db, "not an error", SQLITE_OK, 0, 0};
+    assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom.result == 0x514);
+    assert(sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK);
     sqlite3_stmt *mode = NULL;
     assert(sqlite3_prepare_v2(db, "PRAGMA journal_mode=WAL", -1, &mode, NULL) == SQLITE_OK);
     assert(sqlite3_step(mode) == SQLITE_ROW);
@@ -807,6 +821,16 @@ static void check_vfs_registry(const char *prefix) {
     assert(sqlite3_finalize(mode) == SQLITE_OK);
     assert(sqlite3_exec(db, "CREATE TABLE v(x); INSERT INTO v VALUES (42)", NULL, NULL, NULL) == SQLITE_OK);
     assert(read_int(db, "SELECT x FROM v") == 42);
+    assert(sqlite3_close(db) == SQLITE_OK);
+    assert(remove(filename) == 0);
+    vfs_downgrade_shm = 1;
+    assert(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
+                           forwarding.zName) == SQLITE_OK);
+    assert(vfs_main_opens == 2);
+    assert(sqlite3_prepare_v2(db, "PRAGMA journal_mode=WAL", -1, &mode, NULL) == SQLITE_OK);
+    assert(sqlite3_step(mode) == SQLITE_ROW);
+    assert(strcmp((const char *)sqlite3_column_text(mode, 0), "delete") == 0);
+    assert(sqlite3_finalize(mode) == SQLITE_OK);
     assert(sqlite3_close(db) == SQLITE_OK);
     assert(sqlite3_vfs_unregister(&forwarding) == SQLITE_OK);
     assert(sqlite3_vfs_find(forwarding.zName) == NULL && sqlite3_vfs_find(NULL) == base_vfs);
@@ -840,6 +864,7 @@ static void check_sql_extension(const char *path) {
     assert(sqlite3_exec(db, sql, NULL, NULL, &error) == SQLITE_OK && error == NULL);
     sqlite3_free(sql);
     assert(read_int(db, "SELECT abi_add_one(41)") == 42);
+    assert(read_int(db, "SELECT hex(abi_string()) = '780079'") == 1);
     assert(sqlite3_close(db) == SQLITE_OK);
 }
 
@@ -978,6 +1003,55 @@ static void check_rtree_queries(void) {
     assert(probe.registration_drops == 1);
 }
 
+static sqlite3_mutex_methods base_mutexes;
+static int configured_mutex_inits;
+static int configured_recursive_mutexes;
+
+static int configured_mutex_init(void) {
+    ++configured_mutex_inits;
+    return base_mutexes.xMutexInit();
+}
+
+static sqlite3_mutex *configured_mutex_alloc(int kind) {
+    if (kind == SQLITE_MUTEX_RECURSIVE) ++configured_recursive_mutexes;
+    return base_mutexes.xMutexAlloc(kind);
+}
+
+static void check_mutex_configuration(void) {
+    sqlite3_mutex_methods before;
+    assert(sqlite3_config(SQLITE_CONFIG_GETMUTEX, &before) == SQLITE_OK);
+    assert(before.xMutexAlloc == NULL);
+    assert(sqlite3_initialize() == SQLITE_OK);
+    assert(sqlite3_config(SQLITE_CONFIG_GETMUTEX, &before) == SQLITE_MISUSE);
+    assert(sqlite3_shutdown() == SQLITE_OK);
+    assert(sqlite3_config(SQLITE_CONFIG_GETMUTEX, &base_mutexes) == SQLITE_OK);
+    assert(base_mutexes.xMutexAlloc && base_mutexes.xMutexInit);
+
+    sqlite3_mutex_methods configured = base_mutexes;
+    configured.xMutexAlloc = configured_mutex_alloc;
+    configured.xMutexInit = configured_mutex_init;
+    assert(sqlite3_config(SQLITE_CONFIG_MUTEX, &configured) == SQLITE_OK);
+    memset(&configured, 0, sizeof(configured));
+    assert(sqlite3_config(SQLITE_CONFIG_GETMUTEX, &configured) == SQLITE_OK);
+    assert(configured.xMutexAlloc == configured_mutex_alloc);
+    assert(configured.xMutexInit == configured_mutex_init);
+
+    sqlite3 *db = NULL;
+    assert(sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+                           SQLITE_OPEN_FULLMUTEX, NULL) == SQLITE_OK);
+    sqlite3_mutex *mutex = sqlite3_db_mutex(db);
+    assert(mutex && configured_mutex_inits > 0 && configured_recursive_mutexes > 0);
+    sqlite3_mutex_enter(mutex);
+    assert(sqlite3_mutex_try(mutex) == SQLITE_OK);
+    sqlite3_mutex_leave(mutex);
+    sqlite3_mutex_leave(mutex);
+    assert(sqlite3_close(db) == SQLITE_OK);
+    assert(sqlite3_shutdown() == SQLITE_OK);
+    assert(sqlite3_config(SQLITE_CONFIG_MUTEX, &before) == SQLITE_OK);
+    assert(sqlite3_config(SQLITE_CONFIG_GETMUTEX, &configured) == SQLITE_OK);
+    assert(configured.xMutexAlloc == NULL);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     const char *version = sqlite3_libversion();
@@ -1004,6 +1078,7 @@ int main(int argc, char **argv) {
     int (*volatile os_init_symbol)(void) = sqlite3_os_init;
     int (*volatile os_end_symbol)(void) = sqlite3_os_end;
     assert(os_init_symbol != NULL && os_end_symbol != NULL);
+    check_mutex_configuration();
     assert(sqlite3_initialize() == SQLITE_OK);
     check_memory_api();
     check_extended_result_codes();

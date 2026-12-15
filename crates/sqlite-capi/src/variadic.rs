@@ -25,6 +25,7 @@ type RawVaList = VaList;
 type RawVaList = c_char;
 
 struct Arguments {
+    prefix: c_int,
     #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
     stack: *const u8,
     #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
@@ -35,11 +36,12 @@ impl Arguments {
     unsafe fn new(list: *mut RawVaList) -> Self {
         #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
         {
-            Self { stack: list.cast() }
+            Self { prefix: 0, stack: list.cast() }
         }
         #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
         {
             Self {
+                prefix: 0,
                 list: unsafe { list.read() },
             }
         }
@@ -151,7 +153,7 @@ impl NativePrintfArguments for Arguments {
     }
 
     fn set_count(&mut self, count: i32) {
-        unsafe { self.next::<*mut c_int>(false).write(count) };
+        unsafe { self.next::<*mut c_int>(false).write(self.prefix.saturating_add(count)) };
     }
 }
 
@@ -242,6 +244,36 @@ export_variadic!(
     "x1",
     "rsi"
 );
+export_variadic!(
+    sqlite3_str_appendf(string: *mut sqlite3_str, format: *const c_char) -> (),
+    str_appendf,
+    2,
+    "x2",
+    "rdx"
+);
+
+unsafe extern "C" fn str_appendf(
+    string: *mut sqlite3_str,
+    format: *const c_char,
+    list: *mut RawVaList,
+) {
+    if let Some(format) = unsafe { c_bytes(format) } {
+        let mut args = unsafe { Arguments::new(list) };
+        args.prefix = unsafe { crate::string::sqlite3_str_length(string) };
+        unsafe { crate::string::append_format(string, format, &mut args) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_vappendf(
+    string: *mut sqlite3_str,
+    format: *const c_char,
+    args: VaList,
+) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let args = &mut { args };
+    unsafe { str_appendf(string, format, args) };
+}
 
 unsafe extern "C" fn mprintf(format: *const c_char, list: *mut RawVaList) -> *mut c_char {
     let Some(format) = (unsafe { c_bytes(format) }) else {
@@ -345,6 +377,9 @@ unsafe extern "C" fn config(op: c_int, list: *mut RawVaList) -> c_int {
             SQLITE_CONFIG_SINGLETHREAD => LibraryConfig::SingleThread,
             SQLITE_CONFIG_MULTITHREAD => LibraryConfig::MultiThread,
             SQLITE_CONFIG_SERIALIZED => LibraryConfig::Serialized,
+            SQLITE_CONFIG_MUTEX | SQLITE_CONFIG_GETMUTEX => {
+                return crate::mutex::configure(args.next(false), op == SQLITE_CONFIG_GETMUTEX);
+            }
             SQLITE_CONFIG_MEMSTATUS => LibraryConfig::MemStatus(args.next::<c_int>(false) != 0),
             SQLITE_CONFIG_SMALL_MALLOC => LibraryConfig::SmallMalloc(args.next::<c_int>(false) != 0),
             SQLITE_CONFIG_URI => LibraryConfig::Uri(args.next::<c_int>(false) != 0),

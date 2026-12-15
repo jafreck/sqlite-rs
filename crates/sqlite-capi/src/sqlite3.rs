@@ -863,6 +863,7 @@ pub struct sqlite3_mem_methods {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct sqlite3_mutex_methods {
     pub xMutexInit: Option<unsafe extern "C" fn() -> c_int>,
     pub xMutexEnd: Option<unsafe extern "C" fn() -> c_int>,

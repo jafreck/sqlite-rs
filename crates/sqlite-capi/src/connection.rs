@@ -26,7 +26,7 @@ use std::ops::{Deref, DerefMut};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use vfs::os::{FileControl, LockLevel};
 
@@ -53,6 +53,7 @@ pub(super) struct Handle {
     lock_proxy_path: Mutex<Vec<u8>>,
     admission: Option<CMutex>,
     interrupt: Arc<InterruptFlag>,
+    length_limit: AtomicI32,
     changes: main::ChangeCount,
     tokenizer: Arc<TokenizerHost>,
 }
@@ -94,26 +95,27 @@ struct CallbackScope {
 }
 
 #[derive(Clone, Copy)]
-struct FileControlErrors {
+struct FileControlSnapshot {
     owner: *const Handle,
     sqlite3_errcode: c_int,
     sqlite3_extended_errcode: c_int,
     sqlite3_error_offset: c_int,
     sqlite3_system_errno: c_int,
     message: *const c_char,
+    auto_commit: bool,
     previous: *const Self,
 }
 
 thread_local! {
     static CALLBACK_SCOPE: Cell<*const CallbackScope> = const { Cell::new(ptr::null()) };
-    static FILE_CONTROL_ERRORS: Cell<*const FileControlErrors> = const { Cell::new(ptr::null()) };
+    static FILE_CONTROL_STATE: Cell<*const FileControlSnapshot> = const { Cell::new(ptr::null()) };
 }
 
-struct RestoreFileControlErrors(*const FileControlErrors);
+struct RestoreFileControlState(*const FileControlSnapshot);
 
-impl Drop for RestoreFileControlErrors {
+impl Drop for RestoreFileControlState {
     fn drop(&mut self) {
-        FILE_CONTROL_ERRORS.set(self.0);
+        FILE_CONTROL_STATE.set(self.0);
     }
 }
 
@@ -159,6 +161,7 @@ impl Handle {
                 .cloned()
                 .map(CMutex::borrowed),
             interrupt: Arc::clone(&runtime.connection().interrupt),
+            length_limit: AtomicI32::new(runtime.connection().limits[0]),
             changes: runtime.connection().changes.clone(),
             tokenizer,
         }
@@ -166,6 +169,10 @@ impl Handle {
 
     pub(super) fn set_tokenizer_enabled(&self, enabled: bool) {
         self.tokenizer.set_enabled(enabled);
+    }
+
+    pub(super) fn length_limit(&self) -> usize {
+        self.length_limit.load(Ordering::Relaxed) as usize
     }
 
     /// A non-null pointer must be a live handle originally returned to C.
@@ -224,8 +231,8 @@ impl Handle {
         Ok(buffer.as_ptr().cast())
     }
 
-    fn file_control_errors(&self) -> Option<FileControlErrors> {
-        let mut current = FILE_CONTROL_ERRORS.get();
+    fn file_control_snapshot(&self) -> Option<FileControlSnapshot> {
+        let mut current = FILE_CONTROL_STATE.get();
         while let Some(scope) = unsafe { current.as_ref() } {
             if ptr::eq(scope.owner, self) {
                 return Some(*scope);
@@ -244,18 +251,19 @@ impl Handle {
         if !matches!(request, FileControlRequest::Vfs(_)) {
             return part_02::sqlite3_file_control(connection, schema, request);
         }
-        // The pager lends its file mutably to xFileControl. Publish error
-        // reads without lending the C callback the active runtime or file.
-        let errors = FileControlErrors {
+        // The pager lends its file mutably to xFileControl. Publish read-only
+        // state without lending the callback the active runtime or file.
+        let snapshot = FileControlSnapshot {
             owner: self,
             sqlite3_errcode: main::sqlite3_errcode(Some(connection)).0,
             sqlite3_extended_errcode: main::sqlite3_extended_errcode(Some(connection)).0,
             sqlite3_error_offset: main::sqlite3_error_offset(Some(connection)),
             sqlite3_system_errno: main::sqlite3_system_errno(Some(connection)),
             message: self.cached_errmsg(connection)?,
-            previous: FILE_CONTROL_ERRORS.get(),
+            auto_commit: connection.auto_commit,
+            previous: FILE_CONTROL_STATE.get(),
         };
-        let _restore = RestoreFileControlErrors(FILE_CONTROL_ERRORS.replace(&errors));
+        let _restore = RestoreFileControlState(FILE_CONTROL_STATE.replace(&snapshot));
         part_02::sqlite3_file_control(connection, schema, request)
     }
 
@@ -398,7 +406,7 @@ macro_rules! error_api {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name(db: *mut sqlite3) -> c_int {
             match unsafe { Handle::get(db) } {
-                Some(handle) => match handle.file_control_errors() {
+                Some(handle) => match handle.file_control_snapshot() {
                     Some(errors) => errors.$name,
                     None => main::$name(Some(handle.lock().runtime.connection()))$($field)*,
                 },
@@ -514,7 +522,7 @@ pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
     let Some(handle) = (unsafe { Handle::get(db) }) else {
         return sqlite3_errstr(ResultCode::NOMEM.0);
     };
-    if let Some(errors) = handle.file_control_errors() {
+    if let Some(errors) = handle.file_control_snapshot() {
         return errors.message;
     }
     let mut state = handle.lock();
@@ -573,7 +581,11 @@ pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
     let Some(handle) = (unsafe { Handle::get(db) }) else {
         return misuse("get_autocommit requires a connection");
     };
-    c_int::from(handle.lock().runtime.connection().auto_commit)
+    let auto_commit = handle.file_control_snapshot().map_or_else(
+        || handle.lock().runtime.connection().auto_commit,
+        |snapshot| snapshot.auto_commit,
+    );
+    c_int::from(auto_commit)
 }
 
 #[unsafe(no_mangle)]
@@ -589,7 +601,13 @@ pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, limit: c_int, value: c_
         misuse("limit requires a connection");
         return -1;
     };
-    main::sqlite3_limit(handle.lock().runtime.connection_mut(), limit, value)
+    let mut state = handle.lock();
+    let connection = state.runtime.connection_mut();
+    let old = main::sqlite3_limit(connection, limit, value);
+    if limit == crate::sqlite3::SQLITE_LIMIT_LENGTH && value >= 0 {
+        handle.length_limit.store(connection.limits[0], Ordering::Relaxed);
+    }
+    old
 }
 
 #[unsafe(no_mangle)]
