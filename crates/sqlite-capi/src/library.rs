@@ -428,6 +428,16 @@ pub extern "C" fn sqlite3_soft_heap_limit64(bytes: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_soft_heap_limit(bytes: c_int) {
+    sqlite3_soft_heap_limit64(i64::from(bytes.max(0)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_thread_cleanup() {
+    part_02::sqlite3_thread_cleanup();
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_hard_heap_limit64(bytes: i64) -> i64 {
     if main::sqlite3_initialize().is_err() {
         return -1;

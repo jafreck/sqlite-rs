@@ -477,6 +477,7 @@ implemented_slots! {
         aggregate_context => sqlite3_aggregate_context,
         context_db_handle => sqlite3_context_db_handle,
         create_function => sqlite3_create_function,
+        create_function16 => sqlite3_create_function16,
         create_function_v2 => sqlite3_create_function_v2,
         create_window_function => sqlite3_create_window_function,
         get_auxdata => sqlite3_get_auxdata,
@@ -526,8 +527,10 @@ implemented_slots! {
     hooks {
         busy_handler => sqlite3_busy_handler,
         collation_needed => sqlite3_collation_needed,
+        collation_needed16 => sqlite3_collation_needed16,
         commit_hook => sqlite3_commit_hook,
         create_collation => sqlite3_create_collation,
+        create_collation16 => sqlite3_create_collation16,
         create_collation_v2 => sqlite3_create_collation_v2,
         profile => sqlite3_profile,
         progress_handler => sqlite3_progress_handler,
@@ -568,6 +571,7 @@ implemented_slots! {
         realloc64 => sqlite3_realloc64,
         release_memory => sqlite3_release_memory,
         sleep => sqlite3_sleep,
+        soft_heap_limit => sqlite3_soft_heap_limit,
         soft_heap_limit64 => sqlite3_soft_heap_limit64,
         status => sqlite3_status,
         status64 => sqlite3_status64,
@@ -575,6 +579,7 @@ implemented_slots! {
         stricmp => sqlite3_stricmp,
         strnicmp => sqlite3_strnicmp,
         strlike => sqlite3_strlike,
+        thread_cleanup => sqlite3_thread_cleanup,
         xthreadsafe => sqlite3_threadsafe,
     }
     mutex {
@@ -655,6 +660,7 @@ implemented_slots! {
     }
     declarations {
         db_config => sqlite3_db_config,
+        log => sqlite3_log,
         mprintf => sqlite3_mprintf,
         str_appendf => sqlite3_str_appendf,
         test_control => sqlite3_test_control,
@@ -744,6 +750,115 @@ mod tests {
         };
         assert_eq!(invoke(Some(entry), &table), SQLITE_MISUSE);
         assert_eq!(invoke(Some(entry), &SQLITE3_APIS), SQLITE_OK);
+    }
+
+    #[test]
+    fn extension_table_registers_a_collation_from_the_utf16_needed_callback() {
+        unsafe extern "C" fn reverse(
+            _: *mut c_void,
+            a_len: c_int,
+            a: *const c_void,
+            b_len: c_int,
+            b: *const c_void,
+        ) -> c_int {
+            let a = unsafe { std::slice::from_raw_parts(a.cast::<u8>(), a_len as usize) };
+            let b = unsafe { std::slice::from_raw_parts(b.cast::<u8>(), b_len as usize) };
+            b.cmp(a) as c_int
+        }
+
+        unsafe extern "C" fn needed(
+            calls: *mut c_void,
+            db: *mut sqlite3,
+            encoding: c_int,
+            name: *const c_void,
+        ) {
+            let expected = [0x00e9_u16, 0];
+            assert_eq!(unsafe { name.cast::<u16>().read_unaligned() }, expected[0]);
+            assert_eq!(unsafe { name.cast::<u16>().add(1).read_unaligned() }, expected[1]);
+            unsafe {
+                *calls.cast::<c_int>() += 1;
+                assert_eq!(
+                    SQLITE3_APIS.create_collation16.unwrap()(
+                        db, name, encoding, ptr::null_mut(), Some(reverse),
+                    ),
+                    SQLITE_OK,
+                );
+            }
+        }
+
+        let api = &SQLITE3_APIS;
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(api.open.unwrap()(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let mut calls: c_int = 0;
+            assert_eq!(
+                api.collation_needed16.unwrap()(
+                    db, ptr::from_mut(&mut calls).cast(), Some(needed),
+                ),
+                SQLITE_OK,
+            );
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                api.prepare_v2.unwrap()(
+                    db, c"SELECT 'a' COLLATE \"\u{e9}\" > 'b'".as_ptr(), -1,
+                    &mut stmt, ptr::null_mut(),
+                ),
+                SQLITE_OK,
+            );
+            assert_eq!(calls, 1);
+            assert_eq!(api.step.unwrap()(stmt), SQLITE_ROW);
+            assert_eq!(api.column_int.unwrap()(stmt, 0), 1);
+            assert_eq!(api.finalize.unwrap()(stmt), SQLITE_OK);
+            assert_eq!(api.close.unwrap()(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn extension_log_slot_formats_variadic_arguments_and_honors_disabled_logging() {
+        const CHILD: &str = "SQLITE_CAPI_EXTENSION_LOG_TEST_CHILD";
+        const TEST: &str = "sqlite3ext::tests::extension_log_slot_formats_variadic_arguments_and_honors_disabled_logging";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        type Log = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
+
+        unsafe extern "C" fn capture(arg: *mut c_void, code: c_int, text: *const c_char) {
+            let entries = unsafe { &mut *arg.cast::<Vec<(c_int, Vec<u8>)>>() };
+            entries.push((code, unsafe { crate::library::c_bytes(text) }.unwrap().to_vec()));
+        }
+
+        let log = SQLITE3_APIS.log.unwrap();
+        let mut entries = Vec::<(c_int, Vec<u8>)>::new();
+        unsafe {
+            assert_eq!(
+                crate::sqlite3::sqlite3_config(
+                    crate::sqlite3::SQLITE_CONFIG_LOG,
+                    Some(capture as Log), ptr::from_mut(&mut entries).cast::<c_void>(),
+                ),
+                SQLITE_OK,
+            );
+            let mut len: c_int = -1;
+            log(SQLITE_ERROR, c"%s: %d / %.1f%n".as_ptr(), c"message".as_ptr(), 42, 4.5_f64, &raw mut len);
+            let message = b"message: 42 / 4.5";
+            assert_eq!(entries, [(SQLITE_ERROR, message.to_vec())]);
+            assert_eq!(len, message.len() as c_int);
+            assert_eq!(
+                crate::sqlite3::sqlite3_config(
+                    crate::sqlite3::SQLITE_CONFIG_LOG, None::<Log>, ptr::null_mut::<c_void>(),
+                ),
+                SQLITE_OK,
+            );
+            log(SQLITE_ERROR, c"%n".as_ptr(), &raw mut len);
+            assert_eq!(len, message.len() as c_int);
+            assert_eq!(entries.len(), 1);
+        }
     }
 
     #[test]
@@ -912,18 +1027,19 @@ mod tests {
             let api = &SQLITE3_APIS;
             let mut db = ptr::null_mut();
             assert_eq!(api.open.unwrap()(c":memory:".as_ptr(), &mut db), SQLITE_OK);
-            assert_eq!(api.create_function.unwrap()(
-                db, c"reject".as_ptr(), 1, SQLITE_UTF8, db.cast(), Some(reject), None, None,
+            let name: Vec<_> = "r\u{e9}ject".encode_utf16().chain([0]).collect();
+            assert_eq!(api.create_function16.unwrap()(
+                db, name.as_ptr().cast(), 1, SQLITE_UTF8, db.cast(), Some(reject), None, None,
             ), SQLITE_OK);
             let mut stmt = ptr::null_mut();
             assert_eq!(api.prepare_v2.unwrap()(
-                db, c"SELECT reject(?1)".as_ptr(), -1, &mut stmt, ptr::null_mut(),
+                db, c"SELECT r\u{e9}ject(?1)".as_ptr(), -1, &mut stmt, ptr::null_mut(),
             ), SQLITE_OK);
             let text = [u16::from(b'a'), u16::from(b'\''), 0x03b2, 0];
             assert_eq!(api.bind_text16.unwrap()(stmt, 1, text.as_ptr().cast(), -1, SQLITE_TRANSIENT), SQLITE_OK);
             let expanded = api.expanded_sql.unwrap()(stmt);
             assert!(!expanded.is_null());
-            assert_eq!(CStr::from_ptr(expanded).to_bytes(), b"SELECT reject('a''\xce\xb2')");
+            assert_eq!(CStr::from_ptr(expanded).to_bytes(), b"SELECT r\xc3\xa9ject('a''\xce\xb2')");
             api.free.unwrap()(expanded.cast());
             assert_eq!(api.step.unwrap()(stmt), crate::sqlite3::SQLITE_CONSTRAINT);
             assert_eq!(CStr::from_ptr(api.errmsg.unwrap()(db)).to_bytes(), b"rejected by extension");

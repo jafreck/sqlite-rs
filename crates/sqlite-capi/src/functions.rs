@@ -154,6 +154,34 @@ pub unsafe extern "C" fn sqlite3_create_function(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_create_function16(
+    db: *mut sqlite3,
+    name: *const c_void,
+    argc: c_int,
+    encoding: c_int,
+    arg: *mut c_void,
+    scalar: SqlFunction,
+    step: SqlFunction,
+    finalize: SqlFinal,
+) -> c_int {
+    let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_utf16(name) }) else {
+        return misuse("create_function16 requires a connection and name");
+    };
+    let Some((callbacks, flags)) = function_callbacks(db, arg, encoding, scalar, step, finalize)
+    else {
+        return misuse("invalid scalar or aggregate callback combination");
+    };
+    main::sqlite3_create_function16(
+        handle.lock().runtime.connection_mut(),
+        name,
+        argc,
+        flags,
+        callbacks,
+    )
+    .0
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_create_function_v2(
     db: *mut sqlite3,
     name: *const c_char,
@@ -165,13 +193,38 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
     finalize: SqlFinal,
     destroy: Option<DestructorCallback>,
 ) -> c_int {
-    let arg = CallbackArg(arg);
-    let destructor =
-        destroy.map(|destroy| FuncDestructor::new(move || unsafe { destroy(arg.get()) }));
+    let destructor = destroy.map(|destroy| {
+        let arg = CallbackArg(arg);
+        FuncDestructor::new(move || unsafe { destroy(arg.get()) })
+    });
     let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
         return misuse("create_function requires a connection and name");
     };
+    let Some((callbacks, flags)) = function_callbacks(db, arg, encoding, scalar, step, finalize)
+    else {
+        return misuse("invalid scalar or aggregate callback combination");
+    };
+    main::sqlite3_create_function_v2(
+        handle.lock().runtime.connection_mut(),
+        name,
+        argc,
+        flags,
+        callbacks,
+        destructor,
+    )
+    .0
+}
+
+fn function_callbacks(
+    db: *mut sqlite3,
+    arg: *mut c_void,
+    encoding: c_int,
+    scalar: SqlFunction,
+    step: SqlFunction,
+    finalize: SqlFinal,
+) -> Option<(FunctionCallbacks, u32)> {
     let db = CallbackArg(db.cast());
+    let arg = CallbackArg(arg);
     let callbacks = match (scalar, step, finalize) {
         (Some(scalar), None, None) => FunctionCallbacks::Scalar(function_step(scalar, arg, db)),
         (None, Some(step), Some(finalize)) => FunctionCallbacks::Aggregate {
@@ -179,23 +232,14 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
             finalize: function_final(finalize, arg, db),
         },
         (None, None, None) => FunctionCallbacks::Remove,
-        _ => return misuse("invalid scalar or aggregate callback combination"),
+        _ => return None,
     };
-    let mut state = handle.lock();
     let scoped = if scalar.is_some() || step.is_some() {
         SQLITE_FUNC_ADAPTER_SCOPED
     } else {
         0
     };
-    main::sqlite3_create_function_v2(
-        state.runtime.connection_mut(),
-        name,
-        argc,
-        (encoding as u32 & !SQLITE_FUNC_ADAPTER_SCOPED) | scoped,
-        callbacks,
-        destructor,
-    )
-    .0
+    Some((callbacks, (encoding as u32 & !SQLITE_FUNC_ADAPTER_SCOPED) | scoped))
 }
 
 #[unsafe(no_mangle)]

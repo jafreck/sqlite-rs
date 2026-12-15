@@ -251,6 +251,36 @@ export_variadic!(
     "x2",
     "rdx"
 );
+export_variadic!(
+    sqlite3_log(result_code: c_int, format: *const c_char) -> (),
+    log_message,
+    2,
+    "x2",
+    "rdx"
+);
+
+unsafe extern "C" fn log_message(code: c_int, format: *const c_char, list: *mut RawVaList) {
+    let sink = core::global::SQLITE3_CONFIG
+        .read()
+        .expect("SQLite configuration lock")
+        .log
+        .clone();
+    if let Some(sink) = sink {
+        let format = unsafe { c_bytes(format) }.unwrap_or_default();
+        let mut buffer = [0; printf::SQLITE_MAX_LOG_MESSAGE];
+        let len = match printf::vsnprintf_native(
+            &mut buffer,
+            format,
+            &mut unsafe { Arguments::new(list) },
+        ) {
+            Ok(len) => len,
+            // SQLite delivers the accumulated prefix even if formatting fails.
+            Err(_) => buffer.iter().position(|&byte| byte == 0).expect("terminated log"),
+        };
+        let message = buffer[..len].split(|&byte| byte == 0).next().expect("log prefix");
+        sink(ResultCode(code), message);
+    }
+}
 
 unsafe extern "C" fn str_appendf(
     string: *mut sqlite3_str,

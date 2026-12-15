@@ -109,21 +109,26 @@ pub unsafe extern "C" fn sqlite3_db_filename(
         misuse("db_filename requires a connection");
         return ptr::null();
     };
-    let mut state = handle.lock();
-    let result =
-        part_02::sqlite3_db_filename(state.runtime.connection(), unsafe { c_bytes(schema) })
-            .and_then(|names| {
-                names.map_or(Ok(ptr::null()), |names| {
-                    handle
-                        .filenames
-                        .lock()
-                        .expect("C pager filenames")
-                        .get(&names)
-                })
-            });
+    let schema = unsafe { c_bytes(schema) };
+    let lookup = |names: Option<Arc<PagerFilenames>>| {
+        names.map_or(Ok(ptr::null()), |names| {
+            handle.filenames.lock().expect("C pager filenames").get(&names)
+        })
+    };
+    let state;
+    let (result, connection) = if let Some(names) = handle.file_control_filenames(schema) {
+        (names.and_then(lookup), None)
+    } else {
+        state = handle.lock();
+        let connection = state.runtime.connection();
+        (
+            part_02::sqlite3_db_filename(connection, schema).and_then(lookup),
+            Some(connection),
+        )
+    };
     result.unwrap_or_else(|error| {
-        if error.code == ResultCode::NOMEM {
-            state.runtime.connection_mut().memory().memory().oom_fault();
+        if let Some(connection) = connection.filter(|_| error.code == ResultCode::NOMEM) {
+            connection.memory().memory().oom_fault();
         }
         log(error.code, error.message_bytes());
         ptr::null()

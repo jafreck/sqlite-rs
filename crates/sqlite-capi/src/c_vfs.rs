@@ -1414,7 +1414,8 @@ static NATIVE_IO: sqlite3_io_methods = sqlite3_io_methods {
 mod tests {
     use super::*;
     use crate::connection::{
-        sqlite3_close, sqlite3_db_name, sqlite3_file_control, sqlite3_limit, sqlite3_open_v2,
+        filename::sqlite3_db_filename, sqlite3_close, sqlite3_db_name, sqlite3_file_control,
+        sqlite3_limit, sqlite3_open_v2, sqlite3_txn_state,
     };
     use crate::exec::sqlite3_exec;
     use crate::sqlite3::{
@@ -1425,7 +1426,13 @@ mod tests {
     use std::sync::mpsc;
 
     const READ_SCHEMA_NAMES: c_int = 9999;
-    type ConnectionQueries = (*mut sqlite3, [*const c_char; 3], [c_int; 3]);
+    struct ConnectionQueries {
+        db: *mut sqlite3,
+        names: [*const c_char; 3],
+        limits: [c_int; 3],
+        txn: [c_int; 3],
+        filenames: [*const c_char; 3],
+    }
 
     thread_local! {
         static MAP_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -1445,15 +1452,22 @@ mod tests {
 
     unsafe extern "C" fn control(file: *mut sqlite3_file, op: c_int, arg: *mut c_void) -> c_int {
         if op == READ_SCHEMA_NAMES {
-            let (db, names, limits) = unsafe { &mut *arg.cast::<ConnectionQueries>() };
-            for (index, name) in [0, 2, -1].into_iter().zip(names) {
-                *name = unsafe { sqlite3_db_name(*db, index) };
+            let queries = unsafe { &mut *arg.cast::<ConnectionQueries>() };
+            for (index, name) in [0, 2, -1].into_iter().zip(&mut queries.names) {
+                *name = unsafe { sqlite3_db_name(queries.db, index) };
             }
             for (id, value) in [SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_COLUMN, -1]
                 .into_iter()
-                .zip(limits)
+                .zip(&mut queries.limits)
             {
-                *value = unsafe { sqlite3_limit(*db, id, -1) };
+                *value = unsafe { sqlite3_limit(queries.db, id, -1) };
+            }
+            for (index, schema) in [c"MAIN".as_ptr(), ptr::null(), c"missing".as_ptr()]
+                .into_iter()
+                .enumerate()
+            {
+                queries.txn[index] = unsafe { sqlite3_txn_state(queries.db, schema) };
+                queries.filenames[index] = unsafe { sqlite3_db_filename(queries.db, schema) };
             }
             SQLITE_OK
         } else {
@@ -1569,17 +1583,29 @@ mod tests {
                 assert_eq!(exec(c"ATTACH ':memory:' AS aux"), SQLITE_OK);
                 sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 4096);
                 sqlite3_limit(db, SQLITE_LIMIT_COLUMN, 80);
-                let mut output: ConnectionQueries = (db, [ptr::null(); 3], [0; 3]);
+                assert_eq!(exec(c"BEGIN IMMEDIATE"), SQLITE_OK);
+                let filename = sqlite3_db_filename(db, c"main".as_ptr());
+                assert!(!filename.is_null());
+                let mut output = ConnectionQueries {
+                    db,
+                    names: [ptr::null(); 3],
+                    limits: [0; 3],
+                    txn: [0; 3],
+                    filenames: [ptr::null(); 3],
+                };
                 assert_eq!(
                     sqlite3_file_control(
                         db, ptr::null(), READ_SCHEMA_NAMES, ptr::from_mut(&mut output).cast(),
                     ),
                     SQLITE_OK
                 );
-                assert_eq!(c_bytes(output.1[0]), Some(&b"main"[..]));
-                assert_eq!(c_bytes(output.1[1]), Some(&b"aux"[..]));
-                assert!(output.1[2].is_null());
-                assert_eq!(output.2, [4096, 80, -1]);
+                assert_eq!(c_bytes(output.names[0]), Some(&b"main"[..]));
+                assert_eq!(c_bytes(output.names[1]), Some(&b"aux"[..]));
+                assert!(output.names[2].is_null());
+                assert_eq!(output.limits, [4096, 80, -1]);
+                assert_eq!(output.txn, [2, 2, -1]);
+                assert_eq!(output.filenames, [filename, filename, ptr::null()]);
+                assert_eq!(exec(c"ROLLBACK"), SQLITE_OK);
                 assert_eq!(sqlite3_close(db), SQLITE_OK);
                 std::fs::remove_file(path).unwrap();
             }

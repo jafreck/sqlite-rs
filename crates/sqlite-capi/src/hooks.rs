@@ -1,18 +1,18 @@
 use crate::connection::{with_callback_runtime, Handle};
-use crate::library::{c_bytes, code, log, misuse, terminated, CallbackArg};
+use crate::library::{c_bytes, c_utf16, code, log, misuse, terminated, CallbackArg};
 use crate::sqlite3::{
     sqlite3, sqlite3_value, DestructorCallback, PreupdateHook, SQLITE_CHECKPOINT_PASSIVE,
     SQLITE_DELETE, SQLITE_INSERT, SQLITE_TRACE_CLOSE, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW,
     SQLITE_TRACE_STMT, SQLITE_UPDATE,
 };
 use crate::sqlite3ext::{
-    Authorizer, BusyHandler, CollationNeeded, Compare, Profile, Progress, Trace, TraceV2, UpdateHook,
-    WalHook,
+    Authorizer, BusyHandler, CollationNeeded, CollationNeeded16, Compare, Profile, Progress, Trace,
+    TraceV2, UpdateHook, WalHook,
 };
 use crate::statement::{defer_trace_row, with_traced_statement};
 use core::sqliteint::{
     AuthorizerDecision, AuthorizerRequest, ChangeOp, CollationComparator, DbError, DbResult,
-    Encoding, PreUpdate, ResultCode, TraceEvent, TraceHook, UpdateEvent,
+    Encoding, PreUpdate, ResultCode, TraceEvent, TraceHook, UpdateEvent, SQLITE_UTF16NATIVE,
 };
 use core::vdbemem::Mem;
 use engine::main::{
@@ -596,8 +596,42 @@ pub unsafe extern "C" fn sqlite3_create_collation_v2(
     compare: Compare,
     destroy: Option<DestructorCallback>,
 ) -> c_int {
-    let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
+    let Some(name) = (unsafe { c_bytes(name) }) else {
         return misuse("create_collation requires a connection and name");
+    };
+    unsafe { register_collation(db, name, encoding, arg, compare, destroy) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_create_collation16(
+    db: *mut sqlite3,
+    name: *const c_void,
+    encoding: c_int,
+    arg: *mut c_void,
+    compare: Compare,
+) -> c_int {
+    let Some(name) = (unsafe { c_utf16(name) }) else {
+        return misuse("create_collation16 requires a name");
+    };
+    match core::utf::utf16_to_utf8(name, SQLITE_UTF16NATIVE) {
+        Ok(name) => unsafe { register_collation(db, &name, encoding, arg, compare, None) },
+        Err(error) => {
+            log(error.code, error.message_bytes());
+            error.code.0
+        }
+    }
+}
+
+unsafe fn register_collation(
+    db: *mut sqlite3,
+    name: &[u8],
+    encoding: c_int,
+    arg: *mut c_void,
+    compare: Compare,
+    destroy: Option<DestructorCallback>,
+) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        return misuse("create_collation requires a connection");
     };
     let arg = CallbackArg(arg);
     let destroy = destroy.map(|call| {
@@ -648,6 +682,16 @@ impl Drop for CollationScope {
     }
 }
 
+fn with_collation_port(
+    db: *mut sqlite3,
+    mut port: &mut dyn CollationRegistration,
+    call: impl FnOnce(),
+) {
+    let port = ptr::from_mut(&mut port).cast();
+    let _scope = CollationScope(COLLATION_SCOPE.replace(Some((db, port))));
+    call();
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_collation_needed(
     db: *mut sqlite3,
@@ -664,12 +708,40 @@ pub unsafe extern "C" fn sqlite3_collation_needed(
         &state.runtime.connection().collations.needed,
         callback.map(|callback| {
             Arc::new(
-                move |mut port: &mut dyn CollationRegistration, encoding: Encoding, name: &[u8]| {
+                move |port: &mut dyn CollationRegistration, encoding: Encoding, name: &[u8]| {
                     let db = db.get().cast();
-                    let port = ptr::from_mut(&mut port).cast();
-                    let _scope = CollationScope(COLLATION_SCOPE.replace(Some((db, port))));
-                    with_sql_string(name, |name| unsafe {
-                        callback(arg.get(), db, encoding as c_int, name)
+                    with_collation_port(db, port, || {
+                        with_sql_string(name, |name| unsafe {
+                            callback(arg.get(), db, encoding as c_int, name)
+                        });
+                    });
+                },
+            ) as CollationFactory
+        }),
+    )
+    .0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_collation_needed16(
+    db: *mut sqlite3,
+    arg: *mut c_void,
+    callback: CollationNeeded16,
+) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        return misuse("collation_needed16 requires a connection");
+    };
+    let db = CallbackArg(db.cast());
+    let arg = CallbackArg(arg);
+    let state = handle.lock();
+    part_02::sqlite3_collation_needed16(
+        &state.runtime.connection().collations.needed,
+        callback.map(|callback| {
+            Arc::new(
+                move |port: &mut dyn CollationRegistration, encoding: Encoding, name: &[u8]| {
+                    let db = db.get().cast();
+                    with_collation_port(db, port, || unsafe {
+                        callback(arg.get(), db, encoding as c_int, name.as_ptr().cast());
                     });
                 },
             ) as CollationFactory

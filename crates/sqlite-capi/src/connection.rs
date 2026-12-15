@@ -15,7 +15,7 @@ use crate::sqlite3::{
     SQLITE_FCNTL_VFS_POINTER, SQLITE_OPEN_CREATE, SQLITE_OPEN_READWRITE,
 };
 use core::mutex::{MutexGuard as AdmissionGuard, MutexHandle};
-use core::sqliteint::{DbResult, FuncDestructor, InterruptFlag, ResultCode, SQLITE_N_LIMIT};
+use core::sqliteint::{DbError, DbResult, FuncDestructor, InterruptFlag, ResultCode, SQLITE_N_LIMIT};
 use engine::main::part_01 as main;
 use engine::main::part_02::{self, DatabaseLookup, FileControlRequest, TableColumnMetadata};
 use engine::{ConnectionRuntime, PragmaFileControl, RuntimeOpening, RuntimeOpenOutcome};
@@ -28,7 +28,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use storage::pager::PagerFilenames;
 use vfs::os::{FileControl, LockLevel};
 
 #[path = "fts5.rs"]
@@ -64,6 +65,25 @@ pub(super) struct Handle {
 struct SchemaName {
     bytes: Vec<u8>,
     readonly: c_int,
+    txn_state: c_int,
+    filenames: DbResult<Option<Weak<PagerFilenames>>>,
+}
+
+fn snapshot_schema<'a>(
+    names: &'a HashMap<c_int, SchemaName>,
+    schema: Option<&[u8]>,
+) -> Option<&'a SchemaName> {
+    match schema {
+        None => names.get(&0),
+        Some(schema) => names
+            .iter()
+            .filter(|&(index, cached)| {
+                cached.bytes[..cached.bytes.len() - 1].eq_ignore_ascii_case(schema)
+                    || (*index == 0 && schema.eq_ignore_ascii_case(b"main"))
+            })
+            .max_by_key(|&(index, _)| index)
+            .map(|(_, cached)| cached),
+    }
 }
 
 #[derive(Default)]
@@ -299,10 +319,13 @@ impl Handle {
             names.retain(|&index, _| (index as usize) < databases.len());
             for (index, slot) in databases.iter().enumerate() {
                 let cached = Self::cache_schema_name(&mut names, index as c_int, &slot.schema_name)?;
-                cached.readonly = slot
-                    .btree
-                    .and_then(|id| connection.btree(id))
-                    .map_or(-1, |tree| i32::from(storage::btree::mutation::is_readonly(tree)));
+                let tree = slot.btree.and_then(|id| connection.btree(id));
+                cached.readonly =
+                    tree.map_or(-1, |tree| i32::from(storage::btree::mutation::is_readonly(tree)));
+                cached.txn_state = storage::btree::mutation::transaction_state(tree) as c_int;
+                cached.filenames = tree
+                    .map(|tree| tree.pager_filenames().map(|names| Arc::downgrade(&names)))
+                    .transpose();
             }
         }
         let snapshot = FileControlSnapshot {
@@ -322,6 +345,20 @@ impl Handle {
         part_02::sqlite3_file_control(connection, schema, request)
     }
 
+    fn file_control_filenames(
+        &self,
+        schema: Option<&[u8]>,
+    ) -> Option<DbResult<Option<Arc<PagerFilenames>>>> {
+        self.file_control_snapshot()?;
+        let names = self.schema_names.lock().expect("C schema names");
+        Some(
+            snapshot_schema(&names, schema)
+                .map_or(Ok(None), |cached| cached.filenames.as_ref().map(Option::as_ref))
+                .map(|names| names.map(|names| names.upgrade().expect("pager owns its filenames")))
+                .map_err(DbError::clone),
+        )
+    }
+
     fn cache_schema_name<'a>(
         names: &'a mut HashMap<c_int, SchemaName>,
         index: c_int,
@@ -337,6 +374,8 @@ impl Handle {
                 SchemaName {
                     bytes: terminated(name)?,
                     readonly: -1,
+                    txn_state: 0,
+                    filenames: Ok(None),
                 },
             );
         }
@@ -510,18 +549,7 @@ pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, schema: *const c_
     let schema = unsafe { c_bytes(schema) };
     if handle.file_control_snapshot().is_some() {
         let names = handle.schema_names.lock().expect("C schema names");
-        return match schema {
-            None => names.get(&0),
-            Some(schema) => names
-                .iter()
-                .filter(|&(index, cached)| {
-                    cached.bytes[..cached.bytes.len() - 1].eq_ignore_ascii_case(schema)
-                        || (*index == 0 && schema.eq_ignore_ascii_case(b"main"))
-                })
-                .max_by_key(|&(index, _)| index)
-                .map(|(_, cached)| cached),
-        }
-        .map_or(-1, |cached| cached.readonly);
+        return snapshot_schema(&names, schema).map_or(-1, |cached| cached.readonly);
     }
     part_02::sqlite3_db_readonly(handle.lock().runtime.connection(), schema)
 }
@@ -793,7 +821,20 @@ pub unsafe extern "C" fn sqlite3_txn_state(db: *mut sqlite3, schema: *const c_ch
         misuse("txn_state requires a connection");
         return -1;
     };
-    main::sqlite3_txn_state(handle.lock().runtime.connection(), unsafe { c_bytes(schema) })
+    let schema = unsafe { c_bytes(schema) };
+    if handle.file_control_snapshot().is_some() {
+        let names = handle.schema_names.lock().expect("C schema names");
+        return if schema.is_some() {
+            snapshot_schema(&names, schema).map_or(-1, |cached| cached.txn_state)
+        } else {
+            names
+                .values()
+                .map(|cached| cached.txn_state)
+                .max()
+                .unwrap_or(-1)
+        };
+    }
+    main::sqlite3_txn_state(handle.lock().runtime.connection(), schema)
 }
 
 #[unsafe(no_mangle)]
