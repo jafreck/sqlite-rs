@@ -29,6 +29,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use vfs::os::{FileControl, LockLevel};
 
+#[path = "tokenizer.rs"]
+mod tokenizer;
+use tokenizer::TokenizerHost;
+
 pub(super) struct Handle {
     runtime: Mutex<Option<ConnectionRuntime>>,
     opening: AtomicBool,
@@ -38,6 +42,7 @@ pub(super) struct Handle {
     admission: Option<CMutex>,
     interrupt: Arc<InterruptFlag>,
     changes: main::ChangeCount,
+    tokenizer: Arc<TokenizerHost>,
 }
 
 pub(super) struct LockedState<'a> {
@@ -106,7 +111,7 @@ pub(super) unsafe fn with_callback_runtime<T>(
 }
 
 impl Handle {
-    fn new(runtime: &ConnectionRuntime, opening: bool) -> Self {
+    fn new(runtime: &ConnectionRuntime, opening: bool, tokenizer: Arc<TokenizerHost>) -> Self {
         Self {
             runtime: Mutex::new(None),
             opening: AtomicBool::new(opening),
@@ -118,7 +123,12 @@ impl Handle {
                 .map(CMutex::borrowed),
             interrupt: Arc::clone(&runtime.connection().interrupt),
             changes: runtime.connection().changes.clone(),
+            tokenizer,
         }
+    }
+
+    pub(super) fn set_tokenizer_enabled(&self, enabled: bool) {
+        self.tokenizer.set_enabled(enabled);
     }
 
     /// A non-null pointer must be a live handle originally returned to C.
@@ -173,14 +183,15 @@ impl Handle {
     }
 }
 
-fn opened(begin: impl FnOnce() -> RuntimeOpening) -> (c_int, *mut sqlite3) {
+fn opened(begin: impl FnOnce(Arc<TokenizerHost>) -> RuntimeOpening) -> (c_int, *mut sqlite3) {
     if let Err(error) = initialize_platform() {
         log(error.code, error.message_bytes());
         return (error.code.0, ptr::null_mut());
     }
-    let mut opening = begin();
+    let tokenizer = Arc::new(TokenizerHost::default());
+    let mut opening = begin(Arc::clone(&tokenizer));
     if let Some(runtime) = opening.connection_mut() {
-        let handle = Arc::new(Handle::new(runtime, true));
+        let handle = Arc::new(Handle::new(runtime, true, tokenizer));
         let db = Arc::into_raw(Arc::clone(&handle)).cast_mut().cast::<sqlite3>();
         let address = CallbackArg(db.cast());
         runtime.set_scoped_function_invoker(move |runtime, call| unsafe {
@@ -203,7 +214,7 @@ fn opened(begin: impl FnOnce() -> RuntimeOpening) -> (c_int, *mut sqlite3) {
     }
     let RuntimeOpenOutcome { code, connection } = opening.complete(Ok(()));
     let db = connection.map_or(ptr::null_mut(), |runtime| {
-        let mut handle = Handle::new(&runtime, false);
+        let mut handle = Handle::new(&runtime, false, tokenizer);
         *handle.runtime.get_mut().expect("C connection state") = Some(runtime);
         Arc::into_raw(Arc::new(handle)).cast_mut().cast()
     });
@@ -215,12 +226,12 @@ pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, db: *mut *mut sql
     if db.is_null() {
         return misuse("open requires a connection output pointer");
     }
-    let (rc, handle) = opened(|| {
+    let (rc, handle) = opened(|tokenizer| {
         ConnectionRuntime::begin_open_v2(
             unsafe { c_bytes(filename) },
             (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) as u32,
             None,
-            None,
+            Some(tokenizer),
         )
     });
     unsafe { db.write(handle) };
@@ -237,12 +248,12 @@ pub unsafe extern "C" fn sqlite3_open_v2(
     if db.is_null() {
         return misuse("open requires a connection output pointer");
     }
-    let (rc, handle) = opened(|| {
+    let (rc, handle) = opened(|tokenizer| {
         ConnectionRuntime::begin_open_v2(
             unsafe { c_bytes(filename) },
             flags as u32,
             unsafe { c_bytes(vfs) },
-            None,
+            Some(tokenizer),
         )
     });
     unsafe { db.write(handle) };
@@ -254,7 +265,9 @@ pub unsafe extern "C" fn sqlite3_open16(filename: *const c_void, db: *mut *mut s
     if db.is_null() {
         return misuse("open16 requires a connection output pointer");
     }
-    let (rc, handle) = opened(|| ConnectionRuntime::begin_open16(unsafe { c_utf16(filename) }, None));
+    let (rc, handle) = opened(|tokenizer| {
+        ConnectionRuntime::begin_open16(unsafe { c_utf16(filename) }, Some(tokenizer))
+    });
     unsafe { db.write(handle) };
     rc
 }
@@ -412,6 +425,15 @@ pub unsafe extern "C" fn sqlite3_enable_load_extension(db: *mut sqlite3, enabled
     };
     engine::loadext::sqlite3_enable_load_extension(db.lock().runtime.connection_mut(), enabled != 0)
         .0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_extended_result_codes(db: *mut sqlite3, enabled: c_int) -> c_int {
+    let Some(db) = (unsafe { Handle::get(db) }) else {
+        return misuse("extended_result_codes requires a connection");
+    };
+    db.lock().runtime.connection_mut().set_extended_results(enabled != 0);
+    ResultCode::OK.0
 }
 
 #[unsafe(no_mangle)]

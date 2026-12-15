@@ -328,6 +328,25 @@ unsafe fn result_bytes(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_blob(
+    ctx: *mut sqlite3_context,
+    data: *const c_void,
+    size: c_int,
+    destroy: sqlite3_destructor_type,
+) {
+    if size < 0 && !data.is_null() {
+        if let Destructor::Callback(destroy) = unsafe { destroy.decode() } {
+            unsafe { destroy(data.cast_mut()) };
+        }
+        unsafe { context(ctx) }.native.set_error(DbError::new(
+            ResultCode::MISUSE, "blob length cannot be negative",
+        ));
+        return;
+    }
+    unsafe { result_bytes(ctx, data, size as u64, None, destroy) };
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_blob64(
     ctx: *mut sqlite3_context,
     data: *const c_void,

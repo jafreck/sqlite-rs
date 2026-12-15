@@ -59,17 +59,6 @@ pub(super) fn initialize_platform() -> DbResult<()> {
             fn fsync(fd: c_int) -> c_int;
         }
 
-        #[unsafe(no_mangle)]
-        pub extern "C" fn sqlite3_os_init() -> c_int {
-            code(initialize_platform().and_then(|()| vfs::os::sqlite3_os_init()))
-        }
-
-        #[unsafe(no_mangle)]
-        pub extern "C" fn sqlite3_os_end() -> c_int {
-            vfs::os::sqlite3_os_end();
-            ResultCode::OK.0
-        }
-
         fn sync(file: &File, full: bool) -> io::Result<()> {
             // Both Rust std sync methods use F_FULLFSYNC on Darwin.
             if full && file.sync_all().is_ok() {
@@ -90,6 +79,17 @@ pub(super) fn initialize_platform() -> DbResult<()> {
     }
     #[cfg(not(target_os = "macos"))]
     Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_os_init() -> c_int {
+    code(initialize_platform().and_then(|()| vfs::os::sqlite3_os_init()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_os_end() -> c_int {
+    vfs::os::sqlite3_os_end();
+    ResultCode::OK.0
 }
 
 /// The caller supplies a C string that is valid for the duration of the borrow.
@@ -326,8 +326,13 @@ status_api!(sqlite3_status64, i64);
 
 // Keep the native allocation (including its heap charge) alive until C
 // releases it. The address is only a key; never rebuild pointers from it.
-static ALLOCATIONS: LazyLock<Mutex<HashMap<usize, Allocation>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct AllocationRegistry {
+    blocks: HashMap<usize, Allocation>,
+    resizing: usize,
+}
+
+static ALLOCATIONS: LazyLock<Mutex<AllocationRegistry>> = LazyLock::new(Mutex::default);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_malloc(size: c_int) -> *mut c_void {
@@ -353,11 +358,12 @@ pub(super) fn register_allocation(mut allocation: Allocation) -> *mut c_void {
         log(ResultCode::NOMEM, b"native heap block is not C-aligned");
         return ptr::null_mut();
     }
-    let mut blocks = ALLOCATIONS.lock().expect("C allocation registry");
-    if blocks.try_reserve(1).is_err() {
+    let mut registry = ALLOCATIONS.lock().expect("C allocation registry");
+    let reserve = registry.resizing + 1;
+    if registry.blocks.try_reserve(reserve).is_err() {
         return ptr::null_mut();
     }
-    blocks.insert(data.addr(), allocation);
+    registry.blocks.insert(data.addr(), allocation);
     data.cast()
 }
 
@@ -365,7 +371,52 @@ pub(super) fn take_allocation(data: *mut c_void) -> Option<Allocation> {
     ALLOCATIONS
         .lock()
         .expect("C allocation registry")
+        .blocks
         .remove(&data.addr())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_realloc(data: *mut c_void, size: c_int) -> *mut c_void {
+    unsafe { sqlite3_realloc64(data, size.max(0) as u64) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_realloc64(data: *mut c_void, size: u64) -> *mut c_void {
+    if data.is_null() {
+        return sqlite3_malloc64(size);
+    }
+    if size == 0 {
+        unsafe { sqlite3_free(data) };
+        return ptr::null_mut();
+    }
+
+    let mut registry = ALLOCATIONS.lock().expect("C allocation registry");
+    if !registry.blocks.contains_key(&data.addr()) {
+        drop(registry);
+        misuse("sqlite3_realloc requires a SQLite allocation");
+        return ptr::null_mut();
+    }
+    // Keep an insertion slot even on failure, without holding the registry
+    // lock across an allocator callback.
+    let reserve = registry.resizing + 1;
+    if registry.blocks.try_reserve(reserve).is_err() {
+        return ptr::null_mut();
+    }
+    registry.resizing = reserve;
+    let mut allocation = registry.blocks.remove(&data.addr());
+    drop(registry);
+
+    let result = malloc::sqlite3_realloc64(&mut allocation, size);
+    let mut allocation = allocation.expect("resizing to nonzero size retains an allocation");
+    let pointer = allocation.as_mut().as_mut_ptr();
+    let mut registry = ALLOCATIONS.lock().expect("C allocation registry");
+    registry.blocks.insert(pointer.addr(), allocation);
+    registry.resizing -= 1;
+    if result.is_ok() {
+        pointer.cast()
+    } else {
+        ptr::null_mut()
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -387,6 +438,7 @@ pub unsafe extern "C" fn sqlite3_msize(data: *mut c_void) -> u64 {
     let size = ALLOCATIONS
         .lock()
         .expect("C allocation registry")
+        .blocks
         .get(&data.addr())
         .map(Allocation::size);
     match size {

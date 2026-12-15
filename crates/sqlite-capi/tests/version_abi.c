@@ -23,9 +23,30 @@ static void check_memory_api(void) {
     sqlite3_uint64 size = sqlite3_msize(block);
     assert(size >= 65);
     assert(sqlite3_memory_used() == baseline + (sqlite3_int64)size);
-    sqlite3_free(block);
+    block = sqlite3_realloc(block, 257);
+    assert(block != NULL && ((uintptr_t)block & 7) == 0);
+    assert(sqlite3_msize(block) >= 257);
+    assert(sqlite3_realloc64(block, UINT64_MAX) == NULL);
+    for (size_t i = 0; i < 65; i++) {
+        assert(((unsigned char *)block)[i] == 0x5a);
+    }
+    assert(sqlite3_realloc64(block, 0) == NULL);
     assert(sqlite3_memory_used() == baseline);
     assert(sqlite3_memory_highwater(0) >= baseline + (sqlite3_int64)size);
+}
+
+static void check_extended_result_codes(void) {
+    sqlite3 *db = NULL;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(sqlite3_exec(db, "CREATE TABLE u(id INTEGER PRIMARY KEY); INSERT INTO u VALUES (1);",
+                       NULL, NULL, NULL) == SQLITE_OK);
+    const char *conflict = "INSERT INTO u VALUES (1)";
+    assert(sqlite3_exec(db, conflict, NULL, NULL, NULL) == SQLITE_CONSTRAINT);
+    assert(sqlite3_extended_result_codes(db, 1) == SQLITE_OK);
+    assert(sqlite3_exec(db, conflict, NULL, NULL, NULL) == SQLITE_CONSTRAINT_PRIMARYKEY);
+    assert(sqlite3_extended_result_codes(db, 0) == SQLITE_OK);
+    assert(sqlite3_exec(db, conflict, NULL, NULL, NULL) == SQLITE_CONSTRAINT);
+    assert(sqlite3_close(db) == SQLITE_OK);
 }
 
 static void check_statement_api(void) {
@@ -59,6 +80,10 @@ static void check_statement_api(void) {
 
     assert(sqlite3_reset(stmt) == SQLITE_OK);
     assert(sqlite3_close(db) == SQLITE_BUSY);
+    assert(sqlite3_clear_bindings(stmt) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_column_type(stmt, 0) == SQLITE_NULL);
+    assert(sqlite3_reset(stmt) == SQLITE_OK);
     assert(sqlite3_bind_int64(stmt, 1, 99) == SQLITE_OK);
     assert(sqlite3_step(stmt) == SQLITE_ROW);
     assert(sqlite3_column_int64(stmt, 0) == 100);
@@ -460,6 +485,7 @@ static int trace_callback(unsigned type, void *arg, void *subject, void *detail)
         assert(strncmp(sqlite3_sql(stmt), "SELECT ", 7) == 0);
         if (type == SQLITE_TRACE_STMT) {
             assert(strncmp((const char *)detail, "SELECT ", 7) == 0);
+            assert(sqlite3_column_count(stmt) == 1);
             trace->stmt = stmt;
         } else {
             assert(stmt == trace->stmt);
@@ -741,6 +767,12 @@ static void check_extensions(const char *path) {
     sqlite3_free(error);
     assert(sqlite3_load_extension(db, path, NULL, &error) == SQLITE_OK);
     assert(error == NULL && read_int(db, "SELECT abi_add_one(41)") == 42);
+    sqlite3_stmt *stmt = NULL;
+    assert(sqlite3_prepare_v2(db, "SELECT abi_blob()", -1, &stmt, NULL) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) == SQLITE_BLOB);
+    assert(sqlite3_column_bytes(stmt, 0) == 3);
+    assert(memcmp(sqlite3_column_blob(stmt, 0), "A\0B", 3) == 0);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
     assert(sqlite3_close(db) == SQLITE_OK);
 
     assert(sqlite3_auto_extension((void (*)(void))auto_reject) == SQLITE_OK);
@@ -863,8 +895,12 @@ int main(int argc, char **argv) {
     int cache_header_size = 0;
     assert(sqlite3_config(SQLITE_CONFIG_PCACHE_HDRSZ, &cache_header_size) == SQLITE_OK);
     assert(cache_header_size > 0);
+    int (*volatile os_init_symbol)(void) = sqlite3_os_init;
+    int (*volatile os_end_symbol)(void) = sqlite3_os_end;
+    assert(os_init_symbol != NULL && os_end_symbol != NULL);
     assert(sqlite3_initialize() == SQLITE_OK);
     check_memory_api();
+    check_extended_result_codes();
     check_statement_api();
     check_compound_select_limit();
     check_json_render_respects_late_length_limit();

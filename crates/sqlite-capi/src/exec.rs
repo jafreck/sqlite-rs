@@ -72,7 +72,7 @@ impl ExecHost for Exec<'_> {
 
     fn finish_exec(&mut self, statement: StatementId) -> DbResult<()> {
         self.statement.take().expect("prepared exec handle")
-            .with_trace(|| self.db.lock().runtime.finish_exec(statement))
+            .with_trace(|runtime| runtime.finish_exec(statement))
     }
 
     fn exec_column_count(&self, statement: StatementId) -> usize {

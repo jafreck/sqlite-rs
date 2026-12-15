@@ -432,6 +432,19 @@ unsafe extern "C" fn db_config(db: *mut sqlite3, op: c_int, list: *mut RawVaList
                 },
             )
         }
+        SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER => {
+            let on = unsafe { args.next(false) };
+            let output = unsafe { args.next::<*mut c_int>(false) };
+            let mut enabled = 0;
+            main::sqlite3_db_config(conn, main::DbConfig::Flag {
+                op, on, result: Some(&mut enabled),
+            }).map(|()| {
+                db.set_tokenizer_enabled(enabled != 0);
+                if !output.is_null() {
+                    unsafe { output.write(enabled) };
+                }
+            })
+        }
         SQLITE_DBCONFIG_ENABLE_FKEY..=SQLITE_DBCONFIG_ENABLE_COMMENTS => {
             let on = unsafe { args.next(false) };
             let result = unsafe { args.next::<*mut c_int>(false).as_mut() };

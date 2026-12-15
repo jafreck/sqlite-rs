@@ -11,7 +11,7 @@ use core::sqliteint::{DbError, DbResult, Encoding, FuncDestructor, ResultCode, S
 use core::vdbemem::{ByteLength, ByteSource};
 use engine::main::part_01::sqlite3_set_errmsg;
 use engine::ConnectionRuntime;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void, CStr};
 use std::ptr;
@@ -25,6 +25,7 @@ pub(super) struct HandleStmt {
     pub(super) id: StatementId,
     sql: Option<Vec<u8>>,
     strings: Mutex<StatementStrings>,
+    trace_only: bool,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -34,15 +35,61 @@ enum StringKey {
 }
 
 thread_local! {
-    static TRACED: Cell<*const HandleStmt> = const { Cell::new(ptr::null()) };
+    static TRACED: Cell<*const TraceFrame> = const { Cell::new(ptr::null()) };
 }
 
-pub(super) fn traced_statement(db: *mut sqlite3, id: StatementId) -> *mut c_void {
-    let stmt = TRACED.get();
-    // The guard below keeps the pointer scoped to a live statement on this thread.
-    unsafe { stmt.as_ref() }
-        .filter(|stmt| stmt.id == id && Arc::as_ptr(&stmt.db).cast_mut().cast() == db)
-        .map_or(ptr::null_mut(), |stmt| ptr::from_ref(stmt).cast_mut().cast())
+struct TraceFrame {
+    outer: *const HandleStmt,
+    columns: c_int,
+    nested: RefCell<HashMap<u32, Box<HandleStmt>>>,
+    previous: *const Self,
+}
+
+pub(super) fn with_traced_statement(
+    db: *mut sqlite3,
+    id: StatementId,
+    sql: Option<&[u8]>,
+    finished: bool,
+    callback: impl FnOnce(*mut c_void),
+) {
+    let mut current = TRACED.get();
+    let new_handle = || HandleStmt {
+        // The trace hook runs while its C connection still has a live owner.
+        db: unsafe { Handle::retain(db) },
+        id,
+        sql: sql.and_then(|sql| {
+            terminated(sql.strip_prefix(b"-- ").unwrap_or(sql))
+                .inspect_err(|error| super::library::log(error.code, error.message_bytes()))
+                .ok()
+        }),
+        strings: Mutex::default(),
+        trace_only: true,
+    };
+    while let Some(frame) = unsafe { current.as_ref() } {
+        let outer = unsafe { &*frame.outer };
+        if Arc::as_ptr(&outer.db).cast_mut().cast() == db {
+            if outer.id == id {
+                callback(frame.outer.cast_mut().cast());
+                return;
+            }
+            let mut nested = frame.nested.borrow_mut();
+            if !nested.contains_key(&id.0) && nested.try_reserve(1).is_err() {
+                drop(nested);
+                super::library::log(ResultCode::NOMEM, b"cannot retain nested trace handle");
+                break;
+            }
+            let stmt = ptr::from_ref(&**nested.entry(id.0).or_insert_with(|| Box::new(new_handle())));
+            drop(nested);
+            callback(stmt.cast_mut().cast());
+            if finished {
+                frame.nested.borrow_mut().remove(&id.0);
+            }
+            return;
+        }
+        current = frame.previous;
+    }
+    let stmt = new_handle();
+    callback(ptr::from_ref(&stmt).cast_mut().cast());
 }
 
 #[derive(Default)]
@@ -54,45 +101,54 @@ struct StatementStrings {
 impl HandleStmt {
     pub(super) fn new(db: Arc<Handle>, id: StatementId, runtime: &ConnectionRuntime) -> DbResult<Self> {
         let sql = runtime.statement(id)?.sql().map(terminated).transpose()?;
-        Ok(Self { db, id, sql, strings: Mutex::default() })
+        Ok(Self { db, id, sql, strings: Mutex::default(), trace_only: false })
     }
 
-    pub(super) fn with_trace<T>(&self, run: impl FnOnce() -> T) -> T {
-        struct Restore(*const HandleStmt);
+    pub(super) fn with_trace<T>(&self, run: impl FnOnce(&mut ConnectionRuntime) -> T) -> T {
+        let mut state = self.db.lock();
+        struct Restore(*const TraceFrame);
         impl Drop for Restore {
             fn drop(&mut self) {
                 TRACED.set(self.0);
             }
         }
-        let _restore = Restore(TRACED.replace(self));
-        run()
+        // The engine takes the running statement out of its slot before tracing.
+        let frame = TraceFrame {
+            outer: self,
+            columns: state
+                .runtime
+                .statement(self.id)
+                .map_or(0, |stmt| stmt.column_count() as c_int),
+            nested: RefCell::default(),
+            previous: TRACED.get(),
+        };
+        let _restore = Restore(TRACED.replace(&frame));
+        run(&mut state.runtime)
     }
 
     pub(super) fn step(&self) -> DbResult<StepOutcome> {
-        self.with_trace(|| {
-            let _admission = self.db.admit();
-            let result = self.db.lock().runtime.step_before_wal(self.id)?;
-            if let Some(outcome) = result {
-                return Ok(outcome);
-            }
+        let _admission = self.db.admit();
+        let result = self.with_trace(|runtime| runtime.step_before_wal(self.id))?;
+        if let Some(outcome) = result {
+            return Ok(outcome);
+        }
 
-            let mut index = 0;
-            let mut failure = None;
-            loop {
-                let callback = self
-                    .db
-                    .lock()
-                    .runtime
-                    .next_step_wal_callback(&mut index, failure.is_none());
-                match callback {
-                    Ok(Some(callback)) => failure = callback().err().map(|error| error.code),
-                    Ok(None) => break,
-                    Err(error) => failure = failure.or(Some(error.code)),
-                }
+        let mut index = 0;
+        let mut failure = None;
+        loop {
+            let callback = self
+                .db
+                .lock()
+                .runtime
+                .next_step_wal_callback(&mut index, failure.is_none());
+            match callback {
+                Ok(Some(callback)) => failure = callback().err().map(|error| error.code),
+                Ok(None) => break,
+                Err(error) => failure = failure.or(Some(error.code)),
             }
-            self.db.lock().runtime.finish_step_wal(self.id, failure)?;
-            Ok(StepOutcome::Done)
-        })
+        }
+        self.with_trace(|runtime| runtime.finish_step_wal(self.id, failure))?;
+        Ok(StepOutcome::Done)
     }
 
     /// A non-null pointer must be a live C statement allocated by prepare.
@@ -101,6 +157,9 @@ impl HandleStmt {
     }
 
     fn string(&self, key: StringKey) -> *const c_char {
+        if self.trace_only {
+            return ptr::null();
+        }
         let mut state = self.db.lock();
         let Ok(statement) = state.runtime.statement(self.id) else {
             return ptr::null();
@@ -290,6 +349,9 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
     let Some(handle) = (unsafe { HandleStmt::get(stmt) }) else {
         return misuse("step requires a prepared statement");
     };
+    if handle.trace_only {
+        return misuse("cannot step a nested trace handle");
+    }
     match handle.step() {
         Ok(StepOutcome::Row) => SQLITE_ROW,
         Ok(StepOutcome::Done) => SQLITE_DONE,
@@ -300,7 +362,10 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     unsafe { HandleStmt::get(stmt) }.map_or(SQLITE_OK, |stmt| {
-        code(stmt.with_trace(|| stmt.db.lock().runtime.reset(stmt.id)))
+        if stmt.trace_only {
+            return misuse("cannot reset a nested trace handle");
+        }
+        code(stmt.with_trace(|runtime| runtime.reset(stmt.id)))
     })
 }
 
@@ -309,9 +374,12 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
     if stmt.is_null() {
         return SQLITE_OK;
     }
+    if unsafe { (*stmt.cast::<HandleStmt>()).trace_only } {
+        return misuse("cannot finalize a nested trace handle");
+    }
     // Finalization consumes this C handle, regardless of the statement result.
     let stmt = unsafe { Box::from_raw(stmt.cast::<HandleStmt>()) };
-    let result = stmt.with_trace(|| stmt.db.lock().runtime.finalize(stmt.id));
+    let result = stmt.with_trace(|runtime| runtime.finalize(stmt.id));
     code(result)
 }
 
@@ -322,6 +390,9 @@ macro_rules! bind_value {
             let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
                 return misuse("bind requires a prepared statement");
             };
+            if stmt.trace_only {
+                return misuse("cannot bind to a nested trace handle");
+            }
             code(stmt.db.lock().runtime.with_statement(stmt.id, |statement, host| {
                 statement.$native(host, index $(, $value)?)
             }))
@@ -335,6 +406,19 @@ bind_value!(sqlite3_bind_int64, bind_int64, value: i64);
 bind_value!(sqlite3_bind_double, bind_double, value: c_double);
 bind_value!(sqlite3_bind_zeroblob, bind_zeroblob, size: c_int);
 bind_value!(sqlite3_bind_zeroblob64, bind_zeroblob64, size: u64);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_int {
+    let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+        return misuse("clear_bindings requires a prepared statement");
+    };
+    if stmt.trace_only {
+        return misuse("cannot clear bindings on a nested trace handle");
+    }
+    code(stmt.db.lock().runtime.with_statement(stmt.id, |statement, _| {
+        statement.clear_bindings()
+    }))
+}
 
 unsafe fn bind_data(
     stmt: *mut sqlite3_stmt,
@@ -354,6 +438,9 @@ unsafe fn bind_data(
     let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
         return misuse("bind requires a prepared statement");
     };
+    if stmt.trace_only {
+        return misuse("cannot bind to a nested trace handle");
+    }
     code(
         stmt.db
             .lock()
@@ -486,7 +573,11 @@ pub unsafe extern "C" fn sqlite3_bind_text64(
 }
 
 fn inspect(stmt: &HandleStmt, read: impl FnOnce(&Statement) -> c_int) -> c_int {
-    stmt.db.lock().runtime.statement(stmt.id).map_or(0, read)
+    if stmt.trace_only {
+        0
+    } else {
+        stmt.db.lock().runtime.statement(stmt.id).map_or(0, read)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -528,6 +619,13 @@ pub unsafe extern "C" fn sqlite3_sql(stmt: *mut sqlite3_stmt) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int {
     unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| {
+        let mut current = TRACED.get();
+        while let Some(frame) = unsafe { current.as_ref() } {
+            if ptr::eq(frame.outer, stmt) {
+                return frame.columns;
+            }
+            current = frame.previous;
+        }
         inspect(stmt, |native| native.column_count() as c_int)
     })
 }
@@ -549,6 +647,9 @@ unsafe fn with_stmt<T>(
     let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
         return default;
     };
+    if stmt.trace_only {
+        return default;
+    }
     read(&mut stmt.db.lock().runtime, stmt.id).unwrap_or(default)
 }
 
