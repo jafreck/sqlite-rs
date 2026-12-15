@@ -1,5 +1,8 @@
 /* C consumer of the generated public header and the Rust library. */
 #include "generated/sqlite3.h"
+#define SQLITE_CORE
+#include "src/sqlite3ext.h"
+#undef SQLITE_CORE
 
 #include <assert.h>
 #include <pthread.h>
@@ -542,7 +545,154 @@ static void check_blob_and_image(void) {
     sqlite3_free(data);
 }
 
-int main(void) {
+static int auto_calls;
+
+static int auto_probe(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
+    (void)error;
+    assert(api != NULL && api->normalized_sql == NULL);
+    assert(api->libversion_number() == SQLITE_VERSION_NUMBER);
+    assert(api->incomplete("SELECT 1;") == 0);
+    ++auto_calls;
+    return api->exec(db, "CREATE TABLE abi_automatic(x); INSERT INTO abi_automatic VALUES(31)",
+                     NULL, NULL, NULL);
+}
+
+static int auto_reject(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
+    (void)db;
+    *error = api->mprintf("automatic rejection");
+    return SQLITE_ERROR;
+}
+
+static int read_int(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *stmt = NULL;
+    assert(sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    int result = sqlite3_column_int(stmt, 0);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    return result;
+}
+
+static void check_extensions(const char *path) {
+    sqlite3 *db = NULL;
+    char *error = NULL;
+    assert(sqlite3_auto_extension((void (*)(void))auto_probe) == SQLITE_OK);
+    assert(sqlite3_auto_extension((void (*)(void))auto_probe) == SQLITE_OK);
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(auto_calls == 1 && read_int(db, "SELECT x FROM abi_automatic") == 31);
+    assert(sqlite3_cancel_auto_extension((void (*)(void))auto_probe) == 1);
+    assert(sqlite3_cancel_auto_extension((void (*)(void))auto_probe) == 0);
+
+    assert(sqlite3_load_extension(db, path, NULL, &error) == SQLITE_ERROR);
+    assert(error != NULL && strcmp(error, "not authorized") == 0);
+    sqlite3_free(error);
+    assert(sqlite3_enable_load_extension(db, 1) == SQLITE_OK);
+    assert(sqlite3_load_extension(db, path, "abi_reject", &error) == SQLITE_ERROR);
+    assert(error != NULL && strcmp(error, "error during initialization: extension rejected: 17") == 0);
+    sqlite3_free(error);
+    assert(sqlite3_load_extension(db, path, NULL, &error) == SQLITE_OK);
+    assert(error == NULL && read_int(db, "SELECT abi_add_one(41)") == 42);
+    assert(sqlite3_close(db) == SQLITE_OK);
+
+    assert(sqlite3_auto_extension((void (*)(void))auto_reject) == SQLITE_OK);
+    assert(sqlite3_open(":memory:", &db) == SQLITE_ERROR);
+    assert(strcmp(sqlite3_errmsg(db), "automatic extension loading failed: automatic rejection") == 0);
+    assert(sqlite3_close(db) == SQLITE_OK);
+    sqlite3_reset_auto_extension();
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(auto_calls == 1);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
+static void preupdate_probe(void *arg, sqlite3 *db, int op, const char *schema,
+                            const char *table, sqlite3_int64 oldid, sqlite3_int64 newid) {
+    sqlite3_value *old = NULL, *new = NULL, *id = NULL;
+    assert(op == SQLITE_UPDATE && strcmp(schema, "main") == 0 && strcmp(table, "tracked") == 0);
+    assert(oldid == 7 && newid == 8);
+    assert(sqlite3_preupdate_count(db) == 2 && sqlite3_preupdate_depth(db) == 0);
+    assert(sqlite3_preupdate_blobwrite(db) == -1);
+    assert(sqlite3_preupdate_old(db, 1, &old) == SQLITE_OK);
+    assert(sqlite3_preupdate_new(db, 1, &new) == SQLITE_OK);
+    assert(sqlite3_preupdate_new(db, 0, &id) == SQLITE_OK);
+    assert(sqlite3_value_int64(id) == newid);
+    assert(strcmp((const char *)sqlite3_value_text(old), "before") == 0);
+    assert(strcmp((const char *)sqlite3_value_text(new), "after") == 0);
+    ++*(int *)arg;
+}
+
+static void check_preupdate(void) {
+    sqlite3 *db = NULL;
+    int calls = 0;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(sqlite3_exec(db, "CREATE TABLE tracked(id INTEGER PRIMARY KEY, value);"
+                       "INSERT INTO tracked VALUES(7,'before')", NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_preupdate_hook(db, preupdate_probe, &calls) == NULL);
+    assert(sqlite3_exec(db, "UPDATE tracked SET id=8, value='after'", NULL, NULL, NULL) == SQLITE_OK);
+    assert(calls == 1);
+    assert(sqlite3_preupdate_hook(db, NULL, NULL) == &calls);
+    assert(sqlite3_preupdate_count(db) == 0 && sqlite3_preupdate_blobwrite(db) == -1);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
+typedef struct {
+    int callbacks;
+    int cursor_drops;
+    int registration_drops;
+} RtreeProbe;
+
+static void rtree_cursor_drop(void *arg) {
+    ++((RtreeProbe *)arg)->cursor_drops;
+}
+
+static void rtree_registration_drop(void *arg) {
+    ++((RtreeProbe *)arg)->registration_drops;
+}
+
+static int rtree_geometry_probe(sqlite3_rtree_geometry *geometry, int ncoord,
+                                sqlite3_rtree_dbl *coords, int *found) {
+    assert(geometry->nParam == 1 && geometry->aParam[0] == 3.0 && ncoord == 2);
+    ++*(int *)geometry->pContext;
+    *found = coords[0] <= 3.0;
+    return SQLITE_OK;
+}
+
+static int rtree_query_probe(sqlite3_rtree_query_info *query) {
+    RtreeProbe *probe = query->pContext;
+    assert(query->nParam == 1 && query->aParam[0] == 3.0 && query->nCoord == 2);
+    assert(sqlite3_value_int(query->apSqlParam[0]) == 3);
+    if (query->pUser == NULL) {
+        query->pUser = probe;
+        query->xDelUser = rtree_cursor_drop;
+    } else {
+        assert(query->pUser == probe);
+    }
+    ++probe->callbacks;
+    query->eWithin = query->aCoord[0] <= 3.0 ? PARTLY_WITHIN : NOT_WITHIN;
+    query->rScore = query->aCoord[0];
+    return SQLITE_OK;
+}
+
+static void check_rtree_queries(void) {
+    sqlite3 *db = NULL;
+    RtreeProbe probe = {0};
+    int geometry_calls = 0;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(sqlite3_rtree_query_callback(db, "probe", rtree_query_probe, &probe,
+                                        rtree_registration_drop) == SQLITE_OK);
+    assert(sqlite3_rtree_geometry_callback(db, "geom", rtree_geometry_probe,
+                                           &geometry_calls) == SQLITE_OK);
+    assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE spatial USING rtree(id, lo, hi);"
+                       "INSERT INTO spatial VALUES(1,1,2),(2,4,5)", NULL, NULL, NULL) == SQLITE_OK);
+    assert(read_int(db, "SELECT id FROM spatial WHERE id MATCH probe(3)") == 1);
+    assert(probe.callbacks >= 2 && probe.cursor_drops == 1 && probe.registration_drops == 0);
+    assert(read_int(db, "SELECT id FROM spatial WHERE id MATCH geom(3)") == 1);
+    assert(geometry_calls >= 2);
+    assert(sqlite3_close(db) == SQLITE_OK);
+    assert(probe.registration_drops == 1);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
     const char *version = sqlite3_libversion();
     if (version != sqlite3_version) {
         fputs("sqlite3_libversion() did not return sqlite3_version storage\n", stderr);
@@ -575,6 +725,10 @@ int main(void) {
     check_variadic_api();
     check_connection_hooks();
     check_blob_and_image();
+    check_extensions(argv[1]);
+    check_preupdate();
+    check_rtree_queries();
+    assert(sqlite3_temp_directory == NULL && sqlite3_data_directory == NULL);
     assert(sqlite3_shutdown() == SQLITE_OK);
     return 0;
 }

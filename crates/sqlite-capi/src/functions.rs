@@ -1,8 +1,8 @@
 use crate::connection::{with_callback_runtime, Handle};
 use crate::library::{c_bytes, log, misuse, sqlite3_free, sqlite3_malloc64, CallbackArg};
 use crate::sqlite3::{
-    sqlite3, sqlite3_context, sqlite3_destructor_type, sqlite3_value, Destructor, SqlFinal,
-    SqlFunction, SQLITE_NULL, SQLITE_UTF16, SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_UTF8,
+    sqlite3, sqlite3_context, sqlite3_destructor_type, sqlite3_value, Destructor, DestructorCallback,
+    SqlFinal, SqlFunction, SQLITE_NULL, SQLITE_UTF16, SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_UTF8,
     SQLITE_UTF8_ZT,
 };
 use core::sqliteint::{
@@ -66,10 +66,27 @@ pub unsafe extern "C" fn sqlite3_create_function(
     step: SqlFunction,
     finalize: SqlFinal,
 ) -> c_int {
+    unsafe { sqlite3_create_function_v2(db, name, argc, encoding, arg, scalar, step, finalize, None) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_create_function_v2(
+    db: *mut sqlite3,
+    name: *const c_char,
+    argc: c_int,
+    encoding: c_int,
+    arg: *mut c_void,
+    scalar: SqlFunction,
+    step: SqlFunction,
+    finalize: SqlFinal,
+    destroy: Option<DestructorCallback>,
+) -> c_int {
+    let arg = CallbackArg(arg);
+    let destructor =
+        destroy.map(|destroy| FuncDestructor::new(move || unsafe { destroy(arg.get()) }));
     let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
         return misuse("create_function requires a connection and name");
     };
-    let arg = CallbackArg(arg);
     let callbacks = match (scalar, step, finalize) {
         (Some(scalar), None, None) => FunctionCallbacks::ScalarMut(function_step(scalar, arg)),
         (None, Some(step), Some(finalize)) => FunctionCallbacks::AggregateMut {
@@ -88,12 +105,13 @@ pub unsafe extern "C" fn sqlite3_create_function(
     } else {
         0
     };
-    let rc = main::sqlite3_create_function(
+    let rc = main::sqlite3_create_function_v2(
         state.runtime.connection_mut(),
         name,
         argc,
         (encoding as u32 & !SQLITE_FUNC_ADAPTER_SCOPED) | scoped,
         callbacks,
+        destructor,
     );
     if rc == ResultCode::OK && scoped != 0 {
         let db = CallbackArg(db.cast());
@@ -168,6 +186,7 @@ value_api!(sqlite3_value_type, c_int, SQLITE_NULL, |value| {
     vdbeapi::value_type(value).map(|kind| kind as c_int)
 });
 value_api!(sqlite3_value_double, c_double, 0.0, vdbeapi::value_double);
+value_api!(sqlite3_value_int, c_int, 0, |value| Ok(vdbeapi::value_int(value)));
 value_api!(sqlite3_value_int64, i64, 0, |value| Ok(
     vdbeapi::value_int64(value)
 ));
@@ -198,6 +217,7 @@ macro_rules! result_value {
 }
 
 result_value!(sqlite3_result_null, Value::Null);
+result_value!(sqlite3_result_int, Value::Integer(i64::from(value)), value: c_int);
 result_value!(sqlite3_result_int64, Value::Integer(value), value: i64);
 result_value!(sqlite3_result_double, Value::Real(value), value: c_double);
 
@@ -262,6 +282,21 @@ pub unsafe extern "C" fn sqlite3_result_blob64(
     destroy: sqlite3_destructor_type,
 ) {
     unsafe { result_bytes(ctx, data, size, None, destroy) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_text(
+    ctx: *mut sqlite3_context,
+    text: *const c_char,
+    size: c_int,
+    destroy: sqlite3_destructor_type,
+) {
+    let size = if size < 0 {
+        unsafe { c_bytes(text) }.map_or(0, |bytes| bytes.len() as u64)
+    } else {
+        size as u64
+    };
+    unsafe { result_bytes(ctx, text.cast(), size, Some(Encoding::Utf8), destroy) };
 }
 
 #[unsafe(no_mangle)]

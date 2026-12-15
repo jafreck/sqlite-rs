@@ -13,6 +13,10 @@ use super::sqlite3::{
     sqlite3_module, sqlite3_mutex, sqlite3_stmt, sqlite3_str, sqlite3_syscall_ptr, sqlite3_uint64,
     sqlite3_value, sqlite3_vfs, DestructorCallback, SqlFinal, SqlFunction, VaList,
 };
+use crate::{
+    backup, blob, connection, exec, extensions, functions, hooks, image, library,
+    sqlite3 as public_abi, statement, variadic,
+};
 use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void};
 
 #[allow(non_camel_case_types)]
@@ -58,6 +62,10 @@ macro_rules! extension_api {
         #[derive(Default)]
         pub struct sqlite3_api_routines {
             $(pub $slot: Option<unsafe extern "C" fn($($args)*) $(-> $ret)?>,)*
+        }
+
+        impl sqlite3_api_routines {
+            const EMPTY: Self = Self { $($slot: None,)* };
         }
 
         pub(super) mod declarations {
@@ -367,6 +375,172 @@ extension_api! {
     result_str => sqlite3_result_str(ctx: *mut sqlite3_context, str: *mut sqlite3_str, code: c_int);
 }
 
+// Reference only implemented functions. In particular do not reference an
+// unresolved foreign declaration just because its field exists in the ABI.
+macro_rules! implemented_slots {
+    ($($module:ident { $($slot:ident => $symbol:ident),* $(,)? })*) => {
+        pub(super) static SQLITE3_APIS: sqlite3_api_routines = sqlite3_api_routines {
+            $($($slot: Some($module::$symbol),)*)*
+            ..sqlite3_api_routines::EMPTY
+        };
+    };
+}
+
+implemented_slots! {
+    public_abi {
+        libversion => sqlite3_libversion,
+        libversion_number => sqlite3_libversion_number,
+        sourceid => sqlite3_sourceid,
+    }
+    backup {
+        backup_finish => sqlite3_backup_finish,
+        backup_init => sqlite3_backup_init,
+        backup_pagecount => sqlite3_backup_pagecount,
+        backup_remaining => sqlite3_backup_remaining,
+        backup_step => sqlite3_backup_step,
+    }
+    blob {
+        blob_bytes => sqlite3_blob_bytes,
+        blob_close => sqlite3_blob_close,
+        blob_open => sqlite3_blob_open,
+        blob_read => sqlite3_blob_read,
+        blob_reopen => sqlite3_blob_reopen,
+        blob_write => sqlite3_blob_write,
+    }
+    connection {
+        busy_timeout => sqlite3_busy_timeout,
+        changes => sqlite3_changes,
+        changes64 => sqlite3_changes64,
+        close => sqlite3_close,
+        close_v2 => sqlite3_close_v2,
+        errcode => sqlite3_errcode,
+        errmsg => sqlite3_errmsg,
+        error_offset => sqlite3_error_offset,
+        extended_errcode => sqlite3_extended_errcode,
+        file_control => sqlite3_file_control,
+        interruptx => sqlite3_interrupt,
+        last_insert_rowid => sqlite3_last_insert_rowid,
+        limit => sqlite3_limit,
+        open => sqlite3_open,
+        open_v2 => sqlite3_open_v2,
+        total_changes => sqlite3_total_changes,
+        total_changes64 => sqlite3_total_changes64,
+    }
+    exec {
+        exec => sqlite3_exec,
+    }
+    extensions {
+        auto_extension => sqlite3_auto_extension,
+        cancel_auto_extension => sqlite3_cancel_auto_extension,
+        load_extension => sqlite3_load_extension,
+        reset_auto_extension => sqlite3_reset_auto_extension,
+    }
+    functions {
+        aggregate_context => sqlite3_aggregate_context,
+        create_function => sqlite3_create_function,
+        create_function_v2 => sqlite3_create_function_v2,
+        result_blob64 => sqlite3_result_blob64,
+        result_double => sqlite3_result_double,
+        result_error => sqlite3_result_error,
+        result_int => sqlite3_result_int,
+        result_int64 => sqlite3_result_int64,
+        result_null => sqlite3_result_null,
+        result_text => sqlite3_result_text,
+        result_text64 => sqlite3_result_text64,
+        user_data => sqlite3_user_data,
+        value_blob => sqlite3_value_blob,
+        value_bytes => sqlite3_value_bytes,
+        value_double => sqlite3_value_double,
+        value_int => sqlite3_value_int,
+        value_int64 => sqlite3_value_int64,
+        value_text => sqlite3_value_text,
+        value_type => sqlite3_value_type,
+    }
+    hooks {
+        busy_handler => sqlite3_busy_handler,
+        collation_needed => sqlite3_collation_needed,
+        commit_hook => sqlite3_commit_hook,
+        create_collation => sqlite3_create_collation,
+        profile => sqlite3_profile,
+        progress_handler => sqlite3_progress_handler,
+        rollback_hook => sqlite3_rollback_hook,
+        set_authorizer => sqlite3_set_authorizer,
+        trace => sqlite3_trace,
+        trace_v2 => sqlite3_trace_v2,
+        update_hook => sqlite3_update_hook,
+        wal_autocheckpoint => sqlite3_wal_autocheckpoint,
+        wal_checkpoint => sqlite3_wal_checkpoint,
+        wal_checkpoint_v2 => sqlite3_wal_checkpoint_v2,
+        wal_hook => sqlite3_wal_hook,
+    }
+    image {
+        deserialize => sqlite3_deserialize,
+        serialize => sqlite3_serialize,
+    }
+    library {
+        complete => sqlite3_complete,
+        errstr => sqlite3_errstr,
+        free => sqlite3_free,
+        hard_heap_limit64 => sqlite3_hard_heap_limit64,
+        incomplete => sqlite3_incomplete,
+        malloc => sqlite3_malloc,
+        malloc64 => sqlite3_malloc64,
+        memory_highwater => sqlite3_memory_highwater,
+        memory_used => sqlite3_memory_used,
+        msize => sqlite3_msize,
+        release_memory => sqlite3_release_memory,
+        sleep => sqlite3_sleep,
+        soft_heap_limit64 => sqlite3_soft_heap_limit64,
+        status => sqlite3_status,
+        status64 => sqlite3_status64,
+        stricmp => sqlite3_stricmp,
+        xthreadsafe => sqlite3_threadsafe,
+    }
+    statement {
+        bind_blob => sqlite3_bind_blob,
+        bind_blob64 => sqlite3_bind_blob64,
+        bind_double => sqlite3_bind_double,
+        bind_int => sqlite3_bind_int,
+        bind_int64 => sqlite3_bind_int64,
+        bind_null => sqlite3_bind_null,
+        bind_parameter_count => sqlite3_bind_parameter_count,
+        bind_parameter_index => sqlite3_bind_parameter_index,
+        bind_parameter_name => sqlite3_bind_parameter_name,
+        bind_text => sqlite3_bind_text,
+        bind_text64 => sqlite3_bind_text64,
+        bind_zeroblob => sqlite3_bind_zeroblob,
+        bind_zeroblob64 => sqlite3_bind_zeroblob64,
+        column_blob => sqlite3_column_blob,
+        column_bytes => sqlite3_column_bytes,
+        column_count => sqlite3_column_count,
+        column_double => sqlite3_column_double,
+        column_int => sqlite3_column_int,
+        column_int64 => sqlite3_column_int64,
+        column_name => sqlite3_column_name,
+        column_text => sqlite3_column_text,
+        column_type => sqlite3_column_type,
+        db_handle => sqlite3_db_handle,
+        finalize => sqlite3_finalize,
+        prepare => sqlite3_prepare,
+        prepare_v2 => sqlite3_prepare_v2,
+        prepare_v3 => sqlite3_prepare_v3,
+        reset => sqlite3_reset,
+        sql => sqlite3_sql,
+        step => sqlite3_step,
+        stmt_status => sqlite3_stmt_status,
+    }
+    variadic {
+        vmprintf => sqlite3_vmprintf,
+        xvsnprintf => sqlite3_vsnprintf,
+    }
+    declarations {
+        db_config => sqlite3_db_config,
+        mprintf => sqlite3_mprintf,
+        test_control => sqlite3_test_control,
+        xsnprintf => sqlite3_snprintf,
+    }
+}
+
 const _: () = {
     use std::mem::{align_of, offset_of, size_of};
 
@@ -394,10 +568,6 @@ mod tests {
         3_053_000
     }
 
-    unsafe extern "C" fn incomplete(_sql: *const c_char) -> sqlite3_int64 {
-        i64::from(c_int::MAX) + 1
-    }
-
     unsafe extern "C" fn entry(
         _db: *mut sqlite3,
         _error: *mut *mut c_char,
@@ -409,12 +579,12 @@ mod tests {
         if unsafe { version() } < 3_054_000 {
             return SQLITE_ERROR;
         }
-        // SAFETY: Only the full 3.55 table reports a version at least 3.54.
+        // SAFETY: Only full tables here report a version at least 3.54.
         let Some(incomplete) = (unsafe { (&raw const (*api).incomplete).read() }) else {
             return SQLITE_MISUSE;
         };
         // SAFETY: The C string lives for the duration of the callback.
-        if unsafe { incomplete(c"SELECT".as_ptr()) } == i64::from(c_int::MAX) + 1 {
+        if unsafe { incomplete(c"SELECT 1;".as_ptr()) } == 0 {
             SQLITE_OK
         } else {
             SQLITE_MISUSE
@@ -444,12 +614,11 @@ mod tests {
             SQLITE_ERROR
         );
 
-        let mut table = sqlite3_api_routines {
+        let table = sqlite3_api_routines {
             libversion_number: Some(sqlite3_libversion_number),
             ..Default::default()
         };
         assert_eq!(invoke(Some(entry), &table), SQLITE_MISUSE);
-        table.incomplete = Some(incomplete);
-        assert_eq!(invoke(Some(entry), &table), SQLITE_OK);
+        assert_eq!(invoke(Some(entry), &SQLITE3_APIS), SQLITE_OK);
     }
 }

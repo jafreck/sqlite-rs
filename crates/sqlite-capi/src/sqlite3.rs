@@ -46,6 +46,13 @@ const fn c_string_bytes<const N: usize>(text: &str) -> [c_char; N] {
 pub static sqlite3_version: [c_char; SQLITE_VERSION.len() + 1] = c_string_bytes(SQLITE_VERSION);
 
 #[unsafe(no_mangle)]
+pub static mut sqlite3_temp_directory: *mut c_char = ptr::null_mut();
+
+// SQLite exposes this on all platforms, but the Unix VFS does not use it.
+#[unsafe(no_mangle)]
+pub static mut sqlite3_data_directory: *mut c_char = ptr::null_mut();
+
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_libversion() -> *const c_char {
     sqlite3_version.as_ptr()
 }
@@ -1291,9 +1298,6 @@ pub type PreupdateHook = Option<
 
 // Remaining functions also present in sqlite3ext.h are declared with their table slots.
 unsafe extern "C" {
-    pub static mut sqlite3_temp_directory: *mut c_char;
-    pub static mut sqlite3_data_directory: *mut c_char;
-
     pub fn sqlite3_initialize() -> c_int;
     pub fn sqlite3_shutdown() -> c_int;
     pub fn sqlite3_os_init() -> c_int;

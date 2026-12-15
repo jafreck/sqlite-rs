@@ -1,14 +1,17 @@
 //! Process-wide C entry points backed by the native library.
 
-use crate::sqlite3::SQLITE_ABORT_ROLLBACK;
+use crate::sqlite3::{sqlite3_data_directory, sqlite3_temp_directory, SQLITE_ABORT_ROLLBACK};
 use core::malloc::{self, Allocation};
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
 use core::sqliteint::{DbResult, ResultCode};
 use core::{status, util};
 use engine::main::{part_01 as main, part_02};
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void, CStr, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 pub(super) fn code(result: DbResult<()>) -> c_int {
@@ -31,6 +34,19 @@ pub(super) fn log(code: ResultCode, message: &[u8]) {
 }
 
 pub(super) fn initialize_platform() -> DbResult<()> {
+    crate::extensions::install_loader()?;
+    // The public C contract disallows changing this variable while SQLite is
+    // in use. The Unix VFS consumes the safe engine setting.
+    static C_TEMP_OVERRIDE: AtomicBool = AtomicBool::new(false);
+    if let Some(path) = unsafe { c_bytes(sqlite3_temp_directory) } {
+        let path = PathBuf::from(OsStr::from_bytes(path));
+        if main::sqlite3_temp_directory().as_ref() != Some(&path) {
+            main::set_sqlite3_temp_directory(Some(path));
+        }
+        C_TEMP_OVERRIDE.store(true, Ordering::Relaxed);
+    } else if C_TEMP_OVERRIDE.swap(false, Ordering::Relaxed) {
+        main::set_sqlite3_temp_directory(None);
+    }
     #[cfg(target_os = "macos")]
     {
         use std::fs::File;
@@ -114,13 +130,20 @@ pub extern "C" fn sqlite3_initialize() -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_shutdown() -> c_int {
-    code(main::sqlite3_shutdown())
+pub extern "C" fn sqlite3_threadsafe() -> c_int {
+    main::sqlite3_threadsafe()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_reset_auto_extension() {
-    engine::loadext::sqlite3_reset_auto_extension();
+pub extern "C" fn sqlite3_shutdown() -> c_int {
+    code(main::sqlite3_shutdown().map(|()| {
+        crate::extensions::clear_auto_extensions();
+        // As with the native shutdown, the caller must exclude all other users.
+        unsafe {
+            sqlite3_temp_directory = ptr::null_mut();
+            sqlite3_data_directory = ptr::null_mut();
+        }
+    }))
 }
 
 #[unsafe(no_mangle)]

@@ -1,8 +1,9 @@
 use crate::connection::{with_callback_runtime, Handle};
-use crate::library::{c_bytes, code, misuse, terminated, CallbackArg};
+use crate::library::{c_bytes, code, log, misuse, terminated, CallbackArg};
 use crate::sqlite3::{
-    sqlite3, DestructorCallback, SQLITE_CHECKPOINT_PASSIVE, SQLITE_DELETE, SQLITE_INSERT,
-    SQLITE_TRACE_CLOSE, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW, SQLITE_TRACE_STMT, SQLITE_UPDATE,
+    sqlite3, sqlite3_value, DestructorCallback, PreupdateHook, SQLITE_CHECKPOINT_PASSIVE,
+    SQLITE_DELETE, SQLITE_INSERT, SQLITE_TRACE_CLOSE, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW,
+    SQLITE_TRACE_STMT, SQLITE_UPDATE,
 };
 use crate::sqlite3ext::{
     Authorizer, BusyHandler, CollationNeeded, Compare, Profile, Progress, Trace, TraceV2, UpdateHook,
@@ -10,14 +11,15 @@ use crate::sqlite3ext::{
 };
 use crate::statement::traced_statement;
 use core::sqliteint::{
-    AuthorizerDecision, AuthorizerRequest, ChangeOp, CollationComparator, DbError, Encoding,
-    ResultCode, TraceEvent, TraceHook, UpdateEvent,
+    AuthorizerDecision, AuthorizerRequest, ChangeOp, CollationComparator, DbError, DbResult,
+    Encoding, PreUpdate, ResultCode, TraceEvent, TraceHook, UpdateEvent,
 };
+use core::vdbemem::Mem;
 use engine::main::{
     part_01 as main,
     part_02::{self, CollationFactory, CollationRegistration},
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::ptr;
 use std::sync::Arc;
@@ -27,6 +29,7 @@ pub(super) struct HookArgs {
     commit: Option<CallbackArg>,
     rollback: Option<CallbackArg>,
     update: Option<CallbackArg>,
+    preupdate: Option<CallbackArg>,
     trace: Option<CallbackArg>,
     profile: Option<CallbackArg>,
     wal: Option<(u64, CallbackArg)>,
@@ -134,11 +137,7 @@ pub unsafe extern "C" fn sqlite3_update_hook(
         state.runtime.connection_mut(),
         callback.map(|callback| {
             Arc::new(move |event: UpdateEvent<'_>| {
-                let op = match event.op {
-                    ChangeOp::Delete => SQLITE_DELETE,
-                    ChangeOp::Insert => SQLITE_INSERT,
-                    ChangeOp::Update => SQLITE_UPDATE,
-                };
+                let op = change_op(event.op);
                 let (database, table) = match (terminated(event.database), terminated(event.table))
                 {
                     (Ok(database), Ok(table)) => (database, table),
@@ -160,6 +159,178 @@ pub unsafe extern "C" fn sqlite3_update_hook(
         }),
     );
     replace_arg(&mut db.hooks.lock().expect("C hook arguments").update, arg)
+}
+
+fn change_op(op: ChangeOp) -> c_int {
+    match op {
+        ChangeOp::Delete => SQLITE_DELETE,
+        ChangeOp::Insert => SQLITE_INSERT,
+        ChangeOp::Update => SQLITE_UPDATE,
+    }
+}
+
+type PreupdateCells<'a> = RefCell<Vec<(u16, Box<UnsafeCell<Mem<'a>>>)>>;
+
+struct PreupdateCall<'a> {
+    db: *mut sqlite3,
+    event: PreUpdate<'a>,
+    old: PreupdateCells<'a>,
+    new: PreupdateCells<'a>,
+    previous: *const (),
+}
+
+thread_local! {
+    static PREUPDATE: Cell<*const ()> = const { Cell::new(ptr::null()) };
+}
+
+fn preupdate_for<T>(db: *mut sqlite3, inspect: impl FnOnce(&PreupdateCall<'_>) -> T) -> Option<T> {
+    let mut current = PREUPDATE.get();
+    // The erased contexts are all stack-local to active callbacks on this thread.
+    while let Some(call) = unsafe { current.cast::<PreupdateCall<'_>>().as_ref() } {
+        if call.db == db {
+            return Some(inspect(call));
+        }
+        current = call.previous;
+    }
+    None
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_preupdate_hook(
+    db: *mut sqlite3,
+    callback: PreupdateHook,
+    arg: *mut c_void,
+) -> *mut c_void {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        misuse("preupdate_hook requires a connection");
+        return ptr::null_mut();
+    };
+    let c_db = CallbackArg(db.cast());
+    let arg = CallbackArg(arg);
+    let mut state = handle.lock();
+    main::sqlite3_preupdate_hook(
+        state.runtime.connection_mut(),
+        callback.map(|callback| {
+            Arc::new(move |event: PreUpdate<'_>| {
+                let (database, table) = match (terminated(event.database), terminated(event.table)) {
+                    (Ok(database), Ok(table)) => (database, table),
+                    (Err(error), _) | (_, Err(error)) => {
+                        log(error.code, b"cannot marshal preupdate hook names");
+                        return;
+                    }
+                };
+                struct Restore(*const ());
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        PREUPDATE.set(self.0);
+                    }
+                }
+                let call = PreupdateCall {
+                    db: c_db.get().cast(),
+                    event,
+                    old: RefCell::default(),
+                    new: RefCell::default(),
+                    previous: PREUPDATE.get(),
+                };
+                let _restore = Restore(PREUPDATE.replace(ptr::from_ref(&call).cast()));
+                let old = call.event.old_rowid;
+                let new = call.event.new_rowid;
+                unsafe {
+                    callback(
+                        arg.get(),
+                        call.db,
+                        change_op(call.event.op),
+                        database.as_ptr().cast(),
+                        table.as_ptr().cast(),
+                        old.or(new).unwrap_or(0),
+                        new.or(old).unwrap_or(0),
+                    )
+                };
+            }) as core::sqliteint::PreUpdateHook
+        }),
+    );
+    replace_arg(&mut handle.hooks.lock().expect("C hook arguments").preupdate, arg)
+}
+
+fn preupdate_value(
+    db: *mut sqlite3,
+    column: c_int,
+    out: *mut *mut sqlite3_value,
+    old: bool,
+) -> c_int {
+    if out.is_null() {
+        return misuse("preupdate value requires an output pointer");
+    }
+    let result = preupdate_for(db, |call| -> DbResult<*mut sqlite3_value> {
+        let event = &call.event;
+        if (old && event.op == ChangeOp::Insert) || (!old && event.op == ChangeOp::Delete) {
+            return Err(DbError::new(ResultCode::MISUSE, "preupdate row is unavailable"));
+        }
+        if column >= c_int::from(event.column_count) {
+            return Err(DbError::new(ResultCode::MISUSE, "column exceeds table column count"));
+        }
+        let index = u16::try_from(column)
+            .map_err(|_| DbError::new(ResultCode::RANGE, "preupdate column is out of range"))?;
+        let mut cache = if old { &call.old } else { &call.new }.borrow_mut();
+        if let Some((_, cell)) = cache.iter().find(|(index_in_cache, _)| *index_in_cache == index) {
+            return Ok(cell.get().cast());
+        }
+        let cell = if old {
+            Mem::try_from_value(event.values.old(index)?, Default::default())?
+        } else {
+            event.values.new_cell(index)?
+        };
+        cache.try_reserve(1)?;
+        cache.push((index, Box::new(UnsafeCell::new(cell))));
+        Ok(cache.last().expect("cached preupdate cell").1.get().cast())
+    });
+    match result {
+        Some(Ok(value)) => {
+            unsafe { out.write(value) };
+            ResultCode::OK.0
+        }
+        Some(Err(error)) => {
+            log(error.code, error.message_bytes());
+            error.code.0
+        }
+        None => misuse("preupdate value requires an active callback"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_preupdate_old(
+    db: *mut sqlite3,
+    column: c_int,
+    out: *mut *mut sqlite3_value,
+) -> c_int {
+    preupdate_value(db, column, out, true)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_preupdate_new(
+    db: *mut sqlite3,
+    column: c_int,
+    out: *mut *mut sqlite3_value,
+) -> c_int {
+    preupdate_value(db, column, out, false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_preupdate_count(db: *mut sqlite3) -> c_int {
+    preupdate_for(db, |call| c_int::from(call.event.column_count)).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_preupdate_depth(db: *mut sqlite3) -> c_int {
+    preupdate_for(db, |call| call.event.trigger_depth as c_int).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_preupdate_blobwrite(db: *mut sqlite3) -> c_int {
+    preupdate_for(db, |call| call.event.blob_write_column)
+        .flatten()
+        .map(c_int::from)
+        .unwrap_or(-1)
 }
 
 fn with_sql_string(sql: &[u8], run: impl FnOnce(*const c_char)) {

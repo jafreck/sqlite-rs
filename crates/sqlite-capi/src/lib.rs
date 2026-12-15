@@ -6,10 +6,12 @@ mod backup;
 mod blob;
 mod connection;
 mod exec;
+mod extensions;
 mod functions;
 mod hooks;
 mod image;
 mod library;
+mod rtree;
 mod statement;
 mod variadic;
 

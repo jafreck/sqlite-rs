@@ -674,7 +674,7 @@ impl<'a> Mem<'a> {
         mem
     }
 
-    pub(crate) fn try_from_value(value: &Value, settings: ValueSettings) -> DbResult<Self> {
+    pub fn try_from_value(value: &Value, settings: ValueSettings) -> DbResult<Self> {
         let value = match value {
             Value::Null => Value::Null,
             Value::NoChange => Value::NoChange,

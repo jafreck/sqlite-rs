@@ -4,7 +4,7 @@ use crate::library::{c_bytes, code, initialize_platform, log, misuse, sqlite3_er
 use crate::sqlite3::{
     sqlite3, SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE,
     SQLITE_FCNTL_MMAP_SIZE, SQLITE_FCNTL_RESERVE_BYTES, SQLITE_FCNTL_RESET_CACHE,
-    SQLITE_FCNTL_SIZE_LIMIT,
+    SQLITE_FCNTL_SIZE_LIMIT, SQLITE_OPEN_CREATE, SQLITE_OPEN_READWRITE,
 };
 use core::mutex::{MutexGuard as AdmissionGuard, MutexHandle};
 use core::sqliteint::{InterruptFlag, ResultCode};
@@ -15,11 +15,13 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use vfs::os::{FileControl, LockLevel};
 
 pub(super) struct Handle {
-    runtime: Mutex<ConnectionRuntime>,
+    runtime: Mutex<Option<ConnectionRuntime>>,
+    opening: AtomicBool,
     pub(super) hooks: Mutex<crate::hooks::HookArgs>,
     error_message: Mutex<Vec<u8>>,
     admission: Option<MutexHandle>,
@@ -33,7 +35,7 @@ pub(super) struct LockedState<'a> {
 }
 
 pub(super) enum RuntimeAccess<'a> {
-    Locked(MutexGuard<'a, ConnectionRuntime>),
+    Locked(MutexGuard<'a, Option<ConnectionRuntime>>),
     Callback(RefMut<'a, NonNull<ConnectionRuntime>>),
 }
 
@@ -42,7 +44,7 @@ impl Deref for RuntimeAccess<'_> {
 
     fn deref(&self) -> &ConnectionRuntime {
         match self {
-            Self::Locked(runtime) => runtime,
+            Self::Locked(runtime) => runtime.as_ref().expect("published C connection"),
             Self::Callback(runtime) => unsafe { runtime.as_ref() },
         }
     }
@@ -51,7 +53,7 @@ impl Deref for RuntimeAccess<'_> {
 impl DerefMut for RuntimeAccess<'_> {
     fn deref_mut(&mut self) -> &mut ConnectionRuntime {
         match self {
-            Self::Locked(runtime) => runtime,
+            Self::Locked(runtime) => runtime.as_mut().expect("published C connection"),
             Self::Callback(runtime) => unsafe { runtime.as_mut() },
         }
     }
@@ -93,6 +95,18 @@ pub(super) unsafe fn with_callback_runtime<T>(
 }
 
 impl Handle {
+    fn new(runtime: &ConnectionRuntime, opening: bool) -> Self {
+        Self {
+            runtime: Mutex::new(None),
+            opening: AtomicBool::new(opening),
+            hooks: Mutex::default(),
+            error_message: Mutex::default(),
+            admission: main::sqlite3_db_mutex(runtime.connection()).cloned(),
+            interrupt: Arc::clone(&runtime.connection().interrupt),
+            changes: runtime.connection().changes.clone(),
+        }
+    }
+
     /// A non-null pointer must be a live handle originally returned to C.
     pub(super) unsafe fn get<'a>(db: *mut sqlite3) -> Option<&'a Self> {
         unsafe { db.cast::<Self>().as_ref() }
@@ -133,28 +147,41 @@ impl Handle {
     }
 }
 
-fn opened(open: impl FnOnce() -> RuntimeOpenOutcome) -> (c_int, *mut sqlite3) {
+fn opened(filename: Option<&[u8]>, flags: u32, vfs: Option<&[u8]>) -> (c_int, *mut sqlite3) {
     if let Err(error) = initialize_platform() {
         log(error.code, error.message_bytes());
         return (error.code.0, ptr::null_mut());
     }
-    let out = open();
-    let db = out.connection.map_or(ptr::null_mut(), |runtime| {
-        let interrupt = Arc::clone(&runtime.connection().interrupt);
-        let admission = main::sqlite3_db_mutex(runtime.connection()).cloned();
-        let changes = runtime.connection().changes.clone();
-        Arc::into_raw(Arc::new(Handle {
-            runtime: Mutex::new(runtime),
-            hooks: Mutex::default(),
-            error_message: Mutex::default(),
-            admission,
-            interrupt,
-            changes,
-        }))
-        .cast_mut()
-        .cast()
+    let outcome = if crate::extensions::has_auto_extensions() {
+        let mut opening = ConnectionRuntime::begin_open_v2(filename, flags, vfs, None);
+        if let Some(runtime) = opening.connection_mut() {
+            let handle = Arc::new(Handle::new(runtime, true));
+            let db = Arc::into_raw(Arc::clone(&handle)).cast_mut().cast();
+            let _admission = handle.admit();
+            let result = unsafe {
+                with_callback_runtime(db, runtime, || crate::extensions::run_auto_extensions(db))
+            };
+            let RuntimeOpenOutcome { code, connection } = opening.complete(result);
+            if let Some(runtime) = connection {
+                *handle.runtime.lock().expect("C connection state") = Some(runtime);
+                handle.opening.store(false, Ordering::Release);
+                return (code.0, db);
+            }
+            // Close cannot consume the raw owner until the open is complete.
+            drop(unsafe { Arc::from_raw(db.cast::<Handle>()) });
+            return (code.0, ptr::null_mut());
+        }
+        opening.complete(Ok(()))
+    } else {
+        ConnectionRuntime::open_v2(filename, flags, vfs)
+    };
+    let RuntimeOpenOutcome { code, connection } = outcome;
+    let db = connection.map_or(ptr::null_mut(), |runtime| {
+        let mut handle = Handle::new(&runtime, false);
+        *handle.runtime.get_mut().expect("C connection state") = Some(runtime);
+        Arc::into_raw(Arc::new(handle)).cast_mut().cast()
     });
-    (out.code.0, db)
+    (code.0, db)
 }
 
 #[unsafe(no_mangle)]
@@ -162,7 +189,11 @@ pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, db: *mut *mut sql
     if db.is_null() {
         return misuse("open requires a connection output pointer");
     }
-    let (rc, handle) = opened(|| ConnectionRuntime::open(unsafe { c_bytes(filename) }));
+    let (rc, handle) = opened(
+        unsafe { c_bytes(filename) },
+        (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) as u32,
+        None,
+    );
     unsafe { db.write(handle) };
     rc
 }
@@ -177,11 +208,7 @@ pub unsafe extern "C" fn sqlite3_open_v2(
     if db.is_null() {
         return misuse("open requires a connection output pointer");
     }
-    let (rc, handle) = opened(|| {
-        ConnectionRuntime::open_v2(unsafe { c_bytes(filename) }, flags as u32, unsafe {
-            c_bytes(vfs)
-        })
-    });
+    let (rc, handle) = opened(unsafe { c_bytes(filename) }, flags as u32, unsafe { c_bytes(vfs) });
     unsafe { db.write(handle) };
     rc
 }
@@ -190,6 +217,9 @@ unsafe fn close(db: *mut sqlite3, deferred: bool) -> c_int {
     let Some(handle) = (unsafe { Handle::get(db) }) else {
         return ResultCode::OK.0;
     };
+    if handle.opening.load(Ordering::Acquire) {
+        return ResultCode::BUSY.0;
+    }
     let rc = {
         let mut state = handle.lock();
         if deferred {
