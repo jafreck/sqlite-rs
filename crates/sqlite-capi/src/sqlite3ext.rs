@@ -661,6 +661,7 @@ implemented_slots! {
         stmt_isexplain => sqlite3_stmt_isexplain,
         stmt_readonly => sqlite3_stmt_readonly,
         stmt_status => sqlite3_stmt_status,
+        transfer_bindings => sqlite3_transfer_bindings,
     }
     variadic {
         str_vappendf => sqlite3_str_vappendf,
@@ -1302,6 +1303,54 @@ mod tests {
             assert_eq!(api.data_count.unwrap()(stmt), 0);
             assert_eq!(api.finalize.unwrap()(stmt), SQLITE_OK);
             assert_eq!(freed, 2);
+            assert_eq!(api.close.unwrap()(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn transfer_bindings_moves_values_and_ownership_through_extension_table() {
+        unsafe extern "C" fn destroy(pointer: *mut c_void) {
+            unsafe { *pointer.cast::<c_int>() += 1 };
+        }
+
+        unsafe {
+            let api = &SQLITE3_APIS;
+            let mut db = ptr::null_mut();
+            assert_eq!(api.open.unwrap()(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let prepare = |sql: &std::ffi::CStr| {
+                let mut stmt = ptr::null_mut();
+                assert_eq!(
+                    api.prepare_v2.unwrap()(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+                    SQLITE_OK
+                );
+                stmt
+            };
+            let source = prepare(c"SELECT ?1, ?2");
+            let target = prepare(c"SELECT ?1, ?2");
+            let mismatch = prepare(c"SELECT ?1");
+            let (mut source_drops, mut target_drops) = (0, 0);
+            assert_eq!(api.bind_int.unwrap()(source, 1, 42), SQLITE_OK);
+            for (stmt, counter) in [(source, &mut source_drops), (target, &mut target_drops)] {
+                assert_eq!(
+                    api.bind_pointer.unwrap()(
+                        stmt, 2, ptr::from_mut(counter).cast(), c"counter".as_ptr(), Some(destroy),
+                    ),
+                    SQLITE_OK
+                );
+            }
+            assert_eq!(declarations::sqlite3_transfer_bindings(source, mismatch), SQLITE_ERROR);
+            assert_eq!((source_drops, target_drops), (0, 0));
+            assert_eq!(api.transfer_bindings.unwrap()(source, target), SQLITE_OK);
+            assert_eq!((source_drops, target_drops), (0, 1));
+            assert_eq!(api.step.unwrap()(source), SQLITE_ROW);
+            assert_eq!(api.column_type.unwrap()(source, 0), crate::sqlite3::SQLITE_NULL);
+            assert_eq!(api.step.unwrap()(target), SQLITE_ROW);
+            assert_eq!(api.column_int.unwrap()(target, 0), 42);
+            assert_eq!(api.finalize.unwrap()(source), SQLITE_OK);
+            assert_eq!(source_drops, 0);
+            assert_eq!(api.finalize.unwrap()(target), SQLITE_OK);
+            assert_eq!(source_drops, 1);
+            assert_eq!(api.finalize.unwrap()(mismatch), SQLITE_OK);
             assert_eq!(api.close.unwrap()(db), SQLITE_OK);
         }
     }

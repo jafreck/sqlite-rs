@@ -6,7 +6,8 @@ use crate::library::{
 };
 use crate::mutex::CMutex;
 use crate::sqlite3::{
-    sqlite3, sqlite3_mutex, sqlite3_vfs, DestructorCallback, SQLITE_FCNTL_CHUNK_SIZE,
+    sqlite3, sqlite3_mutex, sqlite3_vfs, DestructorCallback, SQLITE_DBCONFIG_ENABLE_COMMENTS,
+    SQLITE_DBCONFIG_ENABLE_FKEY, SQLITE_FCNTL_CHUNK_SIZE,
     SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_EXTERNAL_READER, SQLITE_FCNTL_GET_LOCKPROXYFILE,
     SQLITE_FCNTL_HAS_MOVED, SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_MMAP_SIZE,
     SQLITE_FCNTL_PERSIST_WAL, SQLITE_FCNTL_POWERSAFE_OVERWRITE, SQLITE_FCNTL_PRAGMA,
@@ -167,6 +168,14 @@ struct CallbackScope<'a> {
     previous: *const (),
 }
 
+const DB_CONFIG_FLAGS: usize =
+    (SQLITE_DBCONFIG_ENABLE_COMMENTS - SQLITE_DBCONFIG_ENABLE_FKEY + 1) as usize;
+
+struct FileControlStatus {
+    counters: [DbResult<(i64, i64)>; core::status::SQLITE_DBSTATUS_MAX as usize + 1],
+    config_flags: [c_int; DB_CONFIG_FLAGS],
+}
+
 #[derive(Clone, Copy)]
 struct FileControlSnapshot {
     owner: *const Handle,
@@ -181,7 +190,7 @@ struct FileControlSnapshot {
     limits: [i32; SQLITE_N_LIMIT],
     statements: *const [FileControlStatement],
     runtime: *const ConnectionRuntime,
-    status: *const [DbResult<(i64, i64)>; core::status::SQLITE_DBSTATUS_MAX as usize + 1],
+    status: *const FileControlStatus,
     previous: *const Self,
 }
 
@@ -336,6 +345,13 @@ impl Handle {
         self.file_control_snapshot().is_some()
     }
 
+    pub(super) fn file_control_config_flag(&self, op: c_int) -> Option<c_int> {
+        let snapshot = self.file_control_snapshot()?;
+        // The status snapshot lives until the synchronous xFileControl returns.
+        let status = unsafe { &*snapshot.status };
+        status.config_flags.get((op - SQLITE_DBCONFIG_ENABLE_FKEY) as usize).copied()
+    }
+
     pub(super) fn with_file_control_statement<T>(
         &self,
         id: StatementId,
@@ -368,7 +384,23 @@ impl Handle {
         // The pager lends its file mutably to xFileControl. Publish read-only
         // state without lending the callback the active runtime or file.
         let statements = crate::statement::snapshot_file_control_statements(self, runtime)?;
-        let status = std::array::from_fn(|op| db_status(runtime.connection_mut(), op as c_int, false));
+        let mut config_flags = [0; DB_CONFIG_FLAGS];
+        for (index, result) in config_flags.iter_mut().enumerate() {
+            main::sqlite3_db_config(
+                runtime.connection_mut(),
+                main::DbConfig::Flag {
+                    op: SQLITE_DBCONFIG_ENABLE_FKEY + index as c_int,
+                    on: -1,
+                    result: Some(result),
+                },
+            )?;
+        }
+        let status = FileControlStatus {
+            counters: std::array::from_fn(|op| {
+                db_status(runtime.connection_mut(), op as c_int, false)
+            }),
+            config_flags,
+        };
         let mut busy = std::mem::replace(&mut runtime.connection_mut().busy, BusyHandler::new(None));
         let count = busy.count;
         let result = self.dispatch_file_control(runtime, schema, control, &mut busy, &statements, &status);
@@ -384,7 +416,7 @@ impl Handle {
         control: FileControl<'_>,
         busy: &mut BusyHandler,
         statements: &[FileControlStatement],
-        status: &[DbResult<(i64, i64)>; core::status::SQLITE_DBSTATUS_MAX as usize + 1],
+        status: &FileControlStatus,
     ) -> DbResult<()> {
         let connection = runtime.connection();
         let tree = part_02::db_name_to_btree(connection, schema)
@@ -1053,6 +1085,7 @@ pub unsafe extern "C" fn sqlite3_db_status64(
         }
         // The status array lives for the duration of the synchronous xFileControl.
         unsafe { &*snapshot.status }
+            .counters
             .get(op as usize)
             .cloned()
             .unwrap_or_else(|| Err(DbError::new(ResultCode::ERROR, "invalid connection status ID")))

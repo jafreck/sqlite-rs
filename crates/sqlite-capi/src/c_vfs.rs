@@ -1420,7 +1420,8 @@ mod tests {
     };
     use crate::exec::sqlite3_exec;
     use crate::sqlite3::{
-        sqlite3, sqlite3_stmt, SQLITE_ERROR, SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_VFS_POINTER,
+        sqlite3, sqlite3_db_config, sqlite3_stmt, SQLITE_DBCONFIG_ENABLE_FKEY, SQLITE_ERROR,
+        SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_VFS_POINTER,
         SQLITE_LIMIT_COLUMN, SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_OPEN_CREATE,
         SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_READWRITE, SQLITE_ROW,
         SQLITE_STMTSTATUS_VM_STEP,
@@ -1446,6 +1447,7 @@ mod tests {
         integer: c_int,
         text: *const c_char,
         lookaside: (c_int, i64, i64),
+        foreign_keys: (c_int, c_int),
         column_name: *const c_char,
         decltype: *const u16,
         parameter_count: c_int,
@@ -1496,6 +1498,10 @@ mod tests {
                 )
             };
             queries.lookaside = (rc, used, peak);
+            let (rc, enabled) = &mut queries.foreign_keys;
+            *rc = unsafe {
+                sqlite3_db_config(queries.db, SQLITE_DBCONFIG_ENABLE_FKEY, -1, ptr::from_mut(enabled))
+            };
             queries.column_name = unsafe { sqlite3_column_name(queries.stmt, 0) };
             queries.decltype = unsafe { sqlite3_column_decltype16(queries.stmt, 0) }.cast();
             queries.parameter_count = unsafe { sqlite3_bind_parameter_count(queries.stmt) };
@@ -1690,6 +1696,7 @@ mod tests {
                     integer: -1,
                     text: ptr::null(),
                     lookaside: (-1, -1, -1),
+                    foreign_keys: (-1, -1),
                     column_name: ptr::null(),
                     decltype: ptr::null(),
                     parameter_count: -1,
@@ -1707,6 +1714,15 @@ mod tests {
                     vfs_pointers: [(-1, ptr::null_mut()); 3],
                 };
                 assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+                let mut enabled = -1;
+                let foreign_keys = case % 2;
+                assert_eq!(
+                    sqlite3_db_config(
+                        db, SQLITE_DBCONFIG_ENABLE_FKEY, foreign_keys, ptr::from_mut(&mut enabled),
+                    ),
+                    SQLITE_OK
+                );
+                assert_eq!(enabled, foreign_keys);
                 let vm_steps = sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_VM_STEP, 0);
                 assert!(vm_steps > 0);
                 let (mut used, mut peak) = (-1, -1);
@@ -1756,6 +1772,7 @@ mod tests {
                 assert_eq!(output.integer, 42);
                 assert_eq!(c_bytes(output.text), Some(&b"17"[..]));
                 assert_eq!(output.lookaside, (SQLITE_OK, used, peak));
+                assert_eq!(output.foreign_keys, (SQLITE_OK, foreign_keys));
                 assert_eq!(output.parameter_count, 3);
                 assert_eq!(c_bytes(output.parameter_name), Some(&b"?3"[..]));
                 assert_eq!(output.parameter_index, 1);

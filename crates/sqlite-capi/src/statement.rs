@@ -31,7 +31,9 @@ use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use vm::vdbeapi::{InputBytes, Statement, TextEncoding};
+use vm::vdbeaux::part_01::ReadyStatement;
 use vm::vdbeint::ColumnNameSlot;
+use vm::{Instruction, Opcode, ProgramBuilder, ProgramLayout, VmState};
 
 pub(super) struct HandleStmt {
     db: Arc<Handle>,
@@ -170,8 +172,16 @@ fn binding_destructor(arg: CallbackArg, call: DestructorCallback) -> FuncDestruc
 }
 
 impl BindingReleases {
+    fn defer<T>(run: impl FnOnce() -> T) -> T {
+        let previous = BINDING_RELEASES.replace(Some(Self::default()));
+        let result = run();
+        let releases = BINDING_RELEASES.replace(previous).expect("binding release queue");
+        releases.run();
+        result
+    }
+
     fn run(self) {
-        // ClearBindings visits slots in index order; preserve destructor order.
+        // Binding operations visit slots in index order; preserve destructor order.
         let (mut pending, mut ordered) = (self.0, None);
         while let Some(mut node) = pending {
             pending = node.next.take();
@@ -954,13 +964,83 @@ pub unsafe extern "C" fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_in
     }
     let db = Arc::clone(&stmt.db);
     let _admission = db.admit();
-    let previous = BINDING_RELEASES.replace(Some(BindingReleases::default()));
-    let result = db.lock().runtime.with_statement(stmt.id, |statement, _| {
-        statement.clear_bindings()
-    });
-    let releases = BINDING_RELEASES.replace(previous).expect("binding release queue");
-    releases.run();
-    code(result)
+    code(BindingReleases::defer(|| {
+        db.lock().runtime.with_statement(stmt.id, |statement, _| statement.clear_bindings())
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_transfer_bindings(
+    source: *mut sqlite3_stmt,
+    target: *mut sqlite3_stmt,
+) -> c_int {
+    let (Some(source), Some(target)) =
+        (unsafe { HandleStmt::get(source) }, unsafe { HandleStmt::get(target) })
+    else {
+        return misuse("transfer_bindings requires two prepared statements");
+    };
+    if source.parameter_count != target.parameter_count {
+        return ResultCode::ERROR.0;
+    }
+    if !Arc::ptr_eq(&source.db, &target.db)
+        || source.trace_only
+        || target.trace_only
+        || source.trace_frame().is_some()
+        || target.trace_frame().is_some()
+    {
+        return misuse("cannot transfer bindings between these statements");
+    }
+    if source.parameter_count == 0 {
+        return SQLITE_OK;
+    }
+    let db = Arc::clone(&source.db);
+    let _admission = db.admit();
+    code(BindingReleases::defer(|| {
+        let mut state = db.lock();
+        let runtime = &mut state.runtime;
+        runtime.statement(target.id)?;
+        // The runtime lends one statement at a time. Stage the native cells
+        // without copying values or releasing their foreign destructors.
+        let (mut staging, expiration) = runtime.with_statement(source.id, |source, host| {
+            let mut program = ProgramBuilder::new(ProgramLayout {
+                parameters: source.parameter_count(),
+                ..Default::default()
+            });
+            program.emit(Instruction::new(Opcode::Halt, 0, 0, 0))?;
+            let vm = VmState::new(Arc::new(program.finish()?), host)?;
+            let mut staging = Statement::new(
+                source.id,
+                source.connection,
+                ReadyStatement {
+                    vm,
+                    columns: Default::default(),
+                    metadata: Default::default(),
+                    reprepare_on_bind: Default::default(),
+                    uses_statement_journal: false,
+                    max_arguments: 0,
+                    explain: None,
+                },
+            );
+            let expiration = source.expiration;
+            source.transfer_bindings_to(&mut staging, true)?;
+            Ok((staging, expiration))
+        })?;
+        if ptr::eq(source, target) {
+            // Moving a cell onto itself releases its binding in SQLite.
+            return Ok(());
+        }
+        let result = runtime.with_statement(target.id, |target, _| {
+            staging.transfer_bindings_to(target, true)
+        });
+        if result.is_err() {
+            runtime.with_statement(source.id, |source, _| {
+                staging.transfer_bindings_to(source, false)?;
+                source.expiration = expiration;
+                Ok(())
+            })?;
+        }
+        result
+    }))
 }
 
 unsafe fn bind_data(
