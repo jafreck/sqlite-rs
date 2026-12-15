@@ -912,7 +912,7 @@ impl VmState {
                 .frame
                 .opcode_at(self.frame.pc)
                 .map_or(Opcode::Halt, |op| op.opcode),
-            frame_depth: self.parents.len(),
+            frame_depth: self.frame_depth(),
         }
     }
 
@@ -1493,6 +1493,10 @@ impl VmState {
         self.frame
             .rewrites
             .retain(|(_, op)| op.opcode != Opcode::Once);
+    }
+
+    pub(crate) fn frame_depth(&self) -> usize {
+        self.parents.len()
     }
 
     pub(crate) fn is_root_frame(&self) -> bool {

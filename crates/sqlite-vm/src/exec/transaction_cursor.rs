@@ -216,9 +216,7 @@ pub trait TransactionCursorServices {
 
     fn has_pre_update_hook(&self) -> bool;
     fn has_update_hook(&self) -> bool;
-    /// Depth in this statement's callback scope. The host observes trigger
-    /// entry at `trigger_counters`, return at `restore_trigger_counters`,
-    /// and resets the scope at `finish_statement` (including a frame unwind).
+    /// Retained for host compatibility; hook events use the VM's frame depth.
     fn trigger_depth(&self) -> usize;
     /// Fetch the old row only when the callback requests it. The host resolves
     /// column defaults, rowid aliases and WITHOUT ROWID column mapping.
@@ -329,15 +327,15 @@ pub(crate) fn handles(op: Opcode) -> bool {
 }
 
 pub(crate) fn run(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> DbResult<Flow> {
-    let is_root = vm.is_root_frame();
+    let trigger_depth = vm.frame_depth();
     if op.opcode == Opcode::Insert {
         let columns = vm.active_program().preupdate_insert_columns(vm.active_pc());
         return vm.with_transaction_cursor(|mut frame, _, _, _| {
-            insert(&mut frame, is_root, op, columns, host)
+            insert(&mut frame, trigger_depth, op, columns, host)
         });
     }
     vm.with_transaction_cursor(|mut frame, root, next, journal| {
-        run_instruction(&mut frame, root, next, journal, is_root, op, host)
+        run_instruction(&mut frame, root, next, journal, trigger_depth, op, host)
     })
 }
 
@@ -346,7 +344,7 @@ fn run_instruction(
     root: Option<&mut [Mem<'static>]>,
     next: Option<&Instruction>,
     journal: &mut Option<NonZeroU32>,
-    is_root: bool,
+    trigger_depth: usize,
     op: &Instruction,
     host: &mut dyn VmHost,
 ) -> DbResult<Flow> {
@@ -380,7 +378,7 @@ fn run_instruction(
         SeekRowid | NotExists => find_rowid(frame, op, host),
         NewRowid => new_rowid(frame, root, op, host),
         RowCell => row_cell(frame, next, op, host),
-        Delete => delete(frame, is_root, op, host),
+        Delete => delete(frame, trigger_depth, op, host),
         ResetCount => {
             host.publish_trigger_changes(*frame.changes);
             *frame.changes = 0;
@@ -1579,7 +1577,7 @@ fn change_site(
     op: &Instruction,
     source: BtreeSource,
     operation: ChangeOp,
-    is_root: bool,
+    trigger_depth: usize,
 ) -> DbResult<Option<(ChangeSite, bool, bool)>> {
     let P4::Table(table) = op.p4 else {
         return Ok(None);
@@ -1588,7 +1586,7 @@ fn change_site(
     let Some((pre, post)) = super::helpers::update_hook_flags(host) else {
         return Ok(None);
     };
-    let (database, trigger_depth) = hook_scope(host, source, is_root)?;
+    let database = hook_database(host, source)?;
     Ok(Some((
         ChangeSite {
             operation,
@@ -1603,11 +1601,7 @@ fn change_site(
     )))
 }
 
-fn hook_scope(
-    host: &dyn TransactionCursorServices,
-    source: BtreeSource,
-    is_root: bool,
-) -> DbResult<(DbId, usize)> {
+fn hook_database(host: &dyn TransactionCursorServices, source: BtreeSource) -> DbResult<DbId> {
     if host.expired() {
         return Err(DbError::new(
             ResultCode::SCHEMA,
@@ -1617,12 +1611,12 @@ fn hook_scope(
     let BtreeSource::Database(database) = source else {
         return Err(invalid("update hook requires a persistent table"));
     };
-    Ok((database, if is_root { 0 } else { host.trigger_depth() }))
+    Ok(database)
 }
 
 fn insert(
     frame: &mut FrameView<'_>,
-    is_root: bool,
+    trigger_depth: usize,
     op: &Instruction,
     preupdate_columns: Option<NonZeroU16>,
     host: &mut dyn VmHost,
@@ -1651,7 +1645,7 @@ fn insert(
         };
         let host = services(host)?;
         if host.has_pre_update_hook() {
-            let (database, trigger_depth) = hook_scope(host, source, is_root)?;
+            let database = hook_database(host, source)?;
             if operation == ChangeOp::Insert {
                 if !rowid_table {
                     return Err(invalid("named preupdate insert requires a rowid table"));
@@ -1668,7 +1662,9 @@ fn insert(
                 })?;
             }
         }
-    } else if let Some((mut site, pre, post)) = change_site(host, op, source, operation, is_root)? {
+    } else if let Some((mut site, pre, post)) =
+        change_site(host, op, source, operation, trigger_depth)?
+    {
         site.new_rowid = rowid_table.then_some(rowid);
         if pre && operation == ChangeOp::Insert {
             let record = InsertRecord::new(register(frame, data)?)?;
@@ -1782,7 +1778,7 @@ fn row_cell(
 
 fn delete(
     frame: &mut FrameView<'_>,
-    is_root: bool,
+    trigger_depth: usize,
     op: &Instruction,
     host: &mut dyn VmHost,
 ) -> DbResult<Flow> {
@@ -1807,7 +1803,7 @@ fn delete(
     } else {
         ChangeOp::Delete
     };
-    let mut hook = change_site(host, op, source, operation, is_root)?;
+    let mut hook = change_site(host, op, source, operation, trigger_depth)?;
     if let Some((site, pre, _)) = &mut hook {
         let table = slot.execution.key.is_none();
         let state = &mut slot.execution.btree;

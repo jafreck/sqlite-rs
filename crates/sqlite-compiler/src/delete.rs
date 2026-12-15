@@ -2239,6 +2239,7 @@ pub(crate) mod tests {
 
     pub(crate) mod execution {
         use super::*;
+        use core::sqliteint::ChangeOp;
         use storage::btmutex::{BtreeGuard, BtreeLocks};
         use storage::btree::{
             cursor::{close_cursor, open_cursor_locked},
@@ -2276,6 +2277,7 @@ pub(crate) mod tests {
         }
         type BinaryCompare = fn(&[u8], &[u8]) -> Ordering;
         type VirtualInCalls = Vec<Vec<Value>>;
+        type PreupdateEvent = (ChangeOp, TableId, usize);
 
         #[derive(Default)]
         struct VirtualInScan {
@@ -2298,6 +2300,7 @@ pub(crate) mod tests {
             virtual_row: Option<(VirtualTableId, bool)>,
             virtual_in: Option<VirtualInScan>,
             virtual_updates: Vec<Vec<Option<i64>>>,
+            preupdate: Option<Vec<PreupdateEvent>>,
             binary_compare: BinaryCompare,
         }
 
@@ -2578,10 +2581,25 @@ pub(crate) mod tests {
                 false
             }
             fn has_pre_update_hook(&self) -> bool {
-                false
+                self.preupdate.is_some()
             }
             fn has_update_hook(&self) -> bool {
                 false
+            }
+            fn trigger_depth(&self) -> usize {
+                0
+            }
+            fn pre_update(
+                &mut self,
+                site: &ChangeSite,
+                _: Option<PreUpdateRecord<'_>>,
+                _: Option<PreUpdateInput<'_>>,
+            ) -> DbResult<()> {
+                self.preupdate
+                    .as_mut()
+                    .expect("preupdate hook is not enabled")
+                    .push((site.operation, site.table, site.trigger_depth));
+                Ok(())
             }
             fn set_last_insert_rowid(&mut self, rowid: i64) {
                 self.counters.last_rowid = rowid;
@@ -2618,8 +2636,6 @@ pub(crate) mod tests {
                 [&mut] fn file_format_written(DbId, u8);
                 [&mut] fn expire_for_temp_cookie();
                 [&mut] fn btree_pair(BtreeSource, BtreeSource) -> DbResult<(AdmittedTree<'_>, AdmittedTree<'_>)>;
-                [&] fn trigger_depth() -> usize;
-                [&mut] fn pre_update(&ChangeSite, Option<PreUpdateRecord<'_>>, Option<PreUpdateInput<'_>>) -> DbResult<()>;
                 [&mut] fn post_update(&ChangeSite);
             }
         }
@@ -2805,6 +2821,7 @@ pub(crate) mod tests {
                 virtual_row: None,
                 virtual_in: None,
                 virtual_updates: Vec::new(),
+                preupdate: Some(Vec::new()),
                 binary_compare: <[u8]>::cmp,
             };
             let mut vm = VmState::new(program, &runtime).unwrap();
@@ -2814,6 +2831,10 @@ pub(crate) mod tests {
             assert_eq!(row[0].int_value(), 1);
             assert!(matches!(vm.step(&mut runtime).unwrap(), Step::Done));
             assert_eq!(runtime.counters.changes, 1);
+            assert_eq!(
+                runtime.preupdate.as_deref().unwrap(),
+                [(ChangeOp::Delete, PARENT, 0), (ChangeOp::Delete, CHILD, 1)]
+            );
 
             let mut remaining = open_cursor_locked(&tree, &guard, child, 0, None).unwrap();
             assert_eq!(remaining.first(&tree, &guard).unwrap(), CursorPosition::Row);
@@ -2823,6 +2844,27 @@ pub(crate) mod tests {
                 CursorPosition::End
             );
             close_cursor(&tree, &guard, remaining).unwrap();
+        }
+
+        pub(super) fn check_trigger_preupdate(host: &Host, program: Arc<Program>) {
+            with_runtime(&host.schema, &[BTREE_INTKEY; 3], false, |runtime| {
+                let SchemaRoot::Page(root) = host.parent.root else {
+                    panic!("expected the parent table's root page");
+                };
+                AlterTree {
+                    tree: runtime.tree,
+                    guard: runtime.guard,
+                }
+                .seed(root, None, &[vec![1]]);
+                runtime.preupdate = Some(Vec::new());
+                run_program(runtime, program, |_| panic!("unexpected DELETE result row"))?;
+                assert_eq!(
+                    runtime.preupdate.as_deref().unwrap(),
+                    [(ChangeOp::Insert, CHILD, 1), (ChangeOp::Delete, PARENT, 0)]
+                );
+                Ok(())
+            })
+            .unwrap();
         }
 
         pub(crate) fn run_dml(
@@ -3001,6 +3043,7 @@ pub(crate) mod tests {
                 virtual_row: None,
                 virtual_in: None,
                 virtual_updates: Vec::new(),
+                preupdate: None,
                 binary_compare: <[u8]>::cmp,
             };
             run(&mut runtime)
@@ -3119,6 +3162,7 @@ pub(crate) mod tests {
                     virtual_row: None,
                     virtual_in: None,
                     virtual_updates: Vec::new(),
+                    preupdate: None,
                     binary_compare: <[u8]>::cmp,
                 };
                 let mut vm = VmState::new(program, &runtime).unwrap();
@@ -3322,6 +3366,7 @@ pub(crate) mod tests {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(resets, [write + 1]);
+        execution::check_trigger_preupdate(&host, program);
     }
 
     #[test]
