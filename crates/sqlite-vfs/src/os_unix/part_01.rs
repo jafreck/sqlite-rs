@@ -1256,11 +1256,18 @@ mod tests {
         custom(file.as_mut(), POWERSAFE_OVERWRITE, &mut query).unwrap();
         assert_eq!(query, 0);
         assert_eq!(file.device_characteristics(), IOCAP_SUBPAGE_READ);
+        assert_eq!(
+            other.device_characteristics(),
+            IOCAP_SUBPAGE_READ | IOCAP_POWERSAFE_OVERWRITE
+        );
         custom(file.as_mut(), POWERSAFE_OVERWRITE, &mut 1_i32).unwrap();
         query = -1;
         custom(file.as_mut(), POWERSAFE_OVERWRITE, &mut query).unwrap();
         assert_eq!(query, 1);
-        assert_eq!(file.device_characteristics(), IOCAP_SUBPAGE_READ);
+        assert_eq!(
+            file.device_characteristics(),
+            IOCAP_SUBPAGE_READ | IOCAP_POWERSAFE_OVERWRITE
+        );
 
         custom(file.as_mut(), PERSIST_WAL, &mut 1_i32).unwrap();
         query = -1;

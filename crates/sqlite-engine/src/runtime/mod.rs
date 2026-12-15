@@ -17,6 +17,7 @@ use super::{
     Connection, ConnectionBackup, OpenDefaults, OpenOutcome,
 };
 use crate::legacy::{copy_bytes, out_of_memory, sqlite3_exec, ExecCallback, ExecHost};
+use crate::main::part_01::sqlite3_wal_default_hook;
 use crate::prepare::{self, PrepareError, Prepared};
 use crate::vdbeblob;
 use catalog::Catalog;
@@ -35,6 +36,7 @@ pub use session::RuntimeSessionScope;
 use std::sync::Arc;
 use storage::btmutex::BtreeLocks;
 use storage::btree::Btree;
+use storage::btree::transaction;
 use vm::vdbeapi::Statement;
 use vm::vdbeaux::part_01::PreparedCode;
 use vm::vdbeaux::part_02::StatementExpiration;
@@ -545,6 +547,66 @@ impl ConnectionRuntime {
             Step::Busy(error) | Step::Reprepare(error) => Err(error),
         });
         self.clear_sql_row(id);
+        self.mask_result(result)
+    }
+
+    /// C callbacks can enter this connection again, so leave a completed
+    /// statement in its slot before handing a registered WAL hook to C.
+    pub fn step_before_wal(&mut self, id: StatementId) -> DbResult<Option<StepOutcome>> {
+        if self.db.hooks.wal.is_none() {
+            return self.step(id).map(Some);
+        }
+        let result = self.with_statement(id, |statement, host| {
+            match statement.step_before_wal(host)? {
+                Some(Step::Row(_)) => Ok(Some(StepOutcome::Row)),
+                Some(Step::Done) => Ok(Some(StepOutcome::Done)),
+                Some(Step::Busy(error) | Step::Reprepare(error)) => Err(error),
+                None => Ok(None),
+            }
+        });
+        self.clear_sql_row(id);
+        self.mask_result(result)
+    }
+
+    /// Drain committed frame counts in attachment order, reading the current
+    /// registration each time because a previous callback may have changed it.
+    pub fn next_step_wal_callback(
+        &mut self,
+        index: &mut usize,
+        call_hook: bool,
+    ) -> DbResult<Option<impl FnOnce() -> DbResult<()>>> {
+        while *index < self.db.databases.len() {
+            let current = *index;
+            *index += 1;
+            let Some(tree) = self.db.trees.get(current).and_then(Option::as_ref) else {
+                continue;
+            };
+            let frames = transaction::take_wal_hook_frames(tree, &tree.enter(&self.db.locks)?)
+                .unwrap_or_else(|error| {
+                    super::report(&error);
+                    0
+                });
+            if frames == 0 || !call_hook {
+                continue;
+            }
+            let schema = &self.db.databases[current].schema_name;
+            if let Some(hook) = self.db.hooks.wal.clone() {
+                let schema = copy_bytes(schema)?;
+                let db = self.db.id;
+                return Ok(Some(move || hook(db, &schema, frames as i32)));
+            }
+            if let Some(threshold) = self.db.wal_auto_checkpoint {
+                let schema = copy_bytes(schema)?;
+                sqlite3_wal_default_hook(&mut self.db, &schema, frames as i32, threshold);
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn finish_step_wal(&mut self, id: StatementId, failure: Option<ResultCode>) -> DbResult<()> {
+        let result = self.with_statement(id, |statement, host| {
+            statement.finish_wal_step(host, failure)
+        });
         self.mask_result(result)
     }
 

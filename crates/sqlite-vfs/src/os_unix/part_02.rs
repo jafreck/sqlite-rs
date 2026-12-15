@@ -446,7 +446,7 @@ pub trait UnixPlatform: Send + Sync {
         Ok(None)
     }
 
-    /// True only if interrupted writes cannot corrupt bytes outside the written range.
+    /// Whether this backend permits the powersafe-overwrite assumption.
     fn supports_powersafe_overwrite(&self, _file: &File) -> bool {
         false
     }
@@ -2234,6 +2234,12 @@ pub(super) fn busy() -> DbError {
 struct StdUnix;
 
 impl UnixPlatform for StdUnix {
+    fn supports_powersafe_overwrite(&self, _file: &File) -> bool {
+        // The built-in Unix VFS follows SQLite's PSOW policy. The open mode
+        // (including psow=off) and file control still decide whether to use it.
+        true
+    }
+
     fn database_locking(
         &self,
         path: &Path,
@@ -6261,29 +6267,33 @@ mod tests {
     #[test]
     fn powersafe_overwrite_requires_backend_support_and_requested_mode() {
         let dir = Scratch::new();
-        let platform = TestPlatform {
-            powersafe_overwrite: true,
-            ..TestPlatform::new(dir.0.clone())
-        };
-        let vfs = UnixVfs::default().with_platform(Arc::new(platform));
         let flags = OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::MAIN_DB | OpenFlags::URI;
         let mut name = filename(&dir.0.join("db"));
         name.parameters
             .push((b"psow"[..].into(), b"off"[..].into()));
-        let mut file = vfs.open(Some(&name), flags).unwrap().0;
-        assert_eq!(file.device_characteristics() & IOCAP_POWERSAFE_OVERWRITE, 0);
-        file.file_control(FileControl::Custom {
-            opcode: POWERSAFE_OVERWRITE,
-            argument: &mut 1_i32,
-        })
-        .unwrap();
-        assert_ne!(file.device_characteristics() & IOCAP_POWERSAFE_OVERWRITE, 0);
-        file.file_control(FileControl::Custom {
-            opcode: POWERSAFE_OVERWRITE,
-            argument: &mut 0_i32,
-        })
-        .unwrap();
-        assert_eq!(file.device_characteristics() & IOCAP_POWERSAFE_OVERWRITE, 0);
+        for powersafe_overwrite in [false, true] {
+            let vfs = UnixVfs::default().with_platform(Arc::new(TestPlatform {
+                powersafe_overwrite,
+                ..TestPlatform::new(dir.0.clone())
+            }));
+            let mut file = vfs.open(Some(&name), flags).unwrap().0;
+            assert_eq!(file.device_characteristics() & IOCAP_POWERSAFE_OVERWRITE, 0);
+            file.file_control(FileControl::Custom {
+                opcode: POWERSAFE_OVERWRITE,
+                argument: &mut 1_i32,
+            })
+            .unwrap();
+            assert_eq!(
+                file.device_characteristics() & IOCAP_POWERSAFE_OVERWRITE != 0,
+                powersafe_overwrite
+            );
+            file.file_control(FileControl::Custom {
+                opcode: POWERSAFE_OVERWRITE,
+                argument: &mut 0_i32,
+            })
+            .unwrap();
+            assert_eq!(file.device_characteristics() & IOCAP_POWERSAFE_OVERWRITE, 0);
+        }
     }
 
     #[test]

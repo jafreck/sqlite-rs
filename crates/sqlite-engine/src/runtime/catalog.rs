@@ -1091,6 +1091,19 @@ impl CompileHost for ConnectionRuntime {
         Ok(self.db.default_locking_mode)
     }
 
+    fn database_journal_size_limit(&mut self, db: DbId, limit: Option<i64>) -> DbResult<i64> {
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        transaction::journal_size_limit(tree, &guard, limit)
+    }
+
+    fn wal_autocheckpoint(&mut self, frames: Option<i32>) -> DbResult<i32> {
+        if let Some(frames) = frames {
+            crate::main::part_01::sqlite3_wal_autocheckpoint(&mut self.db, frames);
+        }
+        Ok(self.db.wal_auto_checkpoint.unwrap_or(0))
+    }
+
     fn database_auto_vacuum(&self, db: DbId) -> DbResult<u8> {
         let tree = self.tree(db)?;
         let guard = tree.enter(&self.db.locks)?;

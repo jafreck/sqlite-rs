@@ -408,6 +408,22 @@ impl Statement {
     }
 
     pub fn step(&mut self, host: &mut dyn StatementHost) -> DbResult<Step<'_>> {
+        self.step_impl(host, None)
+    }
+
+    /// Return `None` when a successful step must run WAL callbacks before
+    /// publishing its result. The adapter can release its connection borrow.
+    pub fn step_before_wal(&mut self, host: &mut dyn StatementHost) -> DbResult<Option<Step<'_>>> {
+        let mut pending = false;
+        let step = self.step_impl(host, Some(&mut pending))?;
+        Ok((!pending).then_some(step))
+    }
+
+    fn step_impl(
+        &mut self,
+        host: &mut dyn StatementHost,
+        pending_wal: Option<&mut bool>,
+    ) -> DbResult<Step<'_>> {
         let saves_sql = self.code.metadata.reprepare_input(&self.code.vm).is_some();
         for retry in 0..=MAX_SCHEMA_RETRY {
             let mut execution_code = None;
@@ -415,12 +431,21 @@ impl Statement {
             if !saves_sql && self.preexecution_error.is_some() {
                 return Err(legacy_execution_error());
             }
+            if matches!(result, Ok(StatementStep::Done)) && host.autocommit() {
+                if let Some(pending) = pending_wal {
+                    *pending = true;
+                } else {
+                    let failure = do_wal_callbacks(host);
+                    self.finish_wal_step(host, failure)?;
+                }
+                return Ok(Step::Done);
+            }
             let error = match &result {
                 Ok(StatementStep::Busy(error)) | Err(error) => Some(error),
                 _ => None,
             };
             let api_oom = !matches!(result, Ok(StatementStep::Row))
-                && (self.wal_error == Some(ResultCode::IOERR_NOMEM) || api_exit_oom(host, error));
+                && api_exit_oom(host, error);
             if !saves_sql {
                 if let Err(error) = &mut result {
                     let code = execution_code.unwrap_or(error.code);
@@ -511,15 +536,6 @@ impl Statement {
                     return Ok(Step::Busy(error));
                 }
                 Err(error) => {
-                    if let Some(wal_error) = self.wal_error {
-                        // A hook returns an integer status, not a statement diagnostic.
-                        host.set_api_code(ResultCode::ERROR);
-                        return Err(if saves_sql && wal_error == ResultCode::NOMEM {
-                            out_of_memory()
-                        } else {
-                            error
-                        });
-                    }
                     if !saves_sql {
                         host.set_api_code(error.code);
                     } else {
@@ -530,6 +546,38 @@ impl Statement {
             }
         }
         unreachable!("the final step attempt does not retry")
+    }
+
+    pub fn finish_wal_step(
+        &mut self,
+        host: &mut dyn StatementHost,
+        failure: Option<ResultCode>,
+    ) -> DbResult<()> {
+        self.wal_error = failure;
+        let saves_sql = self.code.metadata.reprepare_input(&self.code.vm).is_some();
+        if failure == Some(ResultCode::IOERR_NOMEM) || api_exit_oom(host, None) {
+            let oom = out_of_memory();
+            self.api_error = Some(oom.clone());
+            host.set_api_result(oom.code, Some(&oom));
+            return if saves_sql {
+                Err(oom)
+            } else if failure.is_some() {
+                Err(legacy_execution_error())
+            } else {
+                Ok(())
+            };
+        }
+        if let Some(code) = failure {
+            // A hook returns an integer status, not a statement diagnostic.
+            host.set_api_code(ResultCode::ERROR);
+            return Err(if saves_sql && code == ResultCode::NOMEM {
+                out_of_memory()
+            } else {
+                legacy_execution_error()
+            });
+        }
+        host.set_api_code(ResultCode::DONE);
+        Ok(())
     }
 
     fn step_once(
@@ -587,12 +635,6 @@ impl Statement {
             return result;
         }
         self.check_profile_callback(host);
-        if matches!(result, Ok(StatementStep::Done)) && host.autocommit() {
-            if let Some(code) = do_wal_callbacks(host) {
-                self.wal_error = Some(code);
-                return Err(legacy_execution_error());
-            }
-        }
         result
     }
 

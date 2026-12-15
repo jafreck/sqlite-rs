@@ -1,8 +1,8 @@
 use crate::connection::Handle;
 use crate::library::{c_bytes, code, misuse, terminated, CallbackArg};
 use crate::sqlite3::{
-    sqlite3, DestructorCallback, SQLITE_DELETE, SQLITE_INSERT, SQLITE_TRACE_CLOSE,
-    SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW, SQLITE_TRACE_STMT, SQLITE_UPDATE,
+    sqlite3, DestructorCallback, SQLITE_CHECKPOINT_PASSIVE, SQLITE_DELETE, SQLITE_INSERT,
+    SQLITE_TRACE_CLOSE, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW, SQLITE_TRACE_STMT, SQLITE_UPDATE,
 };
 use crate::sqlite3ext::{
     Authorizer, BusyHandler, CollationNeeded, Compare, Profile, Progress, Trace, TraceV2, UpdateHook,
@@ -29,7 +29,7 @@ pub(super) struct HookArgs {
     update: Option<CallbackArg>,
     trace: Option<CallbackArg>,
     profile: Option<CallbackArg>,
-    wal: Option<CallbackArg>,
+    wal: Option<(u64, CallbackArg)>,
 }
 
 #[unsafe(no_mangle)]
@@ -256,6 +256,7 @@ pub unsafe extern "C" fn sqlite3_wal_hook(
     let db = CallbackArg(db.cast());
     let arg = CallbackArg(arg);
     let mut state = handle.lock();
+    let version = main::wal_hook_version(state.runtime.connection());
     let old = main::sqlite3_wal_hook(
         state.runtime.connection_mut(),
         callback.map(|callback| {
@@ -271,11 +272,71 @@ pub unsafe extern "C" fn sqlite3_wal_hook(
             }) as core::sqliteint::WalHook
         }),
     );
-    let old_arg = replace_arg(&mut state.hooks.wal, arg);
+    let new_version = main::wal_hook_version(state.runtime.connection());
+    let old_arg = state
+        .hooks
+        .wal
+        .replace((new_version, arg))
+        .filter(|(prior, _)| *prior == version)
+        .map_or(ptr::null_mut(), |(_, arg)| arg.get());
     match old {
         Some(main::WalRegistration::Auto(frames)) => ptr::without_provenance_mut(frames as usize),
         _ => old_arg,
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_wal_autocheckpoint(db: *mut sqlite3, frames: c_int) -> c_int {
+    let Some(db) = (unsafe { Handle::get(db) }) else {
+        return misuse("wal_autocheckpoint requires a connection");
+    };
+    let mut state = db.lock();
+    main::sqlite3_wal_autocheckpoint(state.runtime.connection_mut(), frames);
+    state.hooks.wal = None;
+    ResultCode::OK.0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_wal_checkpoint(db: *mut sqlite3, schema: *const c_char) -> c_int {
+    unsafe {
+        sqlite3_wal_checkpoint_v2(
+            db,
+            schema,
+            SQLITE_CHECKPOINT_PASSIVE,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_wal_checkpoint_v2(
+    db: *mut sqlite3,
+    schema: *const c_char,
+    mode: c_int,
+    log: *mut c_int,
+    backfilled: *mut c_int,
+) -> c_int {
+    let mut nlog = -1;
+    let mut nbackfilled = -1;
+    let result = match unsafe { Handle::get(db) } {
+        Some(db) => main::sqlite3_wal_checkpoint_v2(
+            db.lock().runtime.connection_mut(),
+            unsafe { c_bytes(schema) },
+            mode,
+            Some(&mut nlog),
+            Some(&mut nbackfilled),
+        )
+        .0,
+        None => misuse("wal_checkpoint requires a connection"),
+    };
+    if !log.is_null() {
+        unsafe { log.write(nlog) };
+    }
+    if !backfilled.is_null() {
+        unsafe { backfilled.write(nbackfilled) };
+    }
+    result
 }
 
 #[unsafe(no_mangle)]
@@ -410,4 +471,119 @@ pub unsafe extern "C" fn sqlite3_collation_needed(
         }),
     )
     .0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::{sqlite3_close, sqlite3_open};
+    use crate::exec::sqlite3_exec;
+    use crate::sqlite3::SQLITE_CHECKPOINT_NOOP;
+    use crate::statement::{sqlite3_finalize, sqlite3_prepare_v2, sqlite3_reset, sqlite3_step};
+    use std::ffi::CString;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn wal_hook_can_checkpoint_on_the_committing_connection() {
+        #[derive(Default)]
+        struct Hook {
+            calls: u32,
+            frames: c_int,
+            failure: c_int,
+        }
+
+        unsafe extern "C" fn checkpoint(
+            arg: *mut c_void,
+            db: *mut sqlite3,
+            schema: *const c_char,
+            frames: c_int,
+        ) -> c_int {
+            let result = unsafe {
+                sqlite3_exec(
+                    db,
+                    c"PRAGMA wal_checkpoint".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if result != ResultCode::OK.0 {
+                return result;
+            }
+            let (mut log, mut backfilled) = (-1, -1);
+            let result = unsafe {
+                sqlite3_wal_checkpoint_v2(
+                    db,
+                    schema,
+                    SQLITE_CHECKPOINT_NOOP,
+                    &mut log,
+                    &mut backfilled,
+                )
+            };
+            if result != ResultCode::OK.0 || log != frames || backfilled != frames {
+                return ResultCode::ERROR.0;
+            }
+            let hook = unsafe { &mut *arg.cast::<Hook>() };
+            hook.calls += 1;
+            hook.frames = frames;
+            hook.failure
+        }
+
+        let path = std::env::temp_dir().join(format!("capi-wal-hook-{}.db", std::process::id()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let filename = CString::new(path.to_str().unwrap()).unwrap();
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || unsafe {
+            let mut db = ptr::null_mut();
+            let mut stmt = ptr::null_mut();
+            assert_eq!(sqlite3_open(filename.as_ptr(), &mut db), ResultCode::OK.0);
+            let exec = |sql: &std::ffi::CStr| {
+                sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+            };
+            assert_eq!(
+                exec(c"PRAGMA page_size=1024; PRAGMA journal_mode=wal; \
+                       PRAGMA synchronous=normal; CREATE TABLE t(x PRIMARY KEY, y)"),
+                ResultCode::OK.0
+            );
+            let mut hook = Hook::default();
+            sqlite3_wal_hook(db, Some(checkpoint), ptr::from_mut(&mut hook).cast());
+            assert_eq!(exec(c"INSERT INTO t VALUES (1, 'one')"), ResultCode::OK.0);
+            assert_eq!((hook.calls, hook.frames), (1, 5));
+
+            hook.failure = ResultCode::IOERR.0;
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"INSERT INTO t VALUES (2, 'two')".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut(),
+                ),
+                ResultCode::OK.0
+            );
+            assert_eq!(sqlite3_step(stmt), ResultCode::ERROR.0);
+            assert_eq!(hook.calls, 2);
+            assert_eq!(sqlite3_reset(stmt), ResultCode::IOERR.0);
+            assert_eq!(sqlite3_finalize(stmt), ResultCode::OK.0);
+            assert_eq!(exec(c"PRAGMA wal_autocheckpoint=0"), ResultCode::OK.0);
+            assert!(sqlite3_wal_hook(db, None, ptr::null_mut()).is_null());
+            assert_eq!(sqlite3_wal_autocheckpoint(db, 10), ResultCode::OK.0);
+            assert_eq!(
+                sqlite3_wal_hook(db, None, ptr::null_mut()).addr(),
+                10
+            );
+            assert_eq!(sqlite3_close(db), ResultCode::OK.0);
+            send.send(()).unwrap();
+        });
+        receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("WAL hook did not finish");
+        worker.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 }

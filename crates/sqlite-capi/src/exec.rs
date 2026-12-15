@@ -64,8 +64,9 @@ impl ExecHost for Exec<'_> {
     }
 
     fn step_exec(&mut self, statement: StatementId) -> DbResult<StepOutcome> {
-        self.statement.as_ref().expect("prepared exec handle")
-            .with_trace(|| self.db.lock().runtime.step_exec(statement))
+        let handle = self.statement.as_ref().expect("prepared exec handle");
+        debug_assert_eq!(statement, handle.id);
+        handle.step()
     }
 
     fn finish_exec(&mut self, statement: StatementId) -> DbResult<()> {

@@ -595,6 +595,10 @@ pub fn journal_mode(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<JournalMod
     with_shared(tree, guard, |shared| Ok(shared.pager.journal_mode()))
 }
 
+pub fn journal_size_limit(tree: &Btree, guard: &BtreeGuard<'_>, limit: Option<i64>) -> DbResult<i64> {
+    with_shared(tree, guard, |shared| Ok(shared.pager.journal_size_limit(limit)))
+}
+
 /// Check the pager before starting a journal-mode transition.
 pub fn can_change_journal_mode(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<bool> {
     with_shared(tree, guard, |shared| {

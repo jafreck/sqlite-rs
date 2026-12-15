@@ -393,6 +393,14 @@ impl VmHost for NativeVm<'_, '_> {
     fn sorter_host(&mut self) -> DbResult<&mut dyn SorterHost> {
         Ok(self)
     }
+    fn checkpoint_database(
+        &mut self,
+        db: Option<DbId>,
+        mode: CheckpointMode,
+    ) -> DbResult<CheckpointOutcome> {
+        self.with_released_btrees(|runtime| runtime.db.checkpoint(db, mode))
+    }
+
     fn vacuum_database(&mut self, db: DbId, destination: Option<&Mem<'static>>) -> DbResult<()> {
         self.with_released_btrees(|runtime| {
             crate::vacuum::sqlite3_run_vacuum(runtime, db, destination)

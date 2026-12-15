@@ -737,6 +737,7 @@ pub struct Connection {
     profile: Option<ProfileHook>,
     autovacuum_destructor: Option<FuncDestructor>,
     wal_auto_checkpoint: Option<i32>,
+    wal_hook_version: u64,
     state: OpenState,
     pub(crate) extension_libraries: ExtensionLibraries,
 }
@@ -841,6 +842,7 @@ impl Connection {
             profile: None,
             autovacuum_destructor: None,
             wal_auto_checkpoint: None,
+            wal_hook_version: 0,
             error: ConnectionError::default(),
             state: OpenState::Busy,
             extension_libraries: ExtensionLibraries::default(),
@@ -2123,10 +2125,17 @@ pub fn sqlite3_wal_autocheckpoint(db: &mut Connection, frames: i32) {
     let _admission = db.admission.as_ref().map(MutexHandle::lock);
     db.hooks.wal = None;
     db.wal_auto_checkpoint = (frames > 0).then_some(frames);
+    db.wal_hook_version = db.wal_hook_version.wrapping_add(1);
+}
+
+/// Changes whenever SQL or an API call replaces the WAL hook registration.
+pub fn wal_hook_version(db: &Connection) -> u64 {
+    db.wal_hook_version
 }
 
 pub fn sqlite3_wal_hook(db: &mut Connection, callback: Option<WalHook>) -> Option<WalRegistration> {
     let _admission = db.admission.as_ref().map(MutexHandle::lock);
+    db.wal_hook_version = db.wal_hook_version.wrapping_add(1);
     let threshold = db.wal_auto_checkpoint.take();
     mem::replace(&mut db.hooks.wal, callback)
         .map(WalRegistration::Hook)

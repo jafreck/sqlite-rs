@@ -22,7 +22,7 @@ use vm::vdbeint::ColumnNameSlot;
 
 pub(super) struct HandleStmt {
     db: Arc<Handle>,
-    id: StatementId,
+    pub(super) id: StatementId,
     sql: Option<Vec<u8>>,
     strings: Mutex<StatementStrings>,
 }
@@ -66,6 +66,33 @@ impl HandleStmt {
         }
         let _restore = Restore(TRACED.replace(self));
         run()
+    }
+
+    pub(super) fn step(&self) -> DbResult<StepOutcome> {
+        self.with_trace(|| {
+            let _admission = self.db.admit();
+            let result = self.db.lock().runtime.step_before_wal(self.id)?;
+            if let Some(outcome) = result {
+                return Ok(outcome);
+            }
+
+            let mut index = 0;
+            let mut failure = None;
+            loop {
+                let callback = self
+                    .db
+                    .lock()
+                    .runtime
+                    .next_step_wal_callback(&mut index, failure.is_none());
+                match callback {
+                    Ok(Some(callback)) => failure = callback().err().map(|error| error.code),
+                    Ok(None) => break,
+                    Err(error) => failure = failure.or(Some(error.code)),
+                }
+            }
+            self.db.lock().runtime.finish_step_wal(self.id, failure)?;
+            Ok(StepOutcome::Done)
+        })
     }
 
     /// A non-null pointer must be a live C statement allocated by prepare.
@@ -213,7 +240,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
     let Some(handle) = (unsafe { HandleStmt::get(stmt) }) else {
         return misuse("step requires a prepared statement");
     };
-    match handle.with_trace(|| handle.db.lock().runtime.step(handle.id)) {
+    match handle.step() {
         Ok(StepOutcome::Row) => SQLITE_ROW,
         Ok(StepOutcome::Done) => SQLITE_DONE,
         Err(error) => error.code.0,

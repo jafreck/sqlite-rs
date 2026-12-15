@@ -660,6 +660,38 @@ fn journal_mode_wal_changes_the_persisted_header_and_preserves_rows() {
 }
 
 #[test]
+fn wal_pragmas_configure_the_live_journal() {
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::env::temp_dir().join(format!("engine-wal-pragmas-{}.db", std::process::id()));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let opened = ConnectionRuntime::open(Some(path.as_os_str().as_bytes()));
+    assert_eq!(opened.code, ResultCode::OK);
+    let mut db = opened.connection.unwrap();
+    db.exec(
+        Some(
+            b"PRAGMA page_size=1024;
+              PRAGMA journal_size_limit=25000;
+              PRAGMA journal_mode=wal;
+              PRAGMA wal_autocheckpoint=50;
+              CREATE TABLE t(x, y UNIQUE);
+              INSERT INTO t VALUES(zeroblob(200000), 1);
+              DELETE FROM t;",
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::metadata(path.with_extension("db-wal")).unwrap().len(), 25000);
+    assert_eq!(db.close(), ResultCode::OK);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn pager_pragmas_use_live_database_paths_and_page_sizes() {
     use std::fs::{self, OpenOptions};
     use std::os::unix::ffi::OsStrExt;
