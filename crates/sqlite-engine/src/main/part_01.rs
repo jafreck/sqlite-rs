@@ -46,7 +46,8 @@ use core::sqliteint::{
     SQLITE_TRACE_NONLEGACY_MASK, SQLITE_TRACE_XPROFILE, SQLITE_UTF16NATIVE,
 };
 use core::sqlitelimit::{
-    HARD_LIMITS, SQLITE_DEFAULT_WAL_AUTOCHECKPOINT, SQLITE_MAX_FUNCTION_ARG, SQLITE_MIN_LENGTH,
+    HARD_LIMITS, SQLITE_DEFAULT_WAL_AUTOCHECKPOINT, SQLITE_LIMIT_WORKER_THREADS,
+    SQLITE_MAX_FUNCTION_ARG, SQLITE_MIN_LENGTH,
 };
 use core::utf::utf16_to_utf8;
 use core::util::{self, ConnectionError};
@@ -87,6 +88,10 @@ static TEMP_DIRECTORY: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 pub fn set_sqlite3_temp_directory(path: Option<PathBuf>) {
     let mut directory = TEMP_DIRECTORY.write().expect("temp directory lock");
+    publish_temp_directory(&mut directory, path);
+}
+
+fn publish_temp_directory(directory: &mut Option<PathBuf>, path: Option<PathBuf>) {
     os::os_unix::set_builtin_temp_directory(path.clone());
     *directory = path;
 }
@@ -733,6 +738,7 @@ pub struct Connection {
     next_page_size: i32,
     next_auto_vacuum: Option<u8>,
     default_locking_mode: LockingMode,
+    mmap_limit: i64,
     pub disabled_optimizations: u64,
     pub open_flags: u32,
     pub auto_commit: bool,
@@ -759,7 +765,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    fn new(open_flags: u32, serialized: bool) -> DbResult<Self> {
+    fn new(open_flags: u32, serialized: bool, mmap_limit: i64) -> DbResult<Self> {
         let allocation = global_heap().allocate_zeroed(mem::size_of::<Self>())?;
         let admission = if serialized {
             mutex::mutex_alloc(SQLITE_MUTEX_RECURSIVE).map_err(|_| {
@@ -805,7 +811,7 @@ impl Connection {
             flags.insert(ConnectionFlags::DQS_DDL);
         }
         let mut limits = HARD_LIMITS;
-        limits[11] = SQLITE_DEFAULT_WORKER_THREADS as i32;
+        limits[SQLITE_LIMIT_WORKER_THREADS] = SQLITE_DEFAULT_WORKER_THREADS as i32;
         let id = CONNECTION_IDS
             .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
             .map_err(|_| DbError::new(ResultCode::FULL, "connection ID space exhausted"))?;
@@ -839,6 +845,7 @@ impl Connection {
             next_page_size: 0,
             next_auto_vacuum: None,
             default_locking_mode: LockingMode::Normal,
+            mmap_limit,
             disabled_optimizations: 0,
             open_flags,
             auto_commit: true,
@@ -919,10 +926,6 @@ impl Connection {
                 .vfs
                 .clone()
                 .ok_or_else(|| misuse("connection has no VFS"))?;
-            let mmap = SQLITE3_CONFIG
-                .read()
-                .expect("SQLite configuration lock")
-                .mmap_size;
             self.trees[index] = Some(transaction::open_with_options(
                 &mut self.locks,
                 vfs,
@@ -934,7 +937,7 @@ impl Connection {
                     | OpenFlags::DELETE_ON_CLOSE
                     | OpenFlags::TEMP_DB,
                 sqlite3_temp_in_memory(self.temp_store),
-                mmap,
+                self.mmap_limit,
             )?);
             let temp = &mut self.databases[index];
             temp.btree = Some(BtreeId(temp.schema.0));
@@ -1184,7 +1187,7 @@ fn begin_open_database<H: ConnectionLifecycle>(
         )
     };
     flags &= !OPEN_SANITIZE;
-    let mut db = match Connection::new(flags, serialized) {
+    let mut db = match Connection::new(flags, serialized, mmap) {
         Ok(db) => db,
         Err(error) => return absent(error.code),
     };
@@ -1223,7 +1226,7 @@ fn begin_open_database<H: ConnectionLifecycle>(
                 0,
                 OpenFlags::from_bits(flags | OpenFlags::MAIN_DB.bits()),
                 sqlite3_temp_in_memory(db.temp_store),
-                mmap,
+                db.mmap_limit,
             )
             .map_err(|error| DbError::new(error.code, sqlite3_errstr(error.code)))?,
         );
@@ -2701,6 +2704,48 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         false
+    }
+
+    #[test]
+    fn live_pragma_temp_store_directory_publishes_only_valid_paths() {
+        if !isolated("live_pragma_temp_store_directory_publishes_only_valid_paths") {
+            return;
+        }
+        let mut db = ConnectionRuntime::open(Some(b":memory:")).connection.unwrap();
+        let mut peer = ConnectionRuntime::open(Some(b":memory:")).connection.unwrap();
+        let read = |db: &mut ConnectionRuntime| {
+            let mut rows = Vec::new();
+            db.exec(Some(b"PRAGMA temp_store_directory"), Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }))
+            .unwrap();
+            rows
+        };
+        assert!(read(&mut db).is_empty());
+        db.exec(Some(b"PRAGMA temp_store_directory=''"), None).unwrap();
+        db.exec(Some(b"PRAGMA temp_store=FILE; CREATE TEMP TABLE t(x); BEGIN"), None).unwrap();
+
+        let dir = std::env::temp_dir();
+        let missing = dir.join(format!("missing-sqlite-dir-{}", std::process::id()));
+        let set = |path: &std::path::Path| {
+            format!("PRAGMA temp_store_directory='{}'", path.to_string_lossy().replace('\'', "''"))
+        };
+        let error = db.exec(Some(set(&missing).as_bytes()), None).unwrap_err();
+        assert_eq!(error.message_bytes(), b"not a writable directory");
+        assert!(read(&mut peer).is_empty());
+
+        let error = db.exec(Some(set(&dir).as_bytes()), None).unwrap_err();
+        assert_eq!(error.message_bytes(), b"temporary storage cannot be changed from within a transaction");
+        assert_eq!(read(&mut peer), [dir.as_os_str().as_encoded_bytes()]);
+        assert_eq!(sqlite3_temp_directory().as_deref(), Some(dir.as_path()));
+
+        db.exec(Some(b"COMMIT; PRAGMA temp_store_directory=''"), None).unwrap();
+        assert!(read(&mut peer).is_empty());
+        assert_eq!(
+            db.exec(Some(b"SELECT * FROM temp.t"), None).unwrap_err().message_bytes(),
+            b"no such table: temp.t"
+        );
     }
 
     struct InitCache<F>(F);

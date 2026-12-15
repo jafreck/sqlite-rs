@@ -2085,6 +2085,199 @@ fn wal_pragmas_configure_the_live_journal() {
 }
 
 #[test]
+fn live_pragma_busy_timeout_and_threads_share_connection_api_state() {
+    use super::super::{sqlite3_busy_handler, sqlite3_busy_timeout, sqlite3_limit};
+    use core::sqlitelimit::{HARD_LIMITS, SQLITE_LIMIT_WORKER_THREADS};
+
+    let mut db = memory();
+    sqlite3_busy_timeout(db.connection_mut(), 250);
+    assert_eq!(
+        live_pragma_rows(&mut db, b"PRAGMA busy_timeout; PRAGMA busy_timeout=1000"),
+        [[b"250".as_slice()], [b"1000"]]
+    );
+    assert_eq!(db.connection().busy_timeout, 1000);
+    sqlite3_busy_handler(db.connection_mut(), Some(Box::new(|_| true)));
+    assert_eq!(live_pragma_rows(&mut db, b"PRAGMA busy_timeout"), [[b"0"]]);
+    assert!(db.connection_mut().busy.invoke());
+    assert_eq!(live_pragma_rows(&mut db, b"PRAGMA busy_timeout=-1"), [[b"0"]]);
+    assert!(!db.connection_mut().busy.invoke());
+
+    assert_eq!(
+        live_pragma_rows(&mut db, b"PRAGMA threads=2; PRAGMA threads"),
+        [[b"2"]; 2]
+    );
+    let limit = HARD_LIMITS[SQLITE_LIMIT_WORKER_THREADS];
+    assert_eq!(
+        live_pragma_rows(&mut db, b"PRAGMA threads=2147483647"),
+        [[limit.to_string().into_bytes()]]
+    );
+    assert_eq!(
+        sqlite3_limit(db.connection_mut(), SQLITE_LIMIT_WORKER_THREADS as i32, -1),
+        limit
+    );
+}
+
+fn live_pragma_rows(db: &mut ConnectionRuntime, sql: &[u8]) -> Vec<Vec<Vec<u8>>> {
+    let mut rows = Vec::new();
+    db.exec(Some(sql), Some(&mut |_, _, row| {
+        rows.push(row.unwrap().iter().map(|value| value.clone().unwrap()).collect());
+        false
+    }))
+    .unwrap();
+    rows
+}
+
+#[test]
+fn live_pragma_mmap_size_updates_pagers_and_future_attachments() {
+    let main = RuntimeTestFile::new("pragma-mmap-main");
+    let aux = RuntimeTestFile::new("pragma-mmap-aux");
+    let mut db = main.open(6);
+    let default = core::global::SQLITE3_CONFIG.read().unwrap().mmap_size.to_string();
+    assert_eq!(live_pragma_rows(&mut db, b"PRAGMA mmap_size"), [[default.as_bytes()]]);
+    assert_eq!(
+        live_pragma_rows(&mut db, b"PRAGMA mmap_size=65536; PRAGMA main.mmap_size=0"),
+        [[b"65536".as_slice()], [b"0"]]
+    );
+    let attach = format!(
+        "ATTACH '{}' AS aux",
+        aux.0.to_string_lossy().replace('\'', "''")
+    );
+    db.exec(Some(attach.as_bytes()), None).unwrap();
+    assert_eq!(live_pragma_rows(&mut db, b"PRAGMA aux.mmap_size"), [[b"65536"]]);
+    assert_eq!(
+        live_pragma_rows(&mut db, b"PRAGMA mmap_size=-1; PRAGMA aux.mmap_size"),
+        [[default.as_bytes()]; 2]
+    );
+    assert!(live_pragma_rows(&mut memory(), b"PRAGMA mmap_size=0").is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_pragma_lock_proxy_file_controls_the_selected_file() {
+    let main = RuntimeTestFile::new("pragma-proxy-main");
+    let aux = RuntimeTestFile::new("pragma-proxy-aux");
+    let mut db = main.open(6);
+    let proxy = aux.0.with_extension("lock");
+    let attach = format!(
+        "ATTACH '{}' AS aux",
+        aux.0.to_string_lossy().replace('\'', "''")
+    );
+    db.exec(Some(attach.as_bytes()), None).unwrap();
+    assert!(live_pragma_rows(
+        &mut db,
+        b"PRAGMA aux.lock_proxy_file; PRAGMA aux.lock_proxy_file=''"
+    )
+    .is_empty());
+    let set = format!(
+        "PRAGMA aux.lock_proxy_file='{}'",
+        proxy.to_string_lossy().replace('\'', "''")
+    );
+    assert!(live_pragma_rows(&mut db, set.as_bytes()).is_empty());
+    assert_eq!(
+        live_pragma_rows(&mut db, b"PRAGMA main.lock_proxy_file; PRAGMA aux.lock_proxy_file"),
+        [[proxy.as_os_str().as_encoded_bytes()]]
+    );
+    let err = db.exec(Some(b"PRAGMA aux.lock_proxy_file=''"), None).unwrap_err();
+    assert_eq!(err, DbError::new(ResultCode::ERROR, "failed to set lock proxy file"));
+    assert_eq!(db.close(), ResultCode::OK);
+    let absolute_aux = std::fs::canonicalize(&aux.0).unwrap();
+    std::fs::remove_file(vfs::os::os_unix::proxy_conch_path(&absolute_aux).unwrap()).unwrap();
+    if proxy.exists() {
+        std::fs::remove_file(proxy).unwrap();
+    }
+}
+
+#[test]
+fn live_pragma_case_sensitive_like_replaces_both_overloads_during_prepare() {
+    use super::super::{sqlite3_create_function, FunctionCallbacks};
+
+    let mut db = memory();
+    assert_eq!(
+        sqlite3_create_function(
+            db.connection_mut(),
+            b"glob",
+            2,
+            Encoding::Utf8 as u32,
+            FunctionCallbacks::Scalar(Arc::new(|context, _| {
+                context.set_result(Value::Integer(99));
+            })),
+        ),
+        ResultCode::OK
+    );
+    let query = b"SELECT 'A' LIKE 'a', 'A%' LIKE 'a!%' ESCAPE '!', 'A' GLOB 'a'";
+    let prepared = db.prepare_v2(Some(query), -1).unwrap().statement.unwrap();
+    let setting = db.prepare_v2(Some(b"PRAGMA case_sensitive_like=ON"), -1).unwrap();
+    assert_eq!(db.step(prepared).unwrap(), StepOutcome::Row);
+    db.with_statement(prepared, |stmt, host| {
+        assert_eq!(stmt.column_int64(host, 0)?, 0);
+        assert_eq!(stmt.column_int64(host, 1)?, 0);
+        assert_eq!(stmt.column_int64(host, 2)?, 99);
+        Ok(())
+    })
+    .unwrap();
+    db.finalize(prepared).unwrap();
+    db.finalize(setting.statement.unwrap()).unwrap();
+    assert_eq!(
+        live_pragma_rows(&mut db, &[b"PRAGMA case_sensitive_like=OFF; ".as_slice(), query].concat()),
+        [[b"1".as_slice(), b"1", b"99"]]
+    );
+}
+
+#[test]
+fn live_pragma_shrink_memory_releases_lru_pages_during_prepare() {
+    let file = RuntimeTestFile::new("pragma-shrink");
+    let mut db = file.open(6);
+    db.exec(
+        Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(zeroblob(120000)); SELECT length(x) FROM t"),
+        None,
+    )
+    .unwrap();
+    let cache_bytes = |db: &ConnectionRuntime| {
+        let tree = db.tree(DbId::MAIN).unwrap();
+        let guard = tree.enter(&db.db.locks).unwrap();
+        storage::btree::mutation::pager_diagnostics(tree, &guard).unwrap().memory_used
+    };
+    let before = cache_bytes(&db);
+    let prepared = db.prepare_v2(Some(b"PRAGMA shrink_memory"), -1).unwrap().statement.unwrap();
+    assert!(cache_bytes(&db) < before);
+    assert_eq!(db.step(prepared).unwrap(), StepOutcome::Done);
+    db.finalize(prepared).unwrap();
+}
+
+#[test]
+fn live_pragma_collation_list_enumerates_families_in_hash_order() {
+    use super::super::sqlite3_create_collation;
+
+    let mut db = memory();
+    for (name, encoding) in [
+        (b"Custom".as_slice(), 1),
+        (b"custom", 2),
+        (b"unresolved", 1),
+        (b"gamma", 1),
+    ] {
+        let comparator: Option<Box<core::sqliteint::CollationComparator>> = if name == b"unresolved" {
+            None
+        } else {
+            Some(Box::new(<[u8]>::cmp))
+        };
+        assert_eq!(
+            sqlite3_create_collation(db.connection_mut(), name, encoding, comparator),
+            ResultCode::OK
+        );
+    }
+    let expected = [
+        [b"0".as_slice(), b"unresolved"],
+        [b"1", b"BINARY"],
+        [b"2", b"gamma"],
+        [b"3", b"NOCASE"],
+        [b"4", b"RTRIM"],
+        [b"5", b"Custom"],
+    ];
+    assert_eq!(live_pragma_rows(&mut db, b"PRAGMA collation_list"), expected);
+    assert_eq!(live_pragma_rows(&mut db, b"SELECT seq, name FROM pragma_collation_list"), expected);
+}
+
+#[test]
 fn pager_pragmas_use_live_database_paths_and_page_sizes() {
     use std::fs::{self, OpenOptions};
     use std::os::unix::ffi::OsStrExt;

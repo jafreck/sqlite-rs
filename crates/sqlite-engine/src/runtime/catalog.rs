@@ -1,3 +1,7 @@
+use super::super::{
+    builtins, publish_temp_directory, sqlite3_busy_timeout, sqlite3_db_release_memory,
+    sqlite3_limit, sqlite3_temp_in_memory, TEMP_DIRECTORY,
+};
 use super::{copy_bytes, unsupported, ConnectionRuntime};
 use crate::attach::{self, AttachmentHost, AttachmentOptions, AttachmentSlots};
 use crate::callback::{close_btree_with_schema, sqlite3_schema_clear, CollationContext, SchemaCleanup};
@@ -14,22 +18,29 @@ use compiler::build::{
     SchemaLoadRow,
 };
 use compiler::expr::ast_affinity;
+use compiler::pragma::descriptors::invalidate_temp_storage;
 use compiler::whereint::{ComparisonCollation, VtabPlanAttempt};
 use compiler::{CatalogSchema, CompileHost, SchemaObject};
+use core::global::SQLITE3_CONFIG;
 use core::malloc::ConnectionMemory;
 use core::printf::ErrorOffset;
 use core::sqliteint::*;
+use core::sqlitelimit::SQLITE_LIMIT_WORKER_THREADS;
 use core::util;
 use core::vdbemem::{FunctionHost, Mem};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::num::NonZeroU32;
 use std::ops::{ControlFlow, Range};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use storage::btmutex::{BtreeGuard, BtreeLocks};
 use storage::btree::{mutation, transaction, Btree, TransactionRequest, TransactionState};
 use storage::pager::{ClosePolicy, LockingMode};
+use vfs::os::{os_access, Access, FileControl};
 use vm::vdbeaux::part_02::StatementExpiration;
 
 #[derive(Default)]
@@ -1123,11 +1134,82 @@ impl CompileHost for ConnectionRuntime {
         transaction::journal_size_limit(tree, &guard, limit)
     }
 
+    fn set_mmap_limit(&mut self, db: Option<DbId>, bytes: i64) -> DbResult<()> {
+        let bytes = if bytes < 0 {
+            SQLITE3_CONFIG
+                .read()
+                .expect("SQLite configuration lock")
+                .mmap_size
+        } else {
+            bytes
+        };
+        if db.is_none() {
+            self.db.mmap_limit = bytes;
+        }
+        let admission = self.db.locks.admission_handle();
+        let guard = admission.enter_all()?;
+        for (index, tree) in self.db.trees.iter().enumerate().rev() {
+            if let Some(tree) = tree
+                .as_ref()
+                .filter(|_| db.is_none_or(|db| db.index() == index))
+            {
+                transaction::set_mmap_limit(tree, &guard, bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn database_mmap_limit(&mut self, db: DbId) -> DbResult<i64> {
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        let mut bytes = -1;
+        tree.file_control(&guard, FileControl::MmapSize(&mut bytes))?;
+        Ok(bytes)
+    }
+
+    fn lock_proxy_file(&mut self, db: DbId) -> DbResult<(ResultCode, Option<Box<[u8]>>)> {
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        let mut path = None;
+        let status = tree
+            .file_control(&guard, FileControl::GetLockProxyFile(&mut path))
+            .map_or_else(|error| error.code, |()| ResultCode::OK);
+        let path = path
+            .map(|path| copy_bytes(path.as_os_str().as_bytes()).map(Vec::into_boxed_slice))
+            .transpose()?;
+        Ok((status, path))
+    }
+
+    fn set_lock_proxy_file(&mut self, db: DbId, path: Option<&[u8]>) -> DbResult<ResultCode> {
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        let path = path.map(|path| Path::new(OsStr::from_bytes(path)));
+        Ok(tree
+            .file_control(&guard, FileControl::SetLockProxyFile(path))
+            .map_or_else(|error| error.code, |()| ResultCode::OK))
+    }
+
+    fn busy_timeout(&mut self, milliseconds: Option<i32>) -> DbResult<i32> {
+        if let Some(milliseconds) = milliseconds {
+            sqlite3_busy_timeout(&mut self.db, milliseconds);
+        }
+        Ok(self.db.busy_timeout)
+    }
+
     fn wal_autocheckpoint(&mut self, frames: Option<i32>) -> DbResult<i32> {
         if let Some(frames) = frames {
             crate::main::part_01::sqlite3_wal_autocheckpoint(&mut self.db, frames);
         }
         Ok(self.db.wal_auto_checkpoint.unwrap_or(0))
+    }
+
+    fn set_worker_thread_limit(&mut self, limit: i32) -> DbResult<()> {
+        sqlite3_limit(&mut self.db, SQLITE_LIMIT_WORKER_THREADS as i32, limit);
+        Ok(())
+    }
+
+    fn release_connection_memory(&mut self) -> DbResult<()> {
+        sqlite3_db_release_memory(&self.db)
     }
 
     fn database_auto_vacuum(&self, db: DbId) -> DbResult<u8> {
@@ -1179,6 +1261,40 @@ impl CompileHost for ConnectionRuntime {
 
     fn temp_store(&self) -> u8 {
         self.db.temp_store
+    }
+
+    fn temp_store_directory(&self) -> DbResult<Option<Box<[u8]>>> {
+        TEMP_DIRECTORY
+            .read()
+            .expect("temp directory lock")
+            .as_ref()
+            .map(|path| copy_bytes(path.as_os_str().as_bytes()).map(Vec::into_boxed_slice))
+            .transpose()
+    }
+
+    fn set_temp_store_directory(&mut self, path: Option<&[u8]>) -> DbResult<()> {
+        let mut directory = TEMP_DIRECTORY.write().expect("temp directory lock");
+        let path = path
+            .map(|bytes| {
+                let path = Path::new(OsStr::from_bytes(bytes));
+                let vfs = self
+                    .db
+                    .vfs
+                    .as_deref()
+                    .ok_or_else(|| unsupported("connection has no VFS"))?;
+                if !matches!(os_access(vfs, path, Access::ReadWrite), Ok(true)) {
+                    return Err(DbError::new(ResultCode::ERROR, "not a writable directory"));
+                }
+                Ok(OsString::from_vec(copy_bytes(bytes)?).into())
+            })
+            .transpose()?;
+        let result = if sqlite3_temp_in_memory(self.db.temp_store) {
+            Ok(())
+        } else {
+            invalidate_temp_storage(self)
+        };
+        publish_temp_directory(&mut directory, path);
+        result
     }
 
     fn temp_transaction(&self) -> DbResult<TransactionState> {
@@ -1239,6 +1355,22 @@ impl CompileHost for ConnectionRuntime {
         self.db.deferred_constraints = 0;
         self.db.deferred_immediate_constraints = 0;
         Ok(())
+    }
+
+    fn register_like_functions(&mut self, case_sensitive: bool) -> DbResult<()> {
+        let registrations = self.db.function_registrations();
+        functions::func::sqlite3_register_like_functions(
+            registrations.functions,
+            builtins(),
+            case_sensitive,
+            registrations.active,
+            registrations.prefer_builtin,
+            || StatementExpiration::expire_all(registrations.statements.iter_mut(), false),
+        )
+    }
+
+    fn visit_pragma_collations(&self, visit: &mut dyn FnMut(&[u8]) -> DbResult<()>) -> DbResult<()> {
+        self.db.collations.family_names().try_for_each(visit)
     }
 
     fn visit_pragma_functions(
@@ -1587,11 +1719,8 @@ impl AttachmentHost for LiveAttachment<'_> {
             } else {
                 ClosePolicy::Checkpoint
             },
-            temp_in_memory: super::super::sqlite3_temp_in_memory(db.temp_store),
-            mmap_limit: core::global::SQLITE3_CONFIG
-                .read()
-                .expect("SQLite configuration lock")
-                .mmap_size,
+            temp_in_memory: sqlite3_temp_in_memory(db.temp_store),
+            mmap_limit: db.mmap_limit,
         }
     }
 

@@ -174,9 +174,13 @@ impl<T> Hash<T> {
         elem.data
     }
 
-    pub fn find(&self, key: &[u8]) -> Option<&T> {
+    pub(crate) fn find_entry(&self, key: &[u8]) -> Option<&HashElem<T>> {
         self.find_element_with_hash(key, str_hash(key))
-            .map(|id| &self.element(id).data)
+            .map(|id| self.element(id))
+    }
+
+    pub fn find(&self, key: &[u8]) -> Option<&T> {
+        self.find_entry(key).map(HashElem::data)
     }
 
     pub fn find_mut(&mut self, key: &[u8]) -> Option<&mut T> {

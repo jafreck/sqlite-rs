@@ -11,7 +11,7 @@ use core::sqliteint::{
     PrepareFlags, Register, ResultCode, SchemaRoot, SortFlags, TableFlags, TableId, TableKind,
     Token, Value, SQLITE_MAX_DB, SQLITE_UTF16NATIVE,
 };
-use core::sqlitelimit::SQLITE_DEFAULT_CACHE_SIZE;
+use core::sqlitelimit::{SQLITE_DEFAULT_CACHE_SIZE, SQLITE_LIMIT_WORKER_THREADS};
 use core::util::{atoi, dec_or_hex_to_i64, get_int32};
 use core::vdbemem::{value_from_expr, ValueSettings};
 use storage::btree::{
@@ -57,7 +57,6 @@ use crate::update::sqlite3_column_default;
 type Context<'a, 'b, 'c> = CompileContext<'a, 'b, 'c>;
 const SQLITE_PRAGMA: i32 = 19;
 const SQLITE_INTEGRITY_CHECK_ERROR_MAX: i32 = 100;
-const SQLITE_LIMIT_WORKER_THREADS: usize = 11;
 const ZERO: Operand = Int(0);
 
 struct EncName {

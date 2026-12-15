@@ -3,6 +3,7 @@
 pub use crate::sqliteint::SQLITE_MAX_FUNCTION_ARG;
 use crate::sqliteint::{SQLITE_MAX_WORKER_THREADS, SQLITE_N_LIMIT};
 
+pub const SQLITE_LIMIT_WORKER_THREADS: usize = 11;
 pub const SQLITE_MAX_LENGTH: i32 = 1_000_000_000;
 pub const SQLITE_MIN_LENGTH: i32 = 30;
 pub const SQLITE_MAX_ALLOCATION_SIZE: usize = 0x7fff_feff;

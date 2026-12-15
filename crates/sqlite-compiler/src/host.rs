@@ -647,9 +647,9 @@ pub trait CompileHost {
     fn reset_deferred_foreign_key_counts(&mut self) -> DbResult<()> {
         missing_pragma_service("compile host does not support clearing deferred foreign-key counts")
     }
-    /// Replace the connection-local LIKE and GLOB definitions as a PRAGMA effect.
+    /// Replace both connection-local LIKE overloads as a PRAGMA effect.
     fn register_like_functions(&mut self, _case_sensitive: bool) -> DbResult<()> {
-        missing_pragma_service("compile host does not support replacing LIKE and GLOB")
+        missing_pragma_service("compile host does not support replacing LIKE")
     }
     fn release_connection_memory(&mut self) -> DbResult<()> {
         missing_pragma_service("compile host does not support releasing connection memory")

@@ -1912,52 +1912,48 @@ impl CollationSlot {
     }
 }
 
-struct CollationFamily {
-    name: Box<[u8]>,
-    slots: [CollationSlot; 3],
-}
-
 #[derive(Default)]
 pub struct CollationRegistry {
-    families: Vec<CollationFamily>,
+    families: Hash<[CollationSlot; 3]>,
 }
 
 impl CollationRegistry {
-    fn family(&self, name: &[u8]) -> Option<usize> {
-        self.families
-            .iter()
-            .position(|family| family.name.eq_ignore_ascii_case(name))
+    /// Visit each name once in hash traversal order, including unresolved families.
+    pub fn family_names(&self) -> impl Iterator<Item = &[u8]> {
+        self.families.iter().map(|family| family.key.as_ref())
     }
 
     fn slot(encoding: Encoding) -> usize {
         encoding as usize - 1
     }
 
-    fn resolved(&self, family: usize, encoding: Encoding) -> Option<ResolvedCollation<'_>> {
-        let family = &self.families[family];
-        let slots = &family.slots;
+    fn resolved_slot(
+        slots: &[CollationSlot; 3],
+        encoding: Encoding,
+    ) -> Option<ResolvedCollation<'_>> {
         let slot = &slots[Self::slot(encoding)];
         let slot = slot.alias.map_or(slot, |target| &slots[Self::slot(target)]);
+        slot.sequence.as_ref()?.resolved()
+    }
+
+    fn resolved(&self, name: &[u8], encoding: Encoding) -> Option<ResolvedCollation<'_>> {
+        let family = self.families.find_entry(name)?;
         Some(ResolvedCollation {
-            name: &family.name,
-            ..slot.sequence.as_ref()?.resolved()?
+            name: &family.key,
+            ..Self::resolved_slot(family.data(), encoding)?
         })
     }
 
-    fn ensure_family(&mut self, name: &[u8]) -> DbResult<usize> {
-        if let Some(index) = self.family(name) {
-            return Ok(index);
+    fn ensure_family(&mut self, name: &[u8]) -> DbResult<()> {
+        if self.families.find(name).is_none() {
+            let mut stored_name = Vec::new();
+            stored_name.try_reserve_exact(name.len())?;
+            stored_name.extend_from_slice(name);
+            self.families
+                .insert(stored_name.into_boxed_slice(), Some(Default::default()))
+                .map_err(|(error, _)| error)?;
         }
-        self.families.try_reserve(1)?;
-        let mut stored_name = Vec::new();
-        stored_name.try_reserve_exact(name.len())?;
-        stored_name.extend_from_slice(name);
-        let index = self.families.len();
-        self.families.push(CollationFamily {
-            name: stored_name.into_boxed_slice(),
-            slots: std::array::from_fn(|_| CollationSlot::default()),
-        });
-        Ok(index)
+        Ok(())
     }
 
     pub fn find_coll_seq(
@@ -1966,17 +1962,19 @@ impl CollationRegistry {
         name: &[u8],
         mode: CollationLookupMode,
     ) -> DbResult<CollationLookup<'_>> {
-        let index = match mode {
-            CollationLookupMode::Existing => match self.family(name) {
-                Some(index) => index,
-                None => return Ok(CollationLookup::Absent),
-            },
-            CollationLookupMode::Create => self.ensure_family(name)?,
+        if mode == CollationLookupMode::Create {
+            self.ensure_family(name)?;
+        }
+        let Some(family) = self.families.find_entry(name) else {
+            return Ok(CollationLookup::Absent);
         };
-        Ok(match self.resolved(index, encoding) {
-            Some(sequence) => CollationLookup::Callable(sequence),
+        Ok(match Self::resolved_slot(family.data(), encoding) {
+            Some(sequence) => CollationLookup::Callable(ResolvedCollation {
+                name: &family.key,
+                ..sequence
+            }),
             None => CollationLookup::Unresolved {
-                name: &self.families[index].name,
+                name: &family.key,
                 encoding,
             },
         })
@@ -2004,10 +2002,13 @@ impl CollationRegistry {
     fn register_with(
         &mut self,
         mut sequence: CollSeq,
-        ensure_family: impl FnOnce(&mut Self, &[u8]) -> DbResult<usize>,
+        ensure_family: impl FnOnce(&mut Self, &[u8]) -> DbResult<()>,
     ) -> DbResult<()> {
-        let index = ensure_family(self, &sequence.name)?;
-        let slots = &mut self.families[index].slots;
+        ensure_family(self, &sequence.name)?;
+        let slots = self
+            .families
+            .find_mut(&sequence.name)
+            .expect("registered collation family");
         for slot in &mut *slots {
             if slot.alias == Some(sequence.encoding) {
                 slot.alias = None;
@@ -2034,27 +2035,25 @@ impl CollationRegistry {
         encoding: Encoding,
         needed: impl FnOnce(&mut Self, Encoding, &[u8]) -> DbResult<()>,
     ) -> DbResult<ResolvedCollation<'_>> {
-        if let Some(index) = self.family(name) {
-            if self.resolved(index, encoding).is_some() {
-                return Ok(self.resolved(index, encoding).expect("defined comparator"));
-            }
+        if self.resolved(name, encoding).is_some() {
+            return Ok(self.resolved(name, encoding).expect("defined comparator"));
         }
         needed(self, encoding, name)?;
         let missing = || Self::missing_collation(name);
-        let index = self.family(name).ok_or_else(missing)?;
-        if self.resolved(index, encoding).is_none() {
+        let slots = self.families.find_mut(name).ok_or_else(missing)?;
+        if Self::resolved_slot(slots, encoding).is_none() {
             let alternate = [Encoding::Utf16Be, Encoding::Utf16Le, Encoding::Utf8]
                 .into_iter()
-                .find_map(|candidate| self.resolved(index, candidate).map(|seq| seq.encoding))
+                .find_map(|candidate| Self::resolved_slot(slots, candidate).map(|seq| seq.encoding))
                 .ok_or_else(missing)?;
-            let slot = &mut self.families[index].slots[Self::slot(encoding)];
+            let slot = &mut slots[Self::slot(encoding)];
             slot.disarm_unresolved_destructor();
             *slot = CollationSlot {
                 alias: Some(alternate),
                 ..CollationSlot::default()
             };
         }
-        self.resolved(index, encoding).ok_or_else(missing)
+        self.resolved(name, encoding).ok_or_else(missing)
     }
 
     fn missing_collation(name: &[u8]) -> DbError {
@@ -7216,7 +7215,7 @@ mod tests {
         };
         let mut registry = CollationRegistry::default();
         let error = registry.register_with(registration("rejected"), |registry, name| {
-            registry.families.try_reserve(usize::MAX)?;
+            registry.families.slots.try_reserve(usize::MAX)?;
             registry.ensure_family(name)
         });
         assert_eq!(error.unwrap_err().code, ResultCode::NOMEM);

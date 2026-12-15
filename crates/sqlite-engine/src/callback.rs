@@ -130,6 +130,10 @@ impl ConnectionCollations {
         &self.comparators
     }
 
+    pub(crate) fn family_names(&self) -> impl Iterator<Item = &[u8]> {
+        self.registry.family_names()
+    }
+
     pub const fn encoding(&self) -> Encoding {
         self.encoding
     }
