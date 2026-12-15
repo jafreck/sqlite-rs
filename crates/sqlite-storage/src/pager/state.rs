@@ -26,8 +26,6 @@ pub(super) const MAX_SECTOR_SIZE: u32 = 65_536;
 pub(super) const SPILL_OFF: u8 = 0x01;
 pub(super) const SPILL_ROLLBACK: u8 = 0x02;
 pub const SPILL_NO_SYNC: u8 = 0x04;
-// The active profile enables neither atomic-write optimization.
-pub const DIRECT_MODE: bool = false;
 pub(super) const ROLLBACK_JOURNAL_BUFFER: i32 = 0;
 
 pub(super) const IOCAP_SAFE_APPEND: u32 = 0x0200;

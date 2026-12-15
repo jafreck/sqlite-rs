@@ -1,4 +1,16 @@
 //! Database format, B-tree, pager, WAL and backup
+//!
+//! Connections use B-tree handles rather than acquiring storage page pins
+//! or driving pager write and commit ordering directly.
+//! ```compile_fail,E0603
+//! use storage::pager::DbPage;
+//! ```
+//! ```compile_fail,E0603
+//! use storage::pcache::PCache;
+//! ```
+//! ```compile_fail,E0603
+//! use storage::pager::journal::JournalPager;
+//! ```
 
 #![forbid(unsafe_code)]
 

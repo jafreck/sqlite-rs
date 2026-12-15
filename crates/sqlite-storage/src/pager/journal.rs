@@ -1,7 +1,7 @@
 //! Rollback-journal playback, pager configuration, and dirty-page I/O.
 
 use super::access::{PagerAccess, PagerAccessOps, PagerState};
-use super::commit::{JournalHandle, PagerCommitOps};
+use super::commit::PagerCommitOps;
 use super::state::{
     header_offset, main_journal, path, read_super_journal, record_size, super_journal_name,
     IOCAP_SAFE_APPEND, MAGIC, MAX_SECTOR_SIZE, SPILL_OFF, SPILL_ROLLBACK,
@@ -22,7 +22,6 @@ use core::sqliteint::{
     FileName, InterruptFlag, ResultCode, SavepointOp,
 };
 use core::sqlitelimit::SQLITE_MAX_PAGE_SIZE;
-use core::status::PagerEvent;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use vfs::os::{
@@ -42,14 +41,10 @@ pub struct JournalPager {
     journal: JournalOps,
 }
 
+#[cfg(test)]
 impl JournalPager {
-    pub fn reserved_bytes(&self) -> u8 {
+    fn reserved_bytes(&self) -> u8 {
         self.journal.reserve
-    }
-
-    /// Resolve the database file associated with this pager's companion filename.
-    pub fn database_file_object(&self, companion: &FileName) -> Option<&Mutex<OsFile>> {
-        self.access.database_file_object(companion)
     }
 }
 
@@ -1029,6 +1024,7 @@ impl Pager for JournalPager {
         self.access.lookup(pgno)
     }
 
+    #[cfg(test)]
     fn reference(&mut self, page: &DbPage) -> DbPage {
         page.clone()
     }
@@ -1202,10 +1198,7 @@ impl Pager for JournalPager {
         self.access.file()
     }
 
-    fn journal_file(&mut self) -> JournalHandle<'_> {
-        self.access.journal_file()
-    }
-
+    #[cfg(test)]
     fn journal_name(&self) -> Option<&FileName> {
         self.access.journal_name()
     }
@@ -1218,24 +1211,12 @@ impl Pager for JournalPager {
         self.access.is_memdb()
     }
 
-    fn cache_stat(&mut self, event: PagerEvent, reset: bool, total: &mut u64) {
-        self.access.cache_stat(event, reset, total);
-    }
-
     fn clear_cache(&mut self) -> DbResult<()> {
         self.access.clear_cache()
     }
 
-    fn sector_size(file: Option<&OsFile>) -> u32 {
-        sector_size(file)
-    }
-
     fn truncate_image(&mut self, pages: Pgno) {
         self.access.size = pages;
-    }
-
-    fn rekey(&mut self, page: &DbPage, number: Pgno, flags: u16) -> DbResult<()> {
-        self.access.rekey(page, number, flags)
     }
 
     fn lock_page(&self) -> Pgno {

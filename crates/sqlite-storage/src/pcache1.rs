@@ -1,4 +1,4 @@
-//! Default page-cache backend: per-cache LRU, recycling, and page buffers.
+//! Default page-cache backend: LRU groups, recycling, and page buffers.
 
 #![forbid(unsafe_code)]
 
@@ -39,31 +39,27 @@ fn benign<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-enum PoolBytes {
-    Configured(Vec<u8>),
-    Bulk(Allocation),
+struct ConfiguredSlot {
+    index: usize,
+    bytes: Vec<u8>,
 }
 
-impl AsMut<[u8]> for PoolBytes {
-    fn as_mut(&mut self) -> &mut [u8] {
-        match self {
-            Self::Configured(bytes) => bytes,
-            Self::Bulk(bytes) => bytes.as_mut(),
-        }
-    }
-}
-
-struct Slots {
-    bytes: PoolBytes,
-    free: Vec<usize>,
+enum FreeSlots {
+    Configured {
+        original: Vec<u8>,
+        free: Vec<ConfiguredSlot>,
+    },
+    Bulk {
+        bytes: Allocation,
+        free: Vec<usize>,
+    },
 }
 
 struct SlotPool {
     size: usize,
     reserve: usize,
-    configured: bool,
     status: Option<MutexHandle>,
-    slots: Mutex<Slots>,
+    slots: Mutex<FreeSlots>,
 }
 
 impl SlotPool {
@@ -74,14 +70,16 @@ impl SlotPool {
         Ok(free)
     }
 
-    fn new(bytes: PoolBytes, size: usize, free: Vec<usize>, configured: bool) -> Self {
-        let count = free.len();
+    fn new(slots: FreeSlots, size: usize) -> Self {
+        let count = match &slots {
+            FreeSlots::Configured { free, .. } => free.len(),
+            FreeSlots::Bulk { free, .. } => free.len(),
+        };
         Self {
             size,
             reserve: if count > 90 { 10 } else { count / 10 + 1 },
-            configured,
             status: None,
-            slots: Mutex::new(Slots { bytes, free }),
+            slots: Mutex::new(slots),
         }
     }
 
@@ -90,13 +88,14 @@ impl SlotPool {
             return None;
         }
         let _status = self.status.as_ref().map(MutexHandle::lock);
-        let index = self
-            .slots
-            .lock()
-            .expect("page buffer pool lock")
-            .free
-            .pop()?;
-        if self.configured {
+        let (index, lease) = match &mut *self.slots.lock().expect("page buffer pool lock") {
+            FreeSlots::Configured { free, .. } => {
+                let slot = free.pop()?;
+                (slot.index, Some(slot.bytes))
+            }
+            FreeSlots::Bulk { free, .. } => (free.pop()?, None),
+        };
+        if lease.is_some() {
             global_status().highwater(SQLITE_STATUS_PAGECACHE_SIZE, len as i64);
             global_status().up(SQLITE_STATUS_PAGECACHE_USED, 1);
         }
@@ -105,13 +104,19 @@ impl SlotPool {
             storage: BufferStorage::Slot {
                 pool: Arc::clone(self),
                 index,
+                lease,
             },
             generation: None,
         })
     }
 
     fn under_pressure(&self) -> bool {
-        self.slots.lock().expect("page buffer pool lock").free.len() < self.reserve
+        let slots = self.slots.lock().expect("page buffer pool lock");
+        let available = match &*slots {
+            FreeSlots::Configured { free, .. } => free.len(),
+            FreeSlots::Bulk { free, .. } => free.len(),
+        };
+        available < self.reserve
     }
 }
 
@@ -123,6 +128,7 @@ enum BufferStorage {
     Slot {
         pool: Arc<SlotPool>,
         index: usize,
+        lease: Option<Vec<u8>>,
     },
 }
 
@@ -138,10 +144,20 @@ impl PageBuffer {
     pub fn with_bytes<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> R {
         match &mut self.storage {
             BufferStorage::Heap { bytes, .. } => f(&mut bytes.as_mut()[..self.len]),
-            BufferStorage::Slot { pool, index } => {
+            BufferStorage::Slot {
+                lease: Some(bytes), ..
+            } => f(&mut bytes[..self.len]),
+            BufferStorage::Slot {
+                pool,
+                index,
+                lease: None,
+            } => {
                 let mut slots = pool.slots.lock().expect("page buffer pool lock");
+                let FreeSlots::Bulk { bytes, .. } = &mut *slots else {
+                    unreachable!("configured slots own their bytes");
+                };
                 let start = *index * pool.size;
-                f(&mut slots.bytes.as_mut()[start..start + self.len])
+                f(&mut bytes.as_mut()[start..start + self.len])
             }
         }
     }
@@ -149,20 +165,22 @@ impl PageBuffer {
 
 impl Drop for PageBuffer {
     fn drop(&mut self) {
-        match &self.storage {
+        match &mut self.storage {
             BufferStorage::Heap { bytes, status } => {
                 let _status = status.as_ref().map(MutexHandle::lock);
                 global_status().down(SQLITE_STATUS_PAGECACHE_OVERFLOW, bytes.size() as i64);
             }
-            BufferStorage::Slot { pool, index } => {
+            BufferStorage::Slot { pool, index, lease } => {
                 let _status = pool.status.as_ref().map(MutexHandle::lock);
-                pool.slots
-                    .lock()
-                    .expect("page buffer pool lock")
-                    .free
-                    .push(*index);
-                if pool.configured {
-                    global_status().down(SQLITE_STATUS_PAGECACHE_USED, 1);
+                match &mut *pool.slots.lock().expect("page buffer pool lock") {
+                    FreeSlots::Configured { free, .. } => {
+                        free.push(ConfiguredSlot {
+                            index: *index,
+                            bytes: lease.take().expect("configured slot lease"),
+                        });
+                        global_status().down(SQLITE_STATUS_PAGECACHE_USED, 1);
+                    }
+                    FreeSlots::Bulk { free, .. } => free.push(*index),
                 }
             }
         }
@@ -180,15 +198,16 @@ struct BufferConfig {
 impl BufferConfig {
     fn take_pool_bytes(&mut self) -> Option<Vec<u8>> {
         let pool = Arc::into_inner(self.pool.take()?).expect("no live page buffer slots");
-        let PoolBytes::Configured(bytes) = pool
-            .slots
-            .into_inner()
-            .expect("page buffer pool lock")
-            .bytes
+        let FreeSlots::Configured { mut original, free } =
+            pool.slots.into_inner().expect("page buffer pool lock")
         else {
             unreachable!("startup pool is a configured buffer");
         };
-        Some(bytes)
+        for ConfiguredSlot { index, bytes } in free {
+            let start = index * pool.size;
+            original[start..start + pool.size].copy_from_slice(&bytes);
+        }
+        Some(original)
     }
 
     fn take_setup_buffer(&mut self) -> Option<Vec<u8>> {
@@ -226,6 +245,7 @@ pub struct PCacheGlobal {
     // Retain the raw allocator while this generation has caches or scratch pages.
     builtin_memory: Option<Arc<PCacheGlobal>>,
     status: Option<MutexHandle>,
+    unified: Option<Arc<Mutex<SharedLru>>>,
 }
 
 impl Default for PCacheGlobal {
@@ -247,6 +267,7 @@ impl PCacheGlobal {
             factory: None,
             builtin_memory: None,
             status: None,
+            unified: None,
         }
     }
 
@@ -258,15 +279,33 @@ impl PCacheGlobal {
         Ok(config)
     }
 
-    fn prepare_buffer(len: usize, slot_size: usize, count: usize) -> DbResult<(usize, Vec<usize>)> {
+    fn prepare_buffer(
+        original: &[u8],
+        slot_size: usize,
+        count: usize,
+    ) -> DbResult<(usize, Vec<ConfiguredSlot>)> {
         let size = slot_size & !7;
-        if size < 8 || size.checked_mul(count).is_none_or(|needed| needed > len) {
+        if size < 8
+            || size
+                .checked_mul(count)
+                .is_none_or(|needed| needed > original.len())
+        {
             return Err(DbError::new(
                 ResultCode::MISUSE,
                 "invalid page cache buffer",
             ));
         }
-        Ok((size, SlotPool::free_slots(count)?))
+        // Safe Rust cannot lend disjoint leases from a single growable buffer.
+        // Split the usable bytes at setup and merge them when returning it.
+        let mut free = Vec::new();
+        free.try_reserve_exact(count).map_err(|_| oom())?;
+        for (index, source) in original.chunks_exact(size).take(count).enumerate() {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| oom())?;
+            bytes.extend_from_slice(source);
+            free.push(ConfiguredSlot { index, bytes });
+        }
+        Ok((size, free))
     }
 
     fn install_buffer(&self, bytes: Vec<u8>, slot_size: usize, count: usize) -> DbResult<()> {
@@ -280,8 +319,14 @@ impl PCacheGlobal {
         let (pool, unused_setup_buffer) = if count == 0 {
             (None, Some(bytes))
         } else {
-            let (size, free) = Self::prepare_buffer(bytes.len(), slot_size, count)?;
-            let mut pool = SlotPool::new(PoolBytes::Configured(bytes), size, free, true);
+            let (size, free) = Self::prepare_buffer(&bytes, slot_size, count)?;
+            let mut pool = SlotPool::new(
+                FreeSlots::Configured {
+                    original: bytes,
+                    free,
+                },
+                size,
+            );
             pool.status = self.status.clone();
             (Some(Arc::new(pool)), None)
         };
@@ -388,22 +433,33 @@ impl CacheBackendFactory for BuiltinFactory {
             .get_mut()
             .expect("page cache buffer setup lock");
         let mut config = SQLITE3_CONFIG.write().expect("SQLite configuration lock");
-        if let Some(bytes) = config.page_buffer.as_ref().filter(|_| config.page_count > 0) {
-            let (size, free) = PCacheGlobal::prepare_buffer(
-                bytes.len(),
-                config.page_size as usize,
-                config.page_count as usize,
-            )?;
-            let bytes = config
-                .page_buffer
-                .take()
-                .expect("core-configured page cache buffer");
-            let mut pool = SlotPool::new(PoolBytes::Configured(bytes.into_vec()), size, free, true);
-            pool.status = cache.status.clone();
-            buffer.pool = Some(Arc::new(pool));
-            buffer.from_core = true;
+        if config.page_buffer.is_some() && !config.core_mutex {
+            cache.unified = Some(Arc::new(Mutex::new(SharedLru::default())));
+        }
+        if let Some(bytes) = config.page_buffer.as_ref() {
             buffer.bulk_pages = 0;
-        } else if config.page_buffer.is_none() {
+            if config.page_count > 0 {
+                let (size, free) = PCacheGlobal::prepare_buffer(
+                    bytes,
+                    config.page_size as usize,
+                    config.page_count as usize,
+                )?;
+                let bytes = config
+                    .page_buffer
+                    .take()
+                    .expect("core-configured page cache buffer");
+                let mut pool = SlotPool::new(
+                    FreeSlots::Configured {
+                        original: bytes.into_vec(),
+                        free,
+                    },
+                    size,
+                );
+                pool.status = cache.status.clone();
+                buffer.pool = Some(Arc::new(pool));
+                buffer.from_core = true;
+            }
+        } else {
             buffer.bulk_pages = config.page_count;
         }
         *memory = Some(Arc::new(cache));
@@ -681,9 +737,9 @@ pub fn page_free(page: Option<PageBuffer>) {
 }
 
 #[derive(Clone, Copy)]
-struct Links {
-    older: Option<Pgno>,
-    newer: Option<Pgno>,
+struct Links<K = Pgno> {
+    older: Option<K>,
+    newer: Option<K>,
 }
 
 struct PgHdr1 {
@@ -699,6 +755,93 @@ struct PGroup {
     max: usize,
 }
 
+type CacheKey = (usize, Pgno);
+
+struct SharedPage {
+    buffer: PageBuffer,
+    links: Links<CacheKey>,
+}
+
+/// Only clean, unpinned pages are shared. A pinned page remains in its cache,
+/// so accessing bytes never requires holding the group lock across a callback.
+#[derive(Default)]
+struct SharedLru {
+    entries: HashMap<CacheKey, SharedPage>,
+    recyclable: HashMap<usize, usize>,
+    newest: Option<CacheKey>,
+    oldest: Option<CacheKey>,
+    next_cache: usize,
+    pinned: usize,
+    max: usize,
+}
+
+impl SharedLru {
+    fn register(&mut self) -> DbResult<usize> {
+        self.recyclable.try_reserve(1)?;
+        let id = self.next_cache;
+        self.next_cache = id.checked_add(1).ok_or_else(oom)?;
+        self.recyclable.insert(id, 0);
+        Ok(id)
+    }
+
+    fn insert(&mut self, key: CacheKey, buffer: PageBuffer) {
+        let links = Links {
+            older: self.newest,
+            newer: None,
+        };
+        assert!(self
+            .entries
+            .insert(key, SharedPage { buffer, links })
+            .is_none());
+        if let Some(previous) = self.newest.replace(key) {
+            self.entries.get_mut(&previous).unwrap().links.newer = Some(key);
+        } else {
+            self.oldest = Some(key);
+        }
+        *self.recyclable.get_mut(&key.0).unwrap() += 1;
+    }
+
+    fn remove(&mut self, key: CacheKey) -> Option<PageBuffer> {
+        let page = self.entries.remove(&key)?;
+        let Links { older, newer } = page.links;
+        if let Some(older) = older {
+            self.entries.get_mut(&older).unwrap().links.newer = newer;
+        } else {
+            self.oldest = newer;
+        }
+        if let Some(newer) = newer {
+            self.entries.get_mut(&newer).unwrap().links.older = older;
+        } else {
+            self.newest = older;
+        }
+        *self.recyclable.get_mut(&key.0).unwrap() -= 1;
+        Some(page.buffer)
+    }
+
+    fn truncate(&mut self, owner: usize, first: Pgno) {
+        let mut next = self.oldest;
+        while let Some(key) = next {
+            next = self.entries[&key].links.newer;
+            if key.0 == owner && key.1 >= first {
+                self.remove(key);
+            }
+        }
+    }
+
+    fn enforce(&mut self, max: usize) {
+        while self.entries.len() + self.pinned > max {
+            let Some(oldest) = self.oldest else { break };
+            self.remove(oldest);
+        }
+    }
+
+    fn max_pinned(&self) -> usize {
+        (self.max as u32)
+            .wrapping_add(10)
+            .wrapping_sub((self.recyclable.len() as u32).wrapping_mul(10)) as usize
+    }
+}
+
 struct PCache1 {
     entries: HashMap<Pgno, PgHdr1>,
     group: PGroup,
@@ -708,6 +851,7 @@ struct PCache1 {
     purgeable: bool,
     global: Arc<PCacheGlobal>,
     bulk: Option<Arc<SlotPool>>,
+    shared_id: Option<usize>,
 }
 
 impl PCache1 {
@@ -723,6 +867,12 @@ impl PCache1 {
             .checked_add(extra_size)
             .and_then(|size| size.checked_add(header_size()))
             .ok_or_else(oom)?;
+        let shared_id = global
+            .unified
+            .as_ref()
+            .filter(|_| purgeable)
+            .map(|lru| lru.lock().expect("shared page cache group").register())
+            .transpose()?;
         Ok(Self {
             entries,
             group: PGroup::default(),
@@ -732,11 +882,97 @@ impl PCache1 {
             purgeable,
             global,
             bulk: None,
+            shared_id,
         })
     }
 
     fn len(&self) -> usize {
         self.entries.len()
+            + self.shared_id.map_or(0, |id| {
+                self.shared_lru()
+                    .lock()
+                    .expect("shared page cache group")
+                    .recyclable[&id]
+            })
+    }
+
+    fn shared_lru(&self) -> Arc<Mutex<SharedLru>> {
+        Arc::clone(
+            self.global
+                .unified
+                .as_ref()
+                .expect("shared page cache group"),
+        )
+    }
+
+    fn insert_pinned(&mut self, pgno: Pgno, mut buffer: PageBuffer, new: bool) {
+        if new {
+            buffer.with_bytes(|bytes| bytes[self.page_size..][..size_of::<usize>()].fill(0));
+        }
+        self.entries.insert(pgno, PgHdr1 { buffer, lru: None });
+    }
+
+    fn fetch_shared(&mut self, id: usize, pgno: Pgno, create: Create) -> DbResult<bool> {
+        let group = self.shared_lru();
+        let pressure = create != Create::Lookup
+            && self.global.under_pressure(self.page_size + self.extra_size);
+        let mut lru = group.lock().expect("shared page cache group");
+        let key = (id, pgno);
+        let hit = lru.entries.contains_key(&key);
+        let recyclable = lru.recyclable[&id];
+        let pinned = self.entries.len();
+        let ninety_percent = (self.group.max as u32).wrapping_mul(9) / 10;
+        if !hit
+            && (create == Create::Lookup
+                || (create == Create::Easy
+                    && (pinned >= lru.max_pinned()
+                        || pinned >= ninety_percent as usize
+                        || (pressure && recyclable < pinned))))
+        {
+            return Ok(false);
+        }
+        // Reserve for all outstanding pins so that returning one to the
+        // group later cannot fail, including when a lookup pins an LRU entry.
+        let additional = lru.pinned + 1;
+        let reserve = self
+            .entries
+            .try_reserve(1)
+            .and_then(|()| lru.entries.try_reserve(additional));
+        if let Err(error) = reserve {
+            return if create == Create::Easy && !hit {
+                Ok(false)
+            } else {
+                Err(error.into())
+            };
+        }
+        let mut buffer = if hit {
+            lru.remove(key)
+        } else if pinned + recyclable + 1 >= self.group.max || pressure {
+            lru.oldest.and_then(|oldest| lru.remove(oldest))
+        } else {
+            None
+        };
+        lru.pinned += 1;
+        drop(lru);
+        if buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.len != self.allocation_size)
+        {
+            buffer = None;
+        }
+        let buffer = match buffer.map_or_else(|| self.allocate_page(create), Ok) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                group.lock().expect("shared page cache group").pinned -= 1;
+                return if create == Create::Easy && error.code == ResultCode::NOMEM {
+                    Ok(false)
+                } else {
+                    Err(error)
+                };
+            }
+        };
+        self.insert_pinned(pgno, buffer, !hit);
+        Ok(true)
     }
 
     fn enforce_max(&mut self, max: usize) {
@@ -771,10 +1007,8 @@ impl PCache1 {
             let bytes = sqlite3_malloc64(size as u64).ok()??;
             let free = SlotPool::free_slots(count).ok()?;
             Some(Arc::new(SlotPool::new(
-                PoolBytes::Bulk(bytes),
+                FreeSlots::Bulk { bytes, free },
                 self.allocation_size,
-                free,
-                false,
             )))
         });
     }
@@ -812,14 +1046,30 @@ impl CacheBackend for PCache1 {
 
     fn set_limit(&mut self, max: usize) {
         if self.purgeable {
-            self.group.max = max.min(0x7fff0000);
-            self.enforce_max(self.group.max);
+            let max = max.min(0x7fff0000);
+            if self.shared_id.is_some() {
+                let group = self.shared_lru();
+                let mut lru = group.lock().expect("shared page cache group");
+                lru.max = lru.max - self.group.max + max;
+                let total = lru.max;
+                lru.enforce(total);
+            } else {
+                self.enforce_max(max);
+            }
+            self.group.max = max;
         }
     }
 
     fn shrink(&mut self) {
         if self.purgeable {
-            self.enforce_max(0);
+            if self.shared_id.is_some() {
+                self.shared_lru()
+                    .lock()
+                    .expect("shared page cache group")
+                    .enforce(0);
+            } else {
+                self.enforce_max(0);
+            }
         }
     }
 
@@ -827,6 +1077,9 @@ impl CacheBackend for PCache1 {
         if self.entries.contains_key(&pgno) {
             self.pin(pgno);
             return Ok(true);
+        }
+        if let Some(id) = self.shared_id {
+            return self.fetch_shared(id, pgno, create);
         }
         if create == Create::Lookup {
             return Ok(false);
@@ -852,7 +1105,7 @@ impl CacheBackend for PCache1 {
                 Err(oom())
             };
         }
-        let mut buffer = if let Some(oldest) = recycle {
+        let buffer = if let Some(oldest) = recycle {
             self.remove(oldest).expect("oldest page in cache").buffer
         } else {
             match self.allocate_page(create) {
@@ -863,8 +1116,7 @@ impl CacheBackend for PCache1 {
                 Err(error) => return Err(error),
             }
         };
-        buffer.with_bytes(|bytes| bytes[self.page_size..][..size_of::<usize>()].fill(0));
-        self.entries.insert(pgno, PgHdr1 { buffer, lru: None });
+        self.insert_pinned(pgno, buffer, true);
         Ok(true)
     }
 
@@ -878,6 +1130,16 @@ impl CacheBackend for PCache1 {
     }
 
     fn unpin(&mut self, pgno: Pgno, discard: bool) {
+        if let Some(id) = self.shared_id {
+            let page = self.entries.remove(&pgno).expect("cache page was pinned");
+            let group = self.shared_lru();
+            let mut lru = group.lock().expect("shared page cache group");
+            lru.pinned -= 1;
+            if !discard && lru.entries.len() + lru.pinned < lru.max {
+                lru.insert((id, pgno), page.buffer);
+            }
+            return;
+        }
         if discard {
             self.remove(pgno);
             return;
@@ -925,6 +1187,15 @@ impl CacheBackend for PCache1 {
     }
 
     fn truncate(&mut self, first: Pgno) {
+        if let Some(id) = self.shared_id {
+            let group = self.shared_lru();
+            let mut lru = group.lock().expect("shared page cache group");
+            lru.truncate(id, first);
+            let previous = self.entries.len();
+            self.entries.retain(|&pgno, _| pgno < first);
+            lru.pinned -= previous - self.entries.len();
+            return;
+        }
         let mut next = self.group.oldest;
         while let Some(pgno) = next {
             next = self.entries[&pgno].lru.unwrap().newer;
@@ -933,6 +1204,21 @@ impl CacheBackend for PCache1 {
             }
         }
         self.entries.retain(|&pgno, _| pgno < first);
+    }
+}
+
+impl Drop for PCache1 {
+    fn drop(&mut self) {
+        if let Some(id) = self.shared_id {
+            let group = self.shared_lru();
+            let mut lru = group.lock().expect("shared page cache group");
+            lru.truncate(id, 0);
+            lru.pinned -= self.entries.len();
+            lru.recyclable.remove(&id);
+            lru.max -= self.group.max;
+            let total = lru.max;
+            lru.enforce(total);
+        }
     }
 }
 
@@ -994,6 +1280,26 @@ mod tests {
         let mut reused = config.allocate(64).unwrap();
         reused.with_bytes(|page| assert_eq!(page[0], 47));
         second.with_bytes(|page| assert_eq!(page[0], 89));
+    }
+
+    #[test]
+    fn configured_slot_access_can_nest_other_slot_access_and_allocation() {
+        let config = PCacheGlobal::with_buffer(vec![0; 192], 64, 3).unwrap();
+        let mut first = config.allocate(64).unwrap();
+        let mut second = config.allocate(64).unwrap();
+        first.with_bytes(|first| {
+            second.with_bytes(|second| {
+                let mut third = config.allocate(64).unwrap();
+                assert!(matches!(third.storage, BufferStorage::Slot { .. }));
+                third.with_bytes(|third| third[0] = 42);
+                first[0] = 10;
+                second[0] = 20;
+            });
+            let mut reused = config.allocate(64).unwrap();
+            reused.with_bytes(|bytes| assert_eq!(bytes[0], 42));
+        });
+        second.with_bytes(|bytes| assert_eq!(bytes[0], 20));
+        first.with_bytes(|bytes| assert_eq!(bytes[0], 10));
     }
 
     #[test]
@@ -1094,6 +1400,60 @@ mod tests {
     }
 
     #[test]
+    fn singlethread_caches_recycle_the_oldest_unpinned_slot_across_caches() {
+        let _serialized = LIFECYCLE_TEST.lock().unwrap();
+        set_default().unwrap();
+        malloc_init().unwrap();
+        let slot_size = 512 + 16 + header_size();
+        let prior = {
+            let mut config = SQLITE3_CONFIG.write().unwrap();
+            (
+                config
+                    .page_buffer
+                    .replace(vec![0; 2 * slot_size].into_boxed_slice()),
+                std::mem::replace(&mut config.page_size, slot_size as i32),
+                std::mem::replace(&mut config.page_count, 2),
+                std::mem::replace(&mut config.core_mutex, false),
+            )
+        };
+        let generation = initialize().unwrap();
+        let memory = generation.builtin_memory.as_ref().unwrap();
+        let mut donor = PCache1::new(512, 16, true, memory.clone()).unwrap();
+        let mut receiver = PCache1::new(512, 16, true, memory.clone()).unwrap();
+        donor.set_limit(20);
+        receiver.set_limit(20);
+        for pgno in [1, 2] {
+            assert!(donor.fetch(pgno, Create::Force).unwrap());
+            donor.with_page(pgno, &mut |data, _| data[0] = pgno as u8);
+            donor.unpin(pgno, false);
+        }
+        assert!(receiver.fetch(1, Create::Force).unwrap());
+        assert!(matches!(
+            receiver.entries[&1].buffer.storage,
+            BufferStorage::Slot { lease: Some(_), .. }
+        ));
+        receiver.with_page(1, &mut |data, _| assert_eq!(data[0], 1));
+        assert_eq!(donor.page_count(), 1);
+        assert!(!donor.fetch(1, Create::Lookup).unwrap());
+        assert!(donor.fetch(2, Create::Lookup).unwrap());
+        donor.with_page(2, &mut |data, _| assert_eq!(data[0], 2));
+        donor.unpin(2, false);
+        receiver.shrink();
+        assert_eq!(donor.page_count(), 0);
+        assert_eq!(receiver.page_count(), 1); // Pinned pages are never recycled.
+
+        drop((donor, receiver, generation));
+        shutdown().unwrap();
+        let mut config = SQLITE3_CONFIG.write().unwrap();
+        (
+            config.page_buffer,
+            config.page_size,
+            config.page_count,
+            config.core_mutex,
+        ) = prior;
+    }
+
+    #[test]
     fn core_configured_buffer_with_zero_slots_is_disabled_at_startup() {
         let _serialized = LIFECYCLE_TEST.lock().unwrap();
         set_default().unwrap();
@@ -1109,14 +1469,26 @@ mod tests {
                 )
             };
             let cache = initialize().unwrap();
-            assert!(!cache.builtin_memory.as_ref().unwrap().under_pressure(512));
+            let memory = cache.builtin_memory.as_ref().unwrap();
+            assert!(!memory.under_pressure(512));
+            let mut pager_cache = PCache1::new(512, 16, true, memory.clone()).unwrap();
+            pager_cache.set_limit(4);
+            assert!(pager_cache.fetch(1, Create::Force).unwrap());
+            assert!(matches!(
+                pager_cache.entries[&1].buffer.storage,
+                BufferStorage::Heap { .. }
+            ));
             let scratch = page_malloc(512).unwrap().unwrap();
             assert!(matches!(scratch.storage, BufferStorage::Heap { .. }));
+            drop(pager_cache);
             drop(scratch);
             drop(cache);
             shutdown().unwrap();
             let mut config = SQLITE3_CONFIG.write().unwrap();
-            assert_eq!(config.page_buffer.take().as_deref(), Some([12; 512].as_slice()));
+            assert_eq!(
+                config.page_buffer.take().as_deref(),
+                Some([12; 512].as_slice())
+            );
             (config.page_buffer, config.page_size, config.page_count) = prior;
         }
     }

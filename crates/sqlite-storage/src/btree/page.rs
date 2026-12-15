@@ -1260,7 +1260,7 @@ fn zero_page_inner(shared: &BtSharedState, page: &mut MemPage, flags: u8) -> DbR
 }
 
 /// Adopt a pin already acquired from this pager, releasing it on failure.
-pub fn btree_page_from_db_page(shared: &mut BtSharedState, pin: DbPage) -> DbResult<MemPage> {
+pub(crate) fn btree_page_from_db_page(shared: &mut BtSharedState, pin: DbPage) -> DbResult<MemPage> {
     with_page_diagnostics(|| page_from_pin(shared, pin, false, false))
 }
 
@@ -1385,7 +1385,7 @@ fn release_page_one_pin(shared: &mut BtSharedState, pin: DbPage) {
 /// Invalidate retained layout snapshots when rollback replaces the cached image.
 /// The transaction layer saves cursor paths before playback and refreshes its
 /// directly accessed metadata (such as page one) after playback.
-pub fn page_reinit(pin: &DbPage, geometry: PageGeometry, check_cells: bool) -> DbResult<()> {
+pub(crate) fn page_reinit(pin: &DbPage, geometry: PageGeometry, check_cells: bool) -> DbResult<()> {
     with_page_diagnostics(|| reinit_after_playback(pin, geometry, check_cells))
 }
 

@@ -181,3 +181,48 @@ impl ConnectionRuntime {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn serialization_obeys_the_page_count_pragma_authorizer() {
+        const SQLITE_PRAGMA: i32 = 19;
+        let mut runtime = ConnectionRuntime::open(Some(b":memory:"))
+            .connection
+            .unwrap();
+        runtime
+            .exec(Some(b"CREATE TABLE t(a); INSERT INTO t VALUES(42);"), None)
+            .unwrap();
+        for decision in [AuthorizerDecision::Deny, AuthorizerDecision::Ignore] {
+            runtime
+                .set_authorizer(Some(Arc::new(move |request: AuthorizerRequest<'_>| {
+                    if request.action == SQLITE_PRAGMA && request.detail1 == Some(b"page_count") {
+                        Ok(decision)
+                    } else {
+                        Ok(AuthorizerDecision::Allow)
+                    }
+                })))
+                .unwrap();
+            let mut size = 0;
+            let image = runtime.serialize(Some(b"main"), SerializeMode::Copy, &mut size);
+            match decision {
+                AuthorizerDecision::Deny => {
+                    assert!(matches!(image, Err(error) if error.code == ResultCode::AUTH));
+                }
+                AuthorizerDecision::Ignore => assert!(matches!(image, Ok(None))),
+                AuthorizerDecision::Allow => unreachable!(),
+            }
+            assert_eq!(size, -1);
+        }
+        runtime.set_authorizer(None).unwrap();
+        let mut size = -1;
+        assert!(matches!(
+            runtime.serialize(Some(b"main"), SerializeMode::Copy, &mut size),
+            Ok(Some(SerializedBytes::Owned(bytes))) if bytes.len() as i64 == size && size > 0
+        ));
+        assert_eq!(runtime.close(), ResultCode::OK);
+    }
+}

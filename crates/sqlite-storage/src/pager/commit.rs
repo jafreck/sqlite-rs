@@ -2,15 +2,20 @@
 
 use crate::bitvec::Bitvec;
 use crate::btreeint::SQLITE_FILE_HEADER;
-use crate::pager::access::{MainJournal, PagerAccess, PagerAccessOps, PagerSavepoint, PagerState};
+#[cfg(test)]
+use crate::pager::access::MainJournal;
+use crate::pager::access::{PagerAccess, PagerAccessOps, PagerSavepoint, PagerState};
 use crate::pager::{lock_database_file, super_journal_page, DbPage, JournalMode, LockingMode, Pgno};
-use crate::pcache::{header_size, PGHDR_CLEAN, PGHDR_DIRTY, PGHDR_NEED_SYNC};
+#[cfg(test)]
+use crate::pcache::PGHDR_CLEAN;
+use crate::pcache::{header_size, PGHDR_DIRTY, PGHDR_NEED_SYNC};
 use crate::wal::{checkpoint_sync_flags, WalCloseMode};
 use core::sqliteint::{
     BackupObserver, Bitvec as _, CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName,
     InterruptFlag, ResultCode, SavepointOp,
 };
 use core::sqlitelimit::SQLITE_MAX_PAGE_SIZE;
+#[cfg(test)]
 use core::status::PagerEvent;
 use core::util::fault_sim;
 use std::ffi::OsStr;
@@ -48,6 +53,7 @@ pub(super) trait PagerCommitOps: PagerAccessOps {
 }
 
 /// The pager's journal slot, including an unopened rollback slot.
+#[cfg(test)]
 pub enum JournalHandle<'a> {
     Rollback(&'a mut MainJournal),
     ClosedRollback,
@@ -325,6 +331,7 @@ impl PagerAccess {
         }
     }
 
+    #[cfg(test)]
     pub fn rekey(&mut self, page: &DbPage, number: Pgno, flags: u16) -> DbResult<()> {
         if !self.cache.owns_pin(page)
             || page.header().flags & PGHDR_DIRTY == 0
@@ -630,6 +637,7 @@ impl PagerAccess {
         self.file.as_deref()
     }
 
+    #[cfg(test)]
     pub fn journal_file(&mut self) -> JournalHandle<'_> {
         if let Some(wal) = &mut self.wal {
             JournalHandle::Wal(wal.file())
@@ -640,6 +648,7 @@ impl PagerAccess {
         }
     }
 
+    #[cfg(test)]
     pub fn journal_name(&self) -> Option<&FileName> {
         self.filenames.journal()
     }
@@ -686,6 +695,7 @@ impl PagerAccess {
         i32::try_from(total).unwrap_or(i32::MAX)
     }
 
+    #[cfg(test)]
     pub fn cache_stat(&mut self, event: PagerEvent, reset: bool, total: &mut u64) {
         let counter = match event {
             PagerEvent::Hit => &mut self.hits,
@@ -1397,7 +1407,9 @@ mod tests {
         pager.commit_phase_one(None, false, &mut ops).unwrap();
         assert_eq!(pager.state, PagerState::WriterCacheModified);
         assert_eq!(ops.calls, [Call::Mmap, Call::WalFrames(vec![1])]);
-        assert!(matches!(pager.journal_file(), JournalHandle::Wal(_)));
+        assert!(
+            matches!(pager.journal_file(), JournalHandle::Wal(file) if file.io_methods().is_some())
+        );
 
         pager.open_savepoints(2).unwrap();
         assert!(pager.savepoints[0].wal.is_some());

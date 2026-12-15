@@ -7,7 +7,6 @@ use core::sqliteint::{
     BackupObserver, BusyHandler, CheckpointMode, CheckpointOutcome, DbResult, FileName,
     InterruptFlag, SavepointOp,
 };
-use core::status::PagerEvent;
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::AtomicU64;
@@ -16,8 +15,7 @@ use vfs::os::{OpenFlags, OsFile, Vfs};
 
 use crate::wal::WalCloseMode;
 
-pub use crate::pcache::PagePin as DbPage;
-pub use commit::JournalHandle;
+pub(crate) use crate::pcache::PagePin as DbPage;
 pub type Pgno = u32;
 
 pub const SQLITE_DEFAULT_JOURNAL_SIZE_LIMIT: i64 = -1;
@@ -81,7 +79,7 @@ pub fn super_journal_page(page_size: NonZeroU32) -> Pgno {
     SQLITE3_PENDING_BYTE.load(Relaxed) / page_bytes + 1
 }
 
-pub type PageReinitializer = Box<dyn FnMut(&DbPage) + Send>;
+pub(crate) type PageReinitializer = Box<dyn FnMut(&DbPage) + Send>;
 
 /// Immutable filename data allocated at pager open. Cloning the shared
 /// handle does not allocate or copy paths or URI parameters.
@@ -144,7 +142,7 @@ pub enum JournalFileIdentity {
 
 /// Borrowed storage-only information used to service B-tree file controls.
 #[doc(hidden)]
-pub struct PagerFileAccess<'a> {
+pub(crate) struct PagerFileAccess<'a> {
     pub(crate) vfs: &'a Arc<dyn Vfs>,
     pub(crate) database_file: Option<&'a Arc<Mutex<OsFile>>>,
     pub(crate) database_id: PagerFileIdentity,
@@ -176,7 +174,7 @@ impl ClosePolicy {
 }
 
 /// Pager operations whose bodies are owned by the pager implementation.
-pub trait Pager: Send {
+pub(crate) trait Pager: Send {
     fn open(
         vfs: Arc<dyn Vfs>,
         filename: Option<&FileName>,
@@ -208,6 +206,7 @@ pub trait Pager: Send {
 
     fn get(&mut self, pgno: Pgno, flags: u8) -> DbResult<DbPage>;
     fn lookup(&mut self, pgno: Pgno) -> Option<DbPage>;
+    #[cfg(test)]
     fn reference(&mut self, page: &DbPage) -> DbPage;
     fn unref(&mut self, page: Option<DbPage>);
     fn unref_not_null(&mut self, page: DbPage);
@@ -259,17 +258,12 @@ pub trait Pager: Send {
     }
     fn vfs(&self) -> &dyn Vfs;
     fn file(&self) -> Option<&Mutex<OsFile>>;
-    fn journal_file(&mut self) -> JournalHandle<'_>;
+    #[cfg(test)]
     fn journal_name(&self) -> Option<&FileName>;
     fn temp_space(&mut self) -> &mut [u8];
     fn is_memdb(&self) -> bool;
-    fn cache_stat(&mut self, event: PagerEvent, reset: bool, total: &mut u64);
     fn clear_cache(&mut self) -> DbResult<()>;
-    fn sector_size(file: Option<&OsFile>) -> u32
-    where
-        Self: Sized;
     fn truncate_image(&mut self, pages: Pgno);
-    fn rekey(&mut self, page: &DbPage, number: Pgno, flags: u16) -> DbResult<()>;
     fn lock_page(&self) -> Pgno;
 }
 
@@ -285,7 +279,7 @@ mod tests {
         assert_eq!(super_journal_page(NonZeroU32::new(65_536).unwrap()), 16_385);
     }
 }
-pub mod access;
-pub mod commit;
-pub mod journal;
+pub(crate) mod access;
+pub(crate) mod commit;
+pub(crate) mod journal;
 mod state;

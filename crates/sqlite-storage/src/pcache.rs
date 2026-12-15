@@ -260,6 +260,7 @@ impl CacheState {
         self.backend.unpin(pgno, true);
     }
 
+    #[cfg(test)]
     fn rekey(&mut self, old: Pgno, new: Pgno) -> DbResult<()> {
         self.headers.try_reserve(1).map_err(|_| oom())?;
         self.backend.reserve_rekey()?;
@@ -367,17 +368,17 @@ impl CacheState {
 
 /// Pager-owned middleware cache. Pins keep entries resident independently of
 /// clean/dirty state, and continue to refer to the same entry after rekeying.
-pub struct PCache {
+pub(crate) struct PCache {
     state: Arc<Mutex<CacheState>>,
 }
 
-pub struct FetchedPage {
+pub(crate) struct FetchedPage {
     pub pin: PagePin,
     pub is_new: bool,
 }
 
 /// Invalidated pins can still be dropped, but their infallible accessors panic.
-pub struct PagePin {
+pub(crate) struct PagePin {
     cache: Arc<Mutex<CacheState>>,
     number: Option<Arc<AtomicU32>>,
     generation: u64,
@@ -682,6 +683,7 @@ impl PCache {
 
     /// Called after an inexpensive fetch misses. The callback runs with no
     /// cache data guard and may sync the journal, clean the page, or decline.
+    #[cfg(test)]
     pub fn fetch_stress(
         &self,
         pgno: Pgno,
@@ -804,6 +806,7 @@ impl PCache {
         lock(&self.state).backend.page_count()
     }
 
+    #[cfg(test)]
     pub fn cache_pages(&self) -> usize {
         lock(&self.state).cache_pages()
     }
@@ -933,6 +936,7 @@ impl PagePin {
         })?
     }
 
+    #[cfg(test)]
     pub(crate) fn rekey(&self, new: Pgno) -> DbResult<()> {
         validate_number(new)?;
         self.access(|state, old| {

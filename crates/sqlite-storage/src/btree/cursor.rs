@@ -274,6 +274,43 @@ impl BtCursor {
         })
     }
 
+    /// Seek an unpacked index key without lending storage's page loader.
+    pub fn seek_index(
+        &mut self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        key: &mut UnpackedRecord<'_>,
+        compare: &mut RecordCompare<'_>,
+    ) -> DbResult<Ordering> {
+        self.with_admitted_state(tree, guard, |_, _| Ok(()))?;
+        page::with_page_diagnostics(|| {
+            seek_index(tree, guard, self, key, get_and_init_page, compare)
+        })
+    }
+
+    /// Restore a saved position. Returns true if the cursor no longer points
+    /// to its original row. A saved index position needs record operations.
+    pub fn restore(
+        &mut self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        index: Option<IndexRecordOps<'_>>,
+    ) -> DbResult<bool> {
+        self.with_admitted_state(tree, guard, |_, data| {
+            if matches!(data.state, CursorState::RequireSeek { .. })
+                && data.key_info.is_some()
+                && index.is_none()
+            {
+                return Err(DbError::new(
+                    ResultCode::MISUSE,
+                    "index cursor restore requires record operations",
+                ));
+            }
+            Ok(())
+        })?;
+        page::sqlite3_btree_cursor_restore(tree, guard, self, get_and_init_page, index, None)
+    }
+
     /// Return whether the cursor is not positioned on a row.
     pub fn eof(&self, tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<bool> {
         self.with_admitted_state(tree, guard, |_, data| Ok(eof(data)))
@@ -313,6 +350,30 @@ impl BtCursor {
         self.with_positioned_state(tree, guard, |shared, data| {
             read_payload(shared, data, offset, output)
         })
+    }
+
+    /// Read from a valid row. If the position had to be restored, report a
+    /// moved or missing row without writing to `output`.
+    pub fn read_payload_checked(
+        &mut self,
+        tree: &Btree,
+        guard: &BtreeGuard<'_>,
+        offset: u32,
+        output: &mut [u8],
+        index: Option<IndexRecordOps<'_>>,
+    ) -> DbResult<()> {
+        let needs_restore = self.with_admitted_state(tree, guard, |shared, data| {
+            if matches!(data.state, CursorState::RequireSeek { .. }) {
+                Ok(true)
+            } else {
+                read_payload_checked(shared, data, offset, output, no_restore).map(|()| false)
+            }
+        })?;
+        if needs_restore {
+            self.restore(tree, guard, index)?;
+            return self.with_admitted_state(tree, guard, |_, data| moved_payload_result(data));
+        }
+        Ok(())
     }
 
     fn with_admitted_state<T>(
@@ -443,7 +504,7 @@ fn with_page_bytes<T>(
 /// Store the page-format initialization bit with the cached image, not the
 /// cursor pin. Page-format initialization and page reuse/reinitialization
 /// must update the bit, including when they occur outside cursor traversal.
-pub fn set_cached_page_initialized(page: &DbPage, initialized: bool) {
+pub(crate) fn set_cached_page_initialized(page: &DbPage, initialized: bool) {
     page.with_bytes_mut(|_, extra| extra[0] = u8::from(initialized));
 }
 
@@ -1234,6 +1295,10 @@ pub fn read_payload_checked(
         CursorState::RequireSeek { .. } => restore(shared, cursor)?,
         CursorState::Invalid | CursorState::SkipNext(_) => (),
     }
+    moved_payload_result(cursor)
+}
+
+fn moved_payload_result(cursor: &CursorData) -> DbResult<()> {
     if is_valid(cursor) {
         Err(DbError::new(MOVED, "B-tree payload cursor moved"))
     } else {
@@ -1264,23 +1329,33 @@ pub fn with_local_payload<T>(
 /// Value-layer access keeps the cursor positioned without lending its cache
 /// guard across the fallback read of overflow pages.
 pub struct CursorPayloadReader<'a> {
-    cursor: RefCell<(&'a mut BtSharedState, &'a mut CursorData)>,
+    tree: &'a Btree,
+    guard: &'a BtreeGuard<'a>,
+    cursor: RefCell<&'a mut BtCursor>,
     local: Vec<u8>,
     bound: u64,
 }
 
 impl<'a> CursorPayloadReader<'a> {
-    pub fn new(shared: &'a mut BtSharedState, cursor: &'a mut CursorData) -> DbResult<Self> {
-        let local = with_local_payload(shared, cursor, |bytes| {
-            let mut local = Vec::new();
-            local.try_reserve_exact(bytes.len())?;
-            local.extend_from_slice(bytes);
-            Ok::<_, DbError>(local)
-        })??;
+    pub fn new(
+        tree: &'a Btree,
+        guard: &'a BtreeGuard<'a>,
+        cursor: &'a mut BtCursor,
+    ) -> DbResult<Self> {
+        let (local, bound) = cursor.with_positioned_state(tree, guard, |shared, data| {
+            with_local_payload(shared, data, |bytes| {
+                let mut local = Vec::new();
+                local.try_reserve_exact(bytes.len())?;
+                local.extend_from_slice(bytes);
+                Ok::<_, DbError>((local, max_record_size(shared) as u64))
+            })?
+        })?;
         Ok(Self {
-            bound: max_record_size(shared) as u64,
+            tree,
+            guard,
+            bound,
             local,
-            cursor: RefCell::new((shared, cursor)),
+            cursor: RefCell::new(cursor),
         })
     }
 }
@@ -1295,8 +1370,9 @@ impl PayloadReader for CursorPayloadReader<'_> {
     }
 
     fn read_payload(&self, offset: u32, output: &mut [u8]) -> DbResult<()> {
-        let (shared, cursor) = &mut *self.cursor.borrow_mut();
-        read_payload(shared, cursor, offset, output)
+        self.cursor
+            .borrow_mut()
+            .read_payload(self.tree, self.guard, offset, output)
     }
 }
 
@@ -1807,8 +1883,26 @@ mod tests {
         );
         assert_eq!(cursor.payload_size(&tree, &guard).unwrap(), 5);
         let mut output = [0; 3];
-        cursor.read_payload(&tree, &guard, 1, &mut output).unwrap();
+        cursor
+            .read_payload_checked(&tree, &guard, 1, &mut output, None)
+            .unwrap();
         assert_eq!(&output, b"irs");
+        with_cursor_state(&tree, &cursor, page::save_cursor_position).unwrap();
+        assert_eq!(
+            cursor
+                .read_payload_checked(&tree, &guard, 0, &mut output, None)
+                .unwrap_err()
+                .code,
+            MOVED
+        );
+        assert_eq!(&output, b"irs");
+        {
+            let reader = CursorPayloadReader::new(&tree, &guard, &mut cursor).unwrap();
+            assert_eq!(reader.local_payload(), b"first");
+            assert_eq!(reader.max_record_size(), 4 * WIDTH as u64);
+            reader.read_payload(1, &mut output).unwrap();
+            assert_eq!(&output, b"irs");
+        }
         assert_eq!(
             cursor
                 .read_payload(&tree, &guard, 4, &mut output)
@@ -2290,11 +2384,7 @@ mod tests {
             84
         );
         let mut tail = [0; 16];
-        {
-            let reader = CursorPayloadReader::new(&mut shared, &mut cursor).unwrap();
-            assert_eq!(reader.local_payload(), &content[..84]);
-            reader.read_payload(1084, &mut tail).unwrap();
-        }
+        read_payload(&mut shared, &mut cursor, 1084, &mut tail).unwrap();
         assert_eq!(tail, content[1084..]);
         let mut complete = [0; 1100];
         read_payload(&mut shared, &mut cursor, 0, &mut complete).unwrap();

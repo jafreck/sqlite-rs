@@ -1,13 +1,7 @@
 //! Pager opening, read admission, cache access and write preparation.
-//!
-//! Cross-crate callers use [`crate::pager::Pager`] rather than raw pager state.
-//! ```compile_fail,E0603
-//! use storage::pager::access::PagerAccess;
-//! ```
-
 use super::state::{path, MAX_SECTOR_SIZE, ROLLBACK_JOURNAL_BUFFER};
 pub(super) use super::state::{PagerAccess, PagerSavepoint, PagerState};
-pub use super::state::{DIRECT_MODE, SPILL_NO_SYNC};
+use super::state::SPILL_NO_SYNC;
 use super::{
     super_journal_page, DbPage, JournalMode, LockingMode, PageReinitializer, PagerFileIdentity,
     PagerFilenames, Pgno, PAGER_GET_NOCONTENT, PAGER_GET_READONLY, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
@@ -418,6 +412,7 @@ impl PagerAccess {
 
     /// The C filename-pointer provenance is resolved by the ABI layer. Here
     /// the companion name is scoped to the pager that supplied it.
+    #[cfg(test)]
     pub(super) fn database_file_object(&self, companion: &FileName) -> Option<&Mutex<OsFile>> {
         [self.filenames.journal(), self.filenames.wal()]
             .into_iter()

@@ -257,7 +257,7 @@ pub struct MemPage {
     pub cell_count: u16,
     pub page_mask: u16,
     pub overflow: [Option<OverflowCell>; 4],
-    pub page: DbPage,
+    pub(crate) page: DbPage,
     pub(crate) image_generation: u64,
     pub cell_size: CellSizer,
     pub parse_cell: CellParser,
@@ -353,7 +353,7 @@ pub struct BtreeState {
 }
 
 pub struct BtSharedState {
-    pub pager: Box<dyn Pager>,
+    pub(crate) pager: Box<dyn Pager>,
     pub(super) cursors: Vec<Weak<Mutex<CursorData>>>,
     pub page_one: Option<MemPage>,
     pub open_flags: u8,

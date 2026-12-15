@@ -9,13 +9,12 @@ use crate::btree::transaction::{
 use crate::btree::{
     Btree, BtreeBackup, TransactionRequest, TransactionState, BTREE_SCHEMA_VERSION,
 };
-use crate::btreeint::{BtSharedState, BTS_PAGESIZE_FIXED, BTS_READ_ONLY};
+use crate::btreeint::{BtShared, BtSharedState, BTS_PAGESIZE_FIXED, BTS_READ_ONLY};
 use crate::pager::{lock_database_file, JournalMode, Pager, Pgno, PAGER_GET_READONLY};
 use core::global::SQLITE3_PENDING_BYTE;
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
 use core::sqliteint::{BackupObserver, DbError, DbResult, ResultCode};
 use core::sqlitelimit::{SQLITE_MAX_PAGE_COUNT, SQLITE_MAX_PAGE_SIZE};
-use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, Weak};
 use vfs::os::{FileControl, OsFile};
@@ -92,26 +91,16 @@ fn retryable(error: &DbError) -> bool {
     matches!(error.code.primary(), ResultCode::BUSY | ResultCode::LOCKED)
 }
 
+#[derive(Clone)]
 struct Destination {
     id: BtreeId,
+    cache: Weak<BtShared>,
+    writer: ConnectionId,
     schema_cookie: u32,
-    updates: PendingUpdates,
 }
 
-#[derive(Default)]
-struct PendingUpdates {
-    // Keep distinct pages in notification order for destination writes.
-    pages: Vec<PageUpdate>,
-    positions: HashMap<Pgno, usize>,
-}
-
-struct PageUpdate {
-    pgno: Pgno,
-    bytes: Vec<u8>,
-}
-
-impl PendingUpdates {
-    fn enqueue(&mut self, pgno: Pgno, data: &[u8]) -> DbResult<()> {
+impl Destination {
+    fn update(&self, pgno: Pgno, data: &[u8]) -> DbResult<()> {
         if !(512..=SQLITE_MAX_PAGE_SIZE as usize).contains(&data.len())
             || !data.len().is_power_of_two()
             || pgno == 0
@@ -121,21 +110,21 @@ impl PendingUpdates {
                 "invalid backup update page",
             ));
         }
-        if let Some(&index) = self.positions.get(&pgno) {
-            let bytes = &mut self.pages[index].bytes;
-            bytes.try_reserve_exact(data.len().saturating_sub(bytes.len()))?;
-            bytes.clear();
-            bytes.extend_from_slice(data);
-            return Ok(());
-        }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(data.len())?;
-        self.pages.try_reserve(1)?;
-        self.positions.try_reserve(1)?;
-        bytes.extend_from_slice(data);
-        self.positions.insert(pgno, self.pages.len());
-        self.pages.push(PageUpdate { pgno, bytes });
-        Ok(())
+        let cache = self
+            .cache
+            .upgrade()
+            .ok_or_else(|| misuse("backup destination is no longer open"))?;
+        // The source already holds admission. Borrow destination data directly
+        // under its existing write transaction, without taking a second logical
+        // gate in an order that could deadlock with step or finish.
+        cache.state.with_checked_out(|shared| {
+            if shared.transaction != TransactionState::Write
+                || (cache.sharable && shared.writer != Some(self.writer))
+            {
+                return Err(misuse("backup update without destination transaction"));
+            }
+            copy_page(shared, pgno, data, data.len() as u32, None)
+        })
     }
 }
 
@@ -202,35 +191,45 @@ impl BackupObserver for PagerBackups {
             let Some(progress) = entry.upgrade() else {
                 return false;
             };
-            let mut progress = progress.lock().expect("backup progress");
-            progress.next = 1;
-            if let Some(destination) = &mut progress.destination {
-                destination.updates = PendingUpdates::default();
-            }
+            progress.lock().expect("backup progress").next = 1;
             true
         });
     }
 
     fn update(&mut self, pgno: Pgno, data: &[u8]) -> DbResult<()> {
         let mut first_error = Ok(());
-        let mut subscriptions = self.subscriptions.lock().expect("backup subscriptions");
-        subscriptions.retain(|entry| entry.strong_count() != 0);
-        for progress in subscriptions.iter().rev().filter_map(Weak::upgrade) {
-            let mut progress = progress.lock().expect("backup progress");
-            if pgno < progress.next && progress.terminal().is_none() {
-                // The source pager is already locked, so capture the bytes
-                // here and apply them only under paired endpoint admission.
-                let result = progress
-                    .destination
-                    .as_mut()
-                    .ok_or_else(|| misuse("backup update without destination transaction"))
-                    .and_then(|destination| destination.updates.enqueue(pgno, data));
-                if let Err(error) = result {
-                    if first_error.is_ok() {
-                        first_error = Err(error.clone());
-                    }
-                    progress.last = Err(error);
+        let count = {
+            let mut subscriptions = self.subscriptions.lock().expect("backup subscriptions");
+            subscriptions.retain(|entry| entry.strong_count() != 0);
+            subscriptions.len()
+        };
+        for index in (0..count).rev() {
+            let progress = self
+                .subscriptions
+                .lock()
+                .expect("backup subscriptions")
+                .get(index)
+                .and_then(Weak::upgrade);
+            let Some(progress) = progress else { continue };
+            let destination = {
+                let progress = progress.lock().expect("backup progress");
+                if pgno >= progress.next || progress.terminal().is_some() {
+                    continue;
                 }
+                progress.destination.clone()
+            };
+            let result = destination
+                .ok_or_else(|| misuse("backup update without destination transaction"))
+                .and_then(|destination| destination.update(pgno, data));
+            if let Err(error) = result {
+                if first_error.is_ok() {
+                    first_error = Err(error.clone());
+                }
+                let mut progress = progress.lock().expect("backup progress");
+                if retryable(&error) {
+                    progress.next = 1;
+                }
+                progress.last = Err(error);
             }
         }
         first_error
@@ -380,49 +379,6 @@ impl Backup {
         result
     }
 
-    fn apply_updates(
-        &self,
-        destination: &BackupEndpoint<'_>,
-        guard: &BtreeGuard<'_>,
-    ) -> DbResult<()> {
-        let updates = {
-            let mut progress = self.progress.lock().expect("backup progress");
-            if progress.terminal().is_some() {
-                return Ok(());
-            }
-            match progress.destination.as_mut() {
-                Some(dest) => std::mem::take(&mut dest.updates).pages,
-                None => return Ok(()),
-            }
-        };
-        if updates.is_empty() {
-            return Ok(());
-        }
-        let result = (|| {
-            if destination.tree.read_view(guard)?.transaction != TransactionState::Write {
-                return Err(misuse("backup update without destination transaction"));
-            }
-            let mut shared = destination.tree.shared.state.lock()?;
-            for update in updates {
-                copy_page(
-                    &mut shared,
-                    update.pgno,
-                    &update.bytes,
-                    update.bytes.len() as u32,
-                    None,
-                )?;
-            }
-            Ok(())
-        })();
-        result.inspect_err(|error| {
-            let mut progress = self.progress.lock().expect("backup progress");
-            progress.last = Err(error.clone());
-            if retryable(error) {
-                progress.next = 1;
-            }
-        })
-    }
-
     fn step_admitted(
         &mut self,
         source: BackupEndpoint<'_>,
@@ -438,12 +394,6 @@ impl Backup {
             reset_destination_schema,
         } = options;
         let (source_guard, dest_guard) = enter_endpoints(&source, &destination)?;
-        if let Some(guard) = &dest_guard {
-            if let Err(error) = self.apply_updates(&destination, guard) {
-                log_error(&error);
-                return self.record_step(Err(error));
-            }
-        }
         if let Some(result) = self.terminal_step() {
             return result;
         }
@@ -488,8 +438,9 @@ impl Backup {
                     self.progress.lock().expect("backup progress").destination =
                         Some(Destination {
                             id: destination.tree.id(),
+                            cache: Arc::downgrade(&destination.tree.shared),
+                            writer: self.destination_connection,
                             schema_cookie,
-                            updates: PendingUpdates::default(),
                         });
                 }
                 result?;
@@ -587,11 +538,6 @@ impl Backup {
         } else {
             (source.tree.enter(source.locks)?, None)
         };
-        if let Some((dest, guard)) = destination.as_ref().zip(dest_guard.as_ref()) {
-            if let Err(error) = with_page_diagnostics(|| self.apply_updates(dest, guard)) {
-                log_error(&error);
-            }
-        }
         source.tree.state.backups -= 1;
         if let Some(subscriptions) = self.subscriptions.take() {
             let entry = Arc::downgrade(&self.progress);
@@ -1183,22 +1129,17 @@ mod tests {
         );
         assert_eq!(backup.remaining(), 2);
         seed(&mut source, &sl, 0, 32);
-        {
-            let progress = backup.progress.lock().unwrap();
-            let pending = &progress.destination.as_ref().unwrap().updates;
-            assert_eq!(pending.pages.len(), 1);
-        }
+        assert_eq!(
+            crate::btree::mutation::get_meta(&dest, &dest.enter(&dl).unwrap(), BTREE_USER_VERSION)
+                .unwrap(),
+            32
+        );
         {
             let _guard = source.enter(&sl).unwrap();
             let mut shared = source.shared.state.lock().unwrap();
             for observer in shared.pager.backups() {
                 observer.restart();
             }
-        }
-        {
-            let progress = backup.progress.lock().unwrap();
-            let pending = &progress.destination.as_ref().unwrap().updates;
-            assert!(pending.pages.is_empty() && pending.positions.is_empty());
         }
         assert_eq!(backup.remaining(), 2);
         backup
@@ -1556,8 +1497,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_cache_writer_updates_only_under_paired_backup_admission() {
-        if !isolated("shared_cache_writer_updates_only_under_paired_backup_admission") {
+    fn shared_cache_writer_updates_backup_before_returning() {
+        if !isolated("shared_cache_writer_updates_backup_before_returning") {
             return;
         }
         let (dl, mut dest) = database();
@@ -1601,13 +1542,10 @@ mod tests {
         };
         assert_eq!(version(&dest), 17);
         let latest_version = 154_u32;
-        for version in 27..=latest_version {
-            seed(&mut writer, &wl, 0, version);
-            let progress = backup.progress.lock().unwrap();
-            let pending = &progress.destination.as_ref().unwrap().updates;
-            assert_eq!(pending.pages.len(), 1);
+        for updated in [27, latest_version] {
+            seed(&mut writer, &wl, 0, updated);
+            assert_eq!(version(&dest), updated);
         }
-        assert_eq!(version(&dest), 17);
         assert_eq!(
             step(&mut backup, &mut source, &mut dest, 0),
             BackupStep::More
@@ -1645,7 +1583,6 @@ mod tests {
         )
         .unwrap();
         seed(&mut source, &sl, 2, 17);
-        let bytes = image(&mut source, &sl);
         let mut backup = Backup::init(endpoint(&mut source, &sl), endpoint(&mut dest, &dl)).unwrap();
         assert_eq!(
             backup
@@ -1666,14 +1603,28 @@ mod tests {
             assert!(shared.pager.lookup(2).is_none());
         }
         {
-            let _guard = source.enter(&sl).unwrap();
-            let mut shared = source.shared.state.lock().unwrap();
-            let size = shared.geometry.page_size().get() as usize;
-            shared.pager.backups()[0]
-                .update(2, &bytes[size..2 * size])
-                .unwrap();
+            let guard = source.enter(&sl).unwrap();
+            begin_transaction(
+                &mut source,
+                &guard,
+                TransactionRequest::Write,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+            {
+                let mut shared = source.shared.state.lock().unwrap();
+                let page = shared.pager.get(2, 0).unwrap();
+                shared.pager.write(&page).unwrap();
+                shared.pager.unref_not_null(page);
+            }
+            fault.store(true, Relaxed);
+            crate::btree::transaction::commit(&mut source, &guard, Default::default()).unwrap();
+            assert!(
+                !fault.load(Relaxed),
+                "destination must read during source commit"
+            );
         }
-        fault.store(true, Relaxed);
         for _ in 0..2 {
             let error = backup
                 .step(
@@ -1686,7 +1637,6 @@ mod tests {
             assert_eq!(error.code, ResultCode::NOMEM);
             assert_eq!(error.message_bytes(), b"injected backup page read failure");
         }
-        assert!(!fault.load(Relaxed));
         assert_eq!(
             backup
                 .finish(endpoint(&mut source, &sl), Some(endpoint(&mut dest, &dl)))
