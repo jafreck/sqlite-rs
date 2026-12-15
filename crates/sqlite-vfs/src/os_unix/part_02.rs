@@ -2375,6 +2375,11 @@ struct DatabaseCoordination {
     fallback: bool,
 }
 
+struct DatabaseGatePaths<'a> {
+    primary: &'a Path,
+    adjacent: Option<&'a Path>,
+}
+
 static DATABASE_COORDINATION: LazyLock<DatabaseCoordination> = LazyLock::new(|| {
     if let Some(dir) = env::var_os(LOCK_DIR_ENV) {
         return DatabaseCoordination {
@@ -2530,42 +2535,68 @@ impl StdInode {
                 "SQLITE_VFS_LOCK_DIR must be an absolute path",
             ));
         }
-        let adjacent = DATABASE_COORDINATION
-            .fallback
-            .then(|| {
-                self.path
-                    .with_file_name(path.file_name().expect("lock gate name"))
-            })
-            .filter(|adjacent| adjacent.parent() != path.parent());
-        if let Some(adjacent) = &adjacent {
-            // Reuse a fallback gate even for callers that can write to /tmp.
-            match self.open_database_gate(adjacent) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                result => return result,
-            }
-        }
-        let open = |path: &Path| match self.open_database_gate(path) {
-            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                self.publish_database_gate(path)
-            }
-            result => result,
+        let adjacent = DATABASE_COORDINATION.fallback.then(|| {
+            self.path
+                .with_file_name(path.file_name().expect("lock gate name"))
+        });
+        let paths = DatabaseGatePaths {
+            primary: path,
+            adjacent: adjacent.as_deref(),
         };
-        match (open(path), adjacent) {
-            // A denial opening an existing gate must not create a second
-            // lock namespace.
+        match self.open_database_gates(&paths, None) {
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {}
+            result => return result,
+        }
+        match (self.publish_database_gate(path, &paths), paths.adjacent) {
             (Err(error), Some(adjacent))
-                if error.kind() == io::ErrorKind::PermissionDenied
-                    && fs::symlink_metadata(path).is_err_and(|error| {
-                        matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                        )
-                    }) =>
+                if error.kind() == io::ErrorKind::PermissionDenied && adjacent != path =>
             {
-                open(&adjacent)
+                match self.open_database_gates(&paths, None) {
+                    Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
+                        self.publish_database_gate(adjacent, &paths)
+                    }
+                    result => result,
+                }
             }
             (result, _) => result,
         }
+    }
+
+    fn open_database_gates(
+        &self,
+        paths: &DatabaseGatePaths<'_>,
+        publication: Option<&StdFileLock>,
+    ) -> io::Result<File> {
+        let Some(adjacent) = paths.adjacent else {
+            return self.open_database_gate(paths.primary);
+        };
+        match self.open_database_gate(adjacent) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => return result,
+        }
+        let primary = self.open_database_gate(paths.primary);
+        if primary.is_err() || publication.is_some() {
+            return primary;
+        }
+        // A hard-link alias can publish primary while this directory is
+        // committing fallback. Wait for that decision before returning primary.
+        let _selection = self.lock_database_gate_directory(false)?;
+        match self.open_database_gate(adjacent) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => primary,
+            result => result,
+        }
+    }
+
+    fn lock_database_gate_directory(&self, exclusive: bool) -> io::Result<StdFileLock> {
+        let directory = retry(|| File::open(self.path.parent().expect("canonical database path")))?;
+        retry(|| {
+            if exclusive {
+                directory.lock()
+            } else {
+                directory.lock_shared()
+            }
+        })?;
+        Ok(StdFileLock::new(directory))
     }
 
     fn publish_shm_coordination(&self, path: &Path) -> io::Result<File> {
@@ -2640,7 +2671,11 @@ impl StdInode {
         Ok(file)
     }
 
-    fn publish_database_gate(&self, path: &Path) -> io::Result<File> {
+    fn publish_database_gate(
+        &self,
+        path: &Path,
+        paths: &DatabaseGatePaths<'_>,
+    ) -> io::Result<File> {
         let uid = system_effective_uid()?;
         let other_writer = self.mode & 0o006 == 0o006;
         let group_writer = uid != 0 && uid != self.owner.0 && !other_writer;
@@ -2674,15 +2709,31 @@ impl StdInode {
             file.set_permissions(fs::Permissions::from_mode(mode))?;
             fs::set_permissions(&stage, fs::Permissions::from_mode(0o711))?;
             self.open_database_gate(&stage)?;
+            // Both publishers use the database directory, even if a process
+            // cannot open /tmp. Recheck both names before either rename.
+            let _publication = if paths.adjacent.is_some() {
+                let lock = self.lock_database_gate_directory(true)?;
+                match self.open_database_gates(paths, Some(&lock)) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    result => return result.map(|existing| (existing, false)),
+                }
+                Some(lock)
+            } else {
+                None
+            };
             // Unix rename cannot replace a nonempty directory or a flat gate.
             retry(|| fs::rename(&stage, path))?;
-            Ok(file)
+            Ok((file, true))
         })();
         match result {
-            Ok(file) => Ok(file),
+            Ok((file, true)) => Ok(file),
+            Ok((file, false)) => {
+                remove_staged_coordination(&stage, &staged_gate)?;
+                Ok(file)
+            }
             Err(error) => {
                 remove_staged_coordination(&stage, &staged_gate)?;
-                match self.open_database_gate(path) {
+                match self.open_database_gates(paths, None) {
                     Err(missing) if missing.kind() == io::ErrorKind::NotFound => Err(error),
                     result => result,
                 }
@@ -4364,19 +4415,38 @@ mod tests {
     #[test]
     fn default_database_gates_fall_back_to_the_database_directory() {
         const CHILD: &str = "SQLITE_VFS_TEST_DEFAULT_GATE_FALLBACK";
-        const PEER_DB: &str = "SQLITE_VFS_TEST_DEFAULT_GATE_FALLBACK_PEER";
+        const WRITER_DB: &str = "SQLITE_VFS_TEST_DEFAULT_GATE_FALLBACK_WRITER";
+        static PAUSE_FALLBACK: AtomicBool = AtomicBool::new(false);
         let flags = OpenFlags::READ_WRITE | OpenFlags::MAIN_DB;
         let vfs = UnixVfs::default();
-        if let Some(path) = env::var_os(PEER_DB) {
-            let mut peer = os_open(&vfs, Some(&filename(Path::new(&path))), flags)
+
+        fn deny_shared_gate(path: &Path, options: &OpenOptions) -> io::Result<File> {
+            if path.file_name() == Some(OsStr::new("gate")) {
+                if path.parent().and_then(Path::parent) == Some(database_coordination_directory()) {
+                    return Err(io::Error::from_raw_os_error(1));
+                }
+                if PAUSE_FALLBACK.swap(false, Ordering::Relaxed) {
+                    hold_wal_child_open();
+                }
+            }
+            options.open(path)
+        }
+
+        if let Some(path) = env::var_os(WRITER_DB) {
+            unix_set_system_call(Some("open"), Some(UnixSyscall::Open(deny_shared_gate))).unwrap();
+            let mut writer = os_open(&vfs, Some(&filename(Path::new(&path))), flags)
                 .unwrap()
                 .0;
-            peer.lock(LockLevel::Shared).unwrap();
-            assert!(peer.check_reserved_lock().unwrap());
+            writer.lock(LockLevel::Shared).unwrap();
+            PAUSE_FALLBACK.store(true, Ordering::Relaxed);
+            writer.lock(LockLevel::Reserved).unwrap();
             assert_eq!(
-                peer.lock(LockLevel::Reserved).unwrap_err().code,
+                writer.lock(LockLevel::Exclusive).unwrap_err().code,
                 ResultCode::BUSY
             );
+            hold_wal_child_open();
+            writer.lock(LockLevel::Exclusive).unwrap();
+            writer.unlock(LockLevel::None).unwrap();
             return;
         }
         if env::var_os(CHILD).is_none() {
@@ -4388,36 +4458,47 @@ mod tests {
             return;
         }
 
-        fn deny_shared_gate(path: &Path, options: &OpenOptions) -> io::Result<File> {
-            if path.file_name() == Some(OsStr::new("gate"))
-                && path.parent().and_then(Path::parent) == Some(database_coordination_directory())
-            {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            options.open(path)
-        }
-
         let dir = Scratch::new();
         let path = dir.0.join("db");
         fs::write(&path, b"db").unwrap();
         let inode = StdInode::get(&path, &File::open(&path).unwrap()).unwrap();
-        unix_set_system_call(Some("open"), Some(UnixSyscall::Open(deny_shared_gate))).unwrap();
-        let mut writer = os_open(&vfs, Some(&filename(&path)), flags).unwrap().0;
-        writer.lock(LockLevel::Shared).unwrap();
-        writer.lock(LockLevel::Reserved).unwrap();
-        for role in ["pending", "reserved"] {
-            assert!(!inode.coordination_path(role).exists());
-            assert!(inode
+        let (mut writer, mut stdout) = wait_for_wal_child(
+            test_child("default_database_gates_fall_back_to_the_database_directory")
+                .env(WRITER_DB, &path),
+        )
+        .unwrap();
+        let mut peer = os_open(&vfs, Some(&filename(&path)), flags).unwrap().0;
+        peer.lock(LockLevel::Shared).unwrap();
+
+        // Publish primary while the restricted writer is staging its fallback.
+        // Retaining the descriptor detects a split even if later opens find
+        // only the adjacent gate.
+        let competing_gate = inode.coordination("reserved", true).unwrap();
+        writer.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+
+        let mut ready = String::new();
+        stdout.read_line(&mut ready).unwrap();
+        assert_eq!(ready.trim(), "WAL child ready");
+        let competing_lock = competing_gate.try_lock();
+        let reserved = peer.check_reserved_lock();
+        let reserve_attempt = peer.lock(LockLevel::Reserved);
+        peer.unlock(LockLevel::None).unwrap();
+        let admission = peer.lock(LockLevel::Shared);
+        peer.close_free();
+        release_wal_child(writer, stdout);
+
+        assert!(matches!(competing_lock, Err(TryLockError::WouldBlock)));
+        assert!(reserved.unwrap());
+        assert_eq!(reserve_attempt.unwrap_err().code, ResultCode::BUSY);
+        assert_eq!(admission.unwrap_err().code, ResultCode::BUSY);
+        let adjacent = |role| {
+            inode
                 .path
                 .with_file_name(coordination_name(inode.id, inode.birth, role))
-                .is_dir());
-        }
-        run_test_child(
-            test_child("default_database_gates_fall_back_to_the_database_directory")
-                .env(PEER_DB, &path),
-        );
-        writer.lock(LockLevel::Exclusive).unwrap();
-        writer.unlock(LockLevel::None).unwrap();
+        };
+        assert!(adjacent("pending").is_dir());
+        assert!(!inode.coordination_path("pending").exists());
+        assert!(!adjacent("reserved").exists());
     }
 
     #[test]
@@ -4467,7 +4548,11 @@ mod tests {
         let pending = inode.coordination_path("pending");
         let gate = inode.coordination("pending", true).unwrap();
         gate.try_lock().unwrap();
-        let second = inode.publish_database_gate(&pending).unwrap();
+        let paths = DatabaseGatePaths {
+            primary: &pending,
+            adjacent: None,
+        };
+        let second = inode.publish_database_gate(&pending, &paths).unwrap();
         assert!(matches!(
             second.try_lock_shared(),
             Err(TryLockError::WouldBlock)
