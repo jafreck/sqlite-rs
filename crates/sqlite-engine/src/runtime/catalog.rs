@@ -1827,13 +1827,15 @@ impl DiagnosticHost for ConnectionRuntime {
         self.report_error(ResultCode::CANTOPEN, line, "cannot open database")
     }
 
-    fn progress_check(&mut self, _: &mut Parse<'_>) -> DbResult<()> {
-        // The tokenizer handles parser progress cadence and interruption.
-        if self.db.interrupt.load() {
-            Err(DbError::new(ResultCode::INTERRUPT, "interrupted"))
-        } else {
-            Ok(())
-        }
+    fn progress_check(&mut self, parse: &mut Parse<'_>) -> DbResult<()> {
+        let Some((threshold, callback)) = &self.db.hooks.progress_interrupt else {
+            return util::progress_check(parse, &self.db.interrupt, None);
+        };
+        util::progress_check(
+            parse,
+            &self.db.interrupt,
+            Some((*threshold, &mut || callback())),
+        )
     }
 
     fn error_msg(&mut self, parse: &mut Parse<'_>, error: DbError) {

@@ -2073,6 +2073,29 @@ fn analyze_populates_stat1_and_reloads_planner_estimates() {
 }
 
 #[test]
+fn progress_handler_can_cancel_prepare_during_column_name_resolution() {
+    let mut runtime = memory();
+    let sql = b"SELECT * FROM (SELECT 1 AS x, 2 AS x)";
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    crate::main::part_01::sqlite3_progress_handler(
+        runtime.connection_mut(),
+        1,
+        Some(Arc::new(move || {
+            callback_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        })),
+    );
+
+    let error = runtime.prepare_v2(Some(sql), -1).err().unwrap().error;
+    assert_eq!(error, DbError::new(ResultCode::INTERRUPT, "interrupted"));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    crate::main::part_01::sqlite3_progress_handler(runtime.connection_mut(), 0, None);
+    runtime.exec(Some(sql), None).unwrap();
+}
+
+#[test]
 fn interrupting_a_write_rolls_back_the_transaction_but_interrupting_a_read_does_not() {
     let mut runtime = memory();
     runtime
@@ -3109,6 +3132,35 @@ fn fts5_indexes_and_reconnects_native_sql_documents() {
     assert_eq!(titles, [b"sqlite".to_vec()]);
     assert!(seen.load(std::sync::atomic::Ordering::Relaxed));
     runtime.exec(Some(b"DROP TABLE docs"), None).unwrap();
+    assert_eq!(runtime.close(), ResultCode::OK);
+    assert!(runtime.is_closed());
+}
+
+#[test]
+fn renaming_a_populated_fts5_table_does_not_leave_shadow_statements_open() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(
+                b"CREATE VIRTUAL TABLE docs USING fts5(body);
+                  INSERT INTO docs VALUES ('hello');
+                  ALTER TABLE docs RENAME TO renamed;
+                  INSERT INTO renamed VALUES ('world');",
+            ),
+            None,
+        )
+        .unwrap();
+    let mut rows = Vec::new();
+    runtime
+        .exec(
+            Some(b"SELECT body FROM renamed ORDER BY rowid"),
+            Some(&mut |_, _, values| {
+                rows.push(values.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(rows, [b"hello".to_vec(), b"world".to_vec()]);
     assert_eq!(runtime.close(), ResultCode::OK);
     assert!(runtime.is_closed());
 }

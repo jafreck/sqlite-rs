@@ -723,6 +723,8 @@ impl VmHost for NativeVm<'_, '_> {
 
     fn virtual_rename(&mut self, id: VirtualTableId, name: &[u8]) -> DbResult<()> {
         let instance = self.runtime.vtab_instance(id)?;
+        // Shadow-table DDL can drain schema disconnects while xRename still owns the instance state.
+        vtab::sqlite3_vtab_lock(self.runtime, id)?;
         let legacy = self.runtime.db.flags.contains(ConnectionFlags::LEGACY_ALTER);
         self.runtime.db.flags.insert(ConnectionFlags::LEGACY_ALTER);
         let result = self.runtime.with_vtab_callback(|runtime| instance.rename(runtime, name));
@@ -732,7 +734,8 @@ impl VmHost for NativeVm<'_, '_> {
         if let Some(i) = self.runtime.slot(self.id) {
             self.runtime.db.statements[i] = StatementExpiration::Current;
         }
-        result
+        let unlocked = vtab::sqlite3_vtab_unlock(self.runtime, id);
+        result.and(unlocked)
     }
 
     fn virtual_integrity(&mut self, _: DbId, table: TableId, flags: i32) -> DbResult<Option<Vec<u8>>> {
