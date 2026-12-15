@@ -490,7 +490,7 @@ pub fn close_with_schema(
         let guard = tree.enter(locks)?;
         rollback(&mut tree, &guard, ResultCode::OK, false, false)
     };
-    tree.binding.detach(locks)?;
+    tree.binding.detach(locks, true)?;
     let cache = if tree.binding.sharable {
         remove_from_sharing_list(tree.shared)
     } else {
@@ -1309,7 +1309,12 @@ fn trip_all_cursors_locked(
             sqlite3_btree_clear_cursor(&mut cursor);
             cursor.cell = None;
             cursor.flags &= !(BTCF_VALID_NKEY | BTCF_VALID_OVFL | BTCF_AT_LAST);
-            cursor.state = CursorState::Fault(DbError::new(code, "B-tree cursor invalidated"));
+            let message = if code == ABORT_ROLLBACK {
+                "abort due to ROLLBACK"
+            } else {
+                "B-tree cursor invalidated"
+            };
+            cursor.state = CursorState::Fault(DbError::new(code, message));
         }
         btree_release_all_cursor_pages(shared, &mut cursor);
     }

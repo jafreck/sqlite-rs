@@ -434,13 +434,18 @@ impl ConnectionRuntime {
         result.map(|()| data.rows_processed as usize)
     }
 
-    fn clear_schema_slot(&mut self, db: DbId) -> DbResult<()> {
+    fn check_schema_unlocked(&self) -> DbResult<()> {
         if self.vtabs.schema_lock != 0 {
             return Err(DbError::new(
                 ResultCode::LOCKED,
                 "virtual table constructor holds the schema",
             ));
         }
+        Ok(())
+    }
+
+    fn clear_schema_slot(&mut self, db: DbId) -> DbResult<()> {
+        self.check_schema_unlocked()?;
         self.queue_schema_vtabs(db)?;
         self.catalog.clear(db)?;
         self.db.db_flags.remove(DbFlags::SCHEMA_KNOWN_OK);
@@ -1073,6 +1078,12 @@ impl CompileHost for ConnectionRuntime {
         self.tree(db).map(transaction::page_size)
     }
 
+    fn database_secure_delete(&mut self, db: DbId, mode: Option<u8>) -> DbResult<u8> {
+        let tree = self.tree(db)?;
+        let guard = tree.enter(&self.db.locks)?;
+        transaction::secure_delete(tree, &guard, mode)
+    }
+
     fn set_database_page_size(&mut self, db: DbId, requested: i32) -> DbResult<()> {
         self.db.next_page_size = requested;
         let tree = self.tree(db)?;
@@ -1173,6 +1184,34 @@ impl CompileHost for ConnectionRuntime {
 
     fn temp_store(&self) -> u8 {
         self.db.temp_store
+    }
+
+    fn temp_transaction(&self) -> DbResult<TransactionState> {
+        Ok(mutation::transaction_state(Some(self.tree(DbId::TEMP)?)))
+    }
+
+    fn temp_in_backup(&self) -> DbResult<bool> {
+        Ok(mutation::is_in_backup(self.tree(DbId::TEMP)?))
+    }
+
+    fn close_temp_database(&mut self) -> DbResult<()> {
+        self.check_schema_unlocked()?;
+        let index = DbId::TEMP.index();
+        let tree = self.db.trees[index].take().ok_or_else(stale)?;
+        self.db.databases[index].btree = None;
+        StatementExpiration::expire_all(&mut self.db.statements, false);
+        close_btree_with_schema(
+            &mut self.db.locks,
+            tree,
+            ClosePolicy::NoCheckpoint,
+            &self.db.interrupt,
+            &mut self.catalog,
+        )
+    }
+
+    fn set_temp_store(&mut self, store: u8) -> DbResult<()> {
+        self.db.temp_store = store;
+        Ok(())
     }
 
     fn set_text_encoding(&mut self, encoding: Encoding) -> DbResult<()> {

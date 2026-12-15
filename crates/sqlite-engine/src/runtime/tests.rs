@@ -1281,6 +1281,33 @@ fn attach_and_detach_keep_live_catalogs_aligned() {
 }
 
 #[test]
+fn secure_delete_applies_to_the_selected_databases_and_is_inherited_on_attach() {
+    let mut db = memory();
+    let mut modes = Vec::new();
+    db.exec(
+        Some(
+            b"PRAGMA secure_delete=OFF;
+              ATTACH ':memory:' AS aux;
+              PRAGMA main.secure_delete=ON;
+              PRAGMA aux.secure_delete;
+              PRAGMA secure_delete=FAST;
+              PRAGMA aux.secure_delete;
+              DETACH aux;
+              ATTACH ':memory:' AS aux;
+              PRAGMA aux.secure_delete;
+              PRAGMA aux.secure_delete=OFF;
+              PRAGMA main.secure_delete;",
+        ),
+        Some(&mut |_, _, row| {
+            modes.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(modes, [b"0", b"1", b"0", b"2", b"2", b"2", b"0", b"2"]);
+}
+
+#[test]
 fn replacing_an_attached_image_keeps_its_catalog_slot_live() {
     use storage::memdb::{DeserializeFlags, MemImage, SerializeMode, SerializedBytes};
 
@@ -2107,6 +2134,124 @@ fn deferred_foreign_keys_survive_steps_and_restore_on_savepoint_rollback() {
         .unwrap_err();
     assert_eq!(error.message_bytes(), b"FOREIGN KEY constraint failed");
     assert_eq!(runtime.close(), ResultCode::OK);
+}
+
+#[test]
+fn rollback_to_after_ddl_reports_the_rollback_code_to_a_paused_reader() {
+    for extended in [false, true] {
+        let mut db = memory();
+        db.db.set_extended_results(extended);
+        db.exec(
+            Some(b"CREATE TABLE t(x); INSERT INTO t VALUES (1), (2); SAVEPOINT outer"),
+            None,
+        )
+        .unwrap();
+        let reader = db
+            .prepare_v2(Some(b"SELECT x FROM t"), -1)
+            .unwrap()
+            .statement
+            .unwrap();
+        assert_eq!(db.step(reader).unwrap(), StepOutcome::Row);
+        db.exec(
+            Some(b"SAVEPOINT inner; CREATE TABLE discarded(y); ROLLBACK TO inner"),
+            None,
+        )
+        .unwrap();
+
+        let error = db.step(reader).unwrap_err();
+        assert_eq!(
+            error.code,
+            if extended {
+                ResultCode(516)
+            } else {
+                ResultCode::ABORT
+            }
+        );
+        assert_eq!(error.message_bytes(), b"abort due to ROLLBACK");
+        assert_eq!(db.finalize(reader).unwrap_err(), error);
+        db.exec(Some(b"RELEASE outer"), None).unwrap();
+    }
+}
+
+#[test]
+fn rollback_to_restores_rows_across_nested_savepoints() {
+    let opened = ConnectionRuntime::open(Some(b""));
+    assert_eq!(opened.code, ResultCode::OK);
+    let mut db = opened.connection.unwrap();
+    let mut counts = Vec::new();
+    db.exec(
+        Some(
+            b"PRAGMA page_size=1024;
+              PRAGMA temp_store=MEMORY;
+              BEGIN;
+              CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+              WITH RECURSIVE c(x) AS (VALUES(1) UNION SELECT x+1 FROM c WHERE x<250)
+              INSERT INTO t SELECT x*10, printf('%04d%.800c',x,'*') FROM c;
+              SAVEPOINT outer;
+              SELECT count(*) FROM t;
+              WITH RECURSIVE c(x) AS (VALUES(1) UNION SELECT x+1 FROM c WHERE x<250)
+              INSERT INTO t SELECT x*10+1, printf('%04d%.800c',x,'*') FROM c;
+              ROLLBACK TO outer;
+              SELECT count(*) FROM t;
+              SAVEPOINT inner;
+              WITH RECURSIVE c(x) AS (VALUES(1) UNION SELECT x+1 FROM c WHERE x<10)
+              INSERT INTO t SELECT x*10+2, printf('%04d%.800c',x,'*') FROM c;
+              ROLLBACK TO inner;
+              RELEASE outer;
+              COMMIT;
+              SELECT count(*) FROM t;",
+        ),
+        Some(&mut |_, _, row| {
+            counts.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(counts, [b"250", b"250", b"250"]);
+}
+
+#[test]
+fn temp_store_changes_reset_temp_objects_only_outside_a_transaction() {
+    let mut db = memory();
+    db.exec(
+        Some(b"PRAGMA temp_store=MEMORY; CREATE TABLE persistent(x);
+               INSERT INTO persistent VALUES (7); CREATE TEMP TABLE old_temp(x); BEGIN"),
+        None,
+    )
+    .unwrap();
+    let error = db.exec(Some(b"PRAGMA temp_store=FILE"), None).unwrap_err();
+    assert_eq!(
+        error,
+        DbError::new(
+            ResultCode::ERROR,
+            "temporary storage cannot be changed from within a transaction"
+        ),
+    );
+    db.exec(Some(b"SELECT * FROM old_temp; COMMIT"), None)
+        .unwrap();
+    let saved = db
+        .prepare_v2(Some(b"SELECT * FROM old_temp"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    db.exec(Some(b"PRAGMA temp_store=FILE"), None).unwrap();
+    assert_eq!(
+        db.step(saved).unwrap_err().message_bytes(),
+        b"no such table: old_temp"
+    );
+    assert_eq!(db.finalize(saved).unwrap_err().code, ResultCode::ERROR);
+
+    let mut values = Vec::new();
+    db.exec(
+        Some(b"PRAGMA temp_store; CREATE TEMP TABLE new_temp AS SELECT x FROM persistent;
+               SELECT x FROM new_temp"),
+        Some(&mut |_, _, row| {
+            values.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(values, [b"1", b"7"]);
 }
 
 #[test]

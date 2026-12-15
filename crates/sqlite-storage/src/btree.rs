@@ -94,14 +94,14 @@ impl Binding {
         guard.check(self.connection, self.tree)
     }
 
-    fn detach(self, locks: &mut BtreeLocks) -> DbResult<()> {
+    fn detach(self, locks: &mut BtreeLocks, closing: bool) -> DbResult<()> {
         if self.connection != locks.connection_id() {
             return Err(DbError::new(
                 ResultCode::MISUSE,
                 "B-tree belongs to another connection",
             ));
         }
-        locks.detach(self.tree)
+        locks.detach(self.tree, closing)
     }
 }
 
@@ -144,7 +144,7 @@ impl Btree {
                 self,
             ));
         }
-        self.binding.detach(locks).map_err(|error| (error, self))
+        self.binding.detach(locks, false).map_err(|error| (error, self))
     }
 
     pub fn enter<'a>(&self, locks: &'a BtreeLocks) -> DbResult<BtreeGuard<'a>> {
@@ -487,11 +487,11 @@ mod tests {
         other.attach(Arc::clone(&gate), true).unwrap();
 
         assert_eq!(
-            binding.detach(&mut other).unwrap_err().code,
+            binding.detach(&mut other, false).unwrap_err().code,
             ResultCode::MISUSE
         );
         drop(binding.enter(&owner).unwrap());
-        binding.detach(&mut owner).unwrap();
+        binding.detach(&mut owner, false).unwrap();
         assert!(binding.enter(&owner).is_err());
         owner.attach(gate, true).unwrap();
     }

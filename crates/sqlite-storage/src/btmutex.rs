@@ -102,6 +102,7 @@ struct Attachment {
     attached_at: u64,
     sharable: bool,
     wanted: usize,
+    snapshot_wanted: usize,
     locked: bool,
 }
 
@@ -223,16 +224,22 @@ impl BtreeLocks {
                 attached_at,
                 sharable,
                 wanted: 0,
+                snapshot_wanted: 0,
                 locked: false,
             },
         );
         Ok(())
     }
 
-    pub(super) fn detach(&mut self, id: BtreeId) -> DbResult<()> {
+    pub(super) fn detach(&mut self, id: BtreeId, closing: bool) -> DbResult<()> {
         let mut registry = self.admission.registry()?;
         let at = attached_at(&registry.attachments, id)?;
-        if registry.attachments[at].wanted != 0 {
+        let entry = &registry.attachments[at];
+        // All-tree guards release only surviving entries. Explicit guards must
+        // still be released before closing, as must any shared-cache lock.
+        if entry.wanted != 0
+            && !(closing && !entry.sharable && entry.wanted == entry.snapshot_wanted)
+        {
             return Err(DbError::new(ResultCode::MISUSE, "B-tree lock is held"));
         }
         registry.attachments.remove(at);
@@ -328,6 +335,7 @@ impl BtreeAdmission {
         let through = registry.last_attachment;
         for at in 0..registry.attachments.len() {
             self.enter_at(&mut registry.attachments, at);
+            registry.attachments[at].snapshot_wanted += 1;
         }
         Ok(self.guard(&mut registry, Scope::AllThrough(through)))
     }
@@ -383,8 +391,7 @@ impl BtreeAdmission {
 enum Scope {
     One(BtreeId),
     Selected(Vec<BtreeId>),
-    // Held attachments cannot be removed. The sequence captures the exact
-    // all-tree snapshot without allocating during legacy enter_all().
+    // The sequence captures surviving entries from the original snapshot.
     AllThrough(u64),
 }
 
@@ -448,6 +455,7 @@ impl Drop for BtreeGuard<'_> {
             Scope::AllThrough(_) => {
                 for attachment in all {
                     if self.scope.includes(attachment) {
+                        attachment.snapshot_wanted -= 1;
                         self.admission.leave(attachment);
                     }
                 }
@@ -490,9 +498,37 @@ mod tests {
         drop(outer);
         assert_eq!(gate.owner.lock().unwrap().current, None);
         assert_eq!(gate.last_connection(), Some(id));
-        locks.detach(gate.id()).unwrap();
+        locks.detach(gate.id(), false).unwrap();
         assert!(matches!(locks.enter_handle(id, gate.id()), Err(error)
             if error.code == ResultCode::MISUSE));
+    }
+
+    #[test]
+    fn private_close_can_remove_a_snapshot_entry_but_not_an_explicit_admission() {
+        let private = Arc::new(BtreeMutex::default());
+        let shared = Arc::new(BtreeMutex::default());
+        let mut locks = connect(&[&shared]);
+        locks.attach(Arc::clone(&private), false).unwrap();
+        let admission = locks.admission_handle();
+        let all = admission.enter_all().unwrap();
+        let nested_all = admission.enter_all().unwrap();
+        let selected = admission
+            .enter_handle(locks.connection_id(), private.id())
+            .unwrap();
+        assert_eq!(
+            locks.detach(private.id(), true).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        drop(selected);
+        assert_eq!(
+            locks.detach(shared.id(), true).unwrap_err().code,
+            ResultCode::MISUSE
+        );
+        locks.detach(private.id(), true).unwrap();
+        drop(nested_all);
+        all.check(locks.connection_id(), shared.id()).unwrap();
+        drop(all);
+        assert_eq!(shared.owner.lock().unwrap().current, None);
     }
 
     #[test]
