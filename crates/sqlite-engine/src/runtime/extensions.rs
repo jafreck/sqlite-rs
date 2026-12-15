@@ -12,7 +12,7 @@ use fts3_fts4::fts3int::{Fts3AuxRegistry, Fts3SharedRegistry};
 use fts5::table::callbacks::{Fts5ApiHandle, Fts5AuxiliaryId, Fts5InitHost, Fts5RegistrationApi};
 use fts5::vocab::{Fts5VocabModule, Fts5VocabRegistry};
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use storage::btmutex::BtreeGuard;
 use storage::btree::Btree;
 use vm::vdbeaux::part_02::StatementExpiration;
@@ -78,6 +78,20 @@ impl Lifecycle {
 }
 
 impl ConnectionRuntime {
+    pub(super) fn invoke_rtree_scalar(
+        &mut self,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+    ) -> DbResult<Option<Value>> {
+        if matches!(&function.implementation, FunctionImplementation::Scalar(step)
+            if Arc::ptr_eq(step, rtree_check_step()))
+        {
+            rtree::rtreecheck(self, args).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// The same registry used by `fts3_tokenizer()` and the FTS3/4 modules.
     pub fn fts3_tokenizers(&self) -> DbResult<Arc<TokenizerRegistry>> {
         let wrapper = self
@@ -162,6 +176,13 @@ impl ConnectionRuntime {
 
 fn no_fts5() -> DbError {
     unsupported("FTS5 is not initialized")
+}
+
+fn rtree_check_step() -> &'static FunctionStep {
+    static STEP: OnceLock<FunctionStep> = OnceLock::new();
+    STEP.get_or_init(|| Arc::new(|context, _| {
+        context.set_error(DbError::new(ResultCode::INTERNAL, "rtreecheck requires a live connection"));
+    }))
 }
 
 struct NativeTokenizer;
@@ -359,6 +380,25 @@ impl rtree::Registry for Registrations<'_> {
         scalar: rtree::RtreeScalar,
         destructor: Option<Arc<FuncDestructor>>,
     ) -> DbResult<()> {
+        if matches!(scalar, rtree::RtreeScalar::Check) {
+            let registrations = self.db.function_registrations();
+            let statements = registrations.statements;
+            return registrations.functions.create_builtin_override(
+                super::super::builtins(),
+                FuncDef {
+                    name: Arc::from(copy_bytes(name)?),
+                    arity,
+                    encoding: Encoding::Utf8,
+                    flags: SQLITE_FUNC_NATIVE_SCOPED,
+                    implementation: FunctionImplementation::Scalar(Arc::clone(rtree_check_step())),
+                    destructor,
+                },
+                encoding,
+                registrations.active,
+                registrations.prefer_builtin,
+                || StatementExpiration::expire_all(statements.iter_mut(), false),
+            );
+        }
         let encoding = match encoding {
             FunctionEncoding::Any => 5,
             FunctionEncoding::One(enc) => enc as u32,

@@ -9,7 +9,7 @@ use crate::library::{
 use crate::sqlite3::*;
 use core::malloc::{LookasideBacking, LookasideBuffer};
 use core::printf::{self, FormattedString, NativePrintfArguments, PrintfArg};
-use core::sqliteint::{DbError, DbResult, ResultCode};
+use core::sqliteint::{DbError, DbResult, PageCacheBacking, ResultCode};
 use engine::main::{
     part_01 as main,
     part_02::{self, TestControl},
@@ -17,7 +17,7 @@ use engine::main::{
 use std::arch::naked_asm;
 use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_void};
-use std::{ptr, slice, sync::Arc};
+use std::{ptr, slice, sync::{Arc, Mutex}};
 
 #[path = "page_cache.rs"]
 mod page_cache;
@@ -593,6 +593,57 @@ impl LookasideBacking for Lookaside {
     }
 }
 
+struct CPageCacheBuffer {
+    address: CallbackArg,
+    size: usize,
+    initialized: Vec<Mutex<bool>>,
+}
+
+impl PageCacheBacking for CPageCacheBuffer {
+    fn with_slot(&self, index: usize, len: usize, visit: &mut dyn FnMut(&mut [u8])) {
+        assert!(len <= self.size);
+        let mut initialized = self.initialized[index].lock().expect("C page cache slot");
+        // The application lends the aligned buffer while SQLite is initialized.
+        // Slots are disjoint, and the slot guard excludes concurrent visits.
+        unsafe {
+            let slot = self.address.get().cast::<u8>().add(index * self.size);
+            if !*initialized {
+                slot.write_bytes(0, self.size);
+                *initialized = true;
+            }
+            visit(slice::from_raw_parts_mut(slot, len));
+        }
+    }
+}
+
+fn page_cache_buffer(
+    address: *mut c_void,
+    size: i32,
+    count: i32,
+) -> DbResult<Arc<dyn PageCacheBacking>> {
+    let size = size.max(0) as usize & !7;
+    let count = if size == 0 { 0 } else { count.max(0) as usize };
+    if count != 0
+        && (!address.addr().is_multiple_of(8)
+            || size
+                .checked_mul(count)
+                .is_none_or(|length| length > isize::MAX as usize))
+    {
+        return Err(DbError::new(
+            ResultCode::MISUSE,
+            "invalid C page cache buffer",
+        ));
+    }
+    let mut initialized = Vec::new();
+    initialized.try_reserve_exact(count)?;
+    initialized.resize_with(count, || Mutex::new(false));
+    Ok(Arc::new(CPageCacheBuffer {
+        address: CallbackArg(address),
+        size,
+        initialized,
+    }))
+}
+
 unsafe extern "C" fn config(op: c_int, list: *mut RawVaList) -> c_int {
     use main::LibraryConfig;
     type Log = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
@@ -646,7 +697,13 @@ unsafe extern "C" fn config(op: c_int, list: *mut RawVaList) -> c_int {
                 let size = args.next(false);
                 let count = args.next(false);
                 if !buffer.is_null() {
-                    LibraryConfig::Unsupported
+                    match page_cache_buffer(buffer, size, count) {
+                        Ok(buffer) => LibraryConfig::ExternalPageCacheBuffer { buffer, size, count },
+                        Err(error) => {
+                            log(error.code, error.message_bytes());
+                            return error.code.0;
+                        }
+                    }
                 } else {
                     LibraryConfig::PageCacheBuffer { buffer: None, size, count }
                 }

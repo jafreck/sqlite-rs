@@ -8,12 +8,12 @@ use super::{
     SQLITE_DEFAULT_JOURNAL_SIZE_LIMIT,
 };
 use crate::bitvec::Bitvec;
-use crate::memjournal::{journal_open, mem_journal_open, JournalFile};
+use crate::memjournal::{journal_open, mem_journal_open, pager_journal_open, JournalFile};
 use crate::pcache::{
     PCache, PGHDR_DIRTY, PGHDR_DONT_WRITE, PGHDR_MMAP, PGHDR_NEED_SYNC, PGHDR_WRITEABLE,
 };
 use crate::pcache1::PCacheGlobal;
-use crate::wal::{part_01::WriteAheadLog, ExclusiveMode, Wal};
+use crate::wal::{part_01::WriteAheadLog, ExclusiveMode};
 use core::fault::{begin_benign_malloc, end_benign_malloc};
 use core::global::SQLITE3_CONFIG;
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
@@ -29,8 +29,8 @@ use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use vfs::os::{
-    os_access, os_delete, os_full_pathname, os_open, Access, FileControl, LockLevel, OpenFlags,
-    OsFile, SyncFlags, Vfs, IOERR_LOCK, IOERR_MMAP, IOERR_SHORT_READ, IOERR_WRITE,
+    os_access, os_delete, os_full_pathname, os_open_with_pager_names, Access, FileControl, LockLevel,
+    OpenFlags, OsFile, PagerFileKind, SyncFlags, Vfs, IOERR_LOCK, IOERR_MMAP, IOERR_SHORT_READ, IOERR_WRITE,
 };
 
 const IOCAP_POWERSAFE_OVERWRITE: u32 = 0x1000;
@@ -237,7 +237,6 @@ impl PagerAccess {
         let mut no_lock = temporary;
         let mut page_size = SQLITE_DEFAULT_PAGE_SIZE;
         let mut memory_vfs = false;
-        let mut file = None;
         let filename = match filename {
             Some(name) if memory => Some(copy_name(&name.path, b"", name)?),
             Some(name) => {
@@ -257,39 +256,51 @@ impl PagerAccess {
                         "database journal path is too long",
                     ));
                 }
-                let name = copy_name(bytes, b"", name)?;
-                let immutable = uri_boolean(&name, b"immutable");
-                let open_flags = if immutable {
-                    OpenFlags::from_bits(
-                        (vfs_flags.bits() & !(OpenFlags::READ_WRITE | OpenFlags::CREATE).bits())
-                            | OpenFlags::READ_ONLY.bits(),
-                    )
-                } else {
-                    vfs_flags
-                };
-                let (opened, actual) = os_open(vfs.as_ref(), Some(&name), open_flags)?;
-                memory_vfs = !immutable && actual.contains(OPEN_MEMORY);
-                read_only = immutable || actual.contains(OpenFlags::READ_ONLY);
-                if !read_only {
-                    page_size = page_size
-                        .max(device_sector_size(&opened).min(SQLITE_MAX_DEFAULT_PAGE_SIZE));
-                }
-                temporary = immutable || opened.device_characteristics() & IOCAP_IMMUTABLE != 0;
-                read_only |= temporary;
-                no_lock = temporary || uri_boolean(&name, b"nolock");
-                file = Some(opened);
-                Some(name)
+                Some(copy_name(bytes, b"", name)?)
             }
             None => None,
         };
-        let journal_name = filename
+        let journal = filename
             .as_ref()
             .map(|n| copy_name(&n.path, b"-journal", n))
             .transpose()?;
-        let wal_name = filename
+        let wal = filename
             .as_ref()
             .map(|n| copy_name(&n.path, b"-wal", n))
             .transpose()?;
+        let filenames = Arc::new(PagerFilenames {
+            database: filename,
+            journal,
+            wal,
+            hide_database: memory || super::commit::is_builtin_memdb_vfs(&vfs),
+        });
+        let mut file = if memory {
+            None
+        } else if let Some(names) = filenames.for_open(PagerFileKind::Database) {
+            let name = names.database;
+            let immutable = uri_boolean(name, b"immutable");
+            let open_flags = if immutable {
+                OpenFlags::from_bits(
+                    (vfs_flags.bits() & !(OpenFlags::READ_WRITE | OpenFlags::CREATE).bits())
+                        | OpenFlags::READ_ONLY.bits(),
+                )
+            } else {
+                vfs_flags
+            };
+            let (opened, actual) = os_open_with_pager_names(vfs.as_ref(), names, open_flags)?;
+            memory_vfs = !immutable && actual.contains(OPEN_MEMORY);
+            read_only = immutable || actual.contains(OpenFlags::READ_ONLY);
+            if !read_only {
+                page_size =
+                    page_size.max(device_sector_size(&opened).min(SQLITE_MAX_DEFAULT_PAGE_SIZE));
+            }
+            temporary = immutable || opened.device_characteristics() & IOCAP_IMMUTABLE != 0;
+            read_only |= temporary;
+            no_lock = temporary || uri_boolean(name, b"nolock");
+            Some(opened)
+        } else {
+            None
+        };
         let sector_size = if temporary {
             512
         } else {
@@ -313,17 +324,11 @@ impl PagerAccess {
         scratch.resize(page_size.get() as usize + 8, 0);
         let cache = make_cache(page_size.get() as usize, extra_size, !memory)?;
         let full_sync = !temporary && SQLITE_DEFAULT_SYNCHRONOUS >= 2;
-        let hide_database = memory || super::commit::is_builtin_memdb_vfs(&vfs);
         Ok(Self {
             vfs,
             vfs_flags,
             file: file.map(|f| Arc::new(Mutex::new(f))),
-            filenames: Arc::new(PagerFilenames {
-                database: filename,
-                journal: journal_name,
-                wal: wal_name,
-                hide_database,
-            }),
+            filenames,
             database_id: PagerFileIdentity::new(),
             rollback_id: PagerFileIdentity::new(),
             wal_id: None,
@@ -477,9 +482,9 @@ impl PagerAccess {
         let mut first = [0];
         let result = match &mut self.journal {
             Some(journal) => journal.read(0, &mut first),
-            None => match os_open(
+            None => match os_open_with_pager_names(
                 self.vfs.as_ref(),
-                self.filenames.journal(),
+                self.filenames.for_open(PagerFileKind::Journal).expect("named rollback journal"),
                 OpenFlags::READ_ONLY | OpenFlags::MAIN_JOURNAL,
             ) {
                 Ok((mut file, _)) => file.read(0, &mut first),
@@ -502,9 +507,9 @@ impl PagerAccess {
         {
             return Ok(());
         }
-        let (file, out) = os_open(
+        let (file, out) = os_open_with_pager_names(
             self.vfs.as_ref(),
-            Some(name),
+            self.filenames.for_open(PagerFileKind::Journal).expect("named rollback journal"),
             OpenFlags::READ_WRITE | OpenFlags::MAIN_JOURNAL,
         )?;
         if out.contains(OpenFlags::READ_ONLY) {
@@ -614,14 +619,14 @@ impl PagerAccess {
             .file
             .as_ref()
             .ok_or_else(|| DbError::new(ResultCode::MISUSE, "WAL has no database file"))?;
-        let name = self
+        let names = self
             .filenames
-            .wal()
+            .for_open(PagerFileKind::Wal)
             .ok_or_else(|| DbError::new(ResultCode::MISUSE, "WAL has no filename"))?;
-        self.wal = Some(Box::new(WriteAheadLog::open(
+        self.wal = Some(Box::new(WriteAheadLog::open_pager(
             Arc::clone(&self.vfs),
             Arc::clone(db),
-            name,
+            names,
             exclusive,
             self.journal_size_limit,
         )?));
@@ -1030,10 +1035,9 @@ impl PagerAccess {
                                 statement_spill(),
                             )?
                         } else {
-                            let name = self.filenames.journal().expect("named rollback journal");
-                            journal_open(
+                            pager_journal_open(
                                 Arc::clone(&self.vfs),
-                                Some(copy_name(&name.path, b"", name)?),
+                                Arc::clone(&self.filenames),
                                 flags | OpenFlags::MAIN_JOURNAL,
                                 ROLLBACK_JOURNAL_BUFFER,
                             )?
@@ -1328,7 +1332,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use vfs::os::{
-        vfs_register, FullPath, IoMethods, ShmLock, ShmMapping, ShmRegion, VfsEntropy,
+        os_open, vfs_register, FullPath, IoMethods, ShmLock, ShmMapping, ShmRegion, VfsEntropy,
         IOERR_ACCESS, IOERR_FSTAT, IOERR_FSYNC, IOERR_SHMMAP, IOERR_UNLOCK,
     };
 

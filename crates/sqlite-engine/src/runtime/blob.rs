@@ -3,6 +3,7 @@ use crate::vdbeblob::{self, BlobHost, BlobPreUpdate, Incrblob};
 use core::sqliteint::{
     BlobId, BlobMode, DbError, DbId, DbResult, ResultCode, StatementId, TableId,
 };
+use std::sync::Arc;
 use storage::btmutex::BtreeGuard;
 use storage::btree::Btree;
 use vm::vdbeapi::Statement;
@@ -159,9 +160,18 @@ impl BlobHost for ConnectionRuntime {
     ) -> DbResult<T> {
         let admission = self.db.locks.admission_handle();
         let guard = admission.enter_all()?;
-        let preupdate = match (write_table, self.db.hooks.pre_update.clone()) {
+        let hook = self.db.hooks.pre_update.clone();
+        let scoped = hook.as_ref().filter(|hook| self.is_scoped_preupdate(hook));
+        let captured = scoped.map(|_| Arc::new(std::sync::Mutex::new(None)));
+        let preupdate = match (write_table, hook.as_ref()) {
             (Some(table), Some(hook)) => Some(BlobPreUpdate {
-                hook,
+                hook: captured.as_ref().map_or_else(|| Arc::clone(hook), |captured| {
+                    let captured = Arc::clone(captured);
+                    Arc::new(move |event| {
+                        *captured.lock().expect("BLOB preupdate snapshot") =
+                            Some(super::session::OwnedPreUpdate::copy(event));
+                    })
+                }),
                 database: &self.db.databases[database.index()].schema_name,
                 table: self.catalog.table(table)?,
                 encoding: self.db.collations.encoding(),
@@ -178,7 +188,15 @@ impl BlobHost for ConnectionRuntime {
             .ok_or_else(|| {
                 DbError::new(ResultCode::SCHEMA, "BLOB database is no longer available")
             })?;
-        run(tree, &guard, preupdate)
+        let result = run(tree, &guard, preupdate);
+        if let Some((hook, captured)) = scoped.zip(captured) {
+            let event = captured.lock().expect("BLOB preupdate snapshot").take();
+            if let Some(event) = event {
+                let delivered = event.and_then(|event| self.invoke_scoped_preupdate(hook, event));
+                return result.and_then(|value| delivered.map(|()| value));
+            }
+        }
+        result
     }
 
     fn blob_api_exit(&mut self, code: ResultCode) -> ResultCode {

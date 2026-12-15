@@ -1108,11 +1108,11 @@ fn index(
                 }
             }
             let skip_delete = with_index_source(host, source, |host| {
-                let IndexAccess {
+                let (IndexAccess {
                     tree,
                     guard,
                     records,
-                } = host.index_access(source)?;
+                }, busy) = host.index_insert_access(source)?;
                 if let Some(index) = new_key {
                     if !registers[index].is_null() {
                         let size = cursor.payload_size(tree, guard)?;
@@ -1127,7 +1127,7 @@ fn index(
                     }
                 }
                 with_index_ops(records, |ops| {
-                    mutation::delete(tree, guard, cursor, BTREE_AUXDELETE, Some(ops))
+                    mutation::delete_with_busy(tree, guard, cursor, BTREE_AUXDELETE, Some(ops), busy)
                 })?;
                 Ok(false)
             })?;

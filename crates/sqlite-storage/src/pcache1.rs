@@ -8,7 +8,7 @@ use core::fault::{begin_benign_malloc, end_benign_malloc};
 use core::global::SQLITE3_CONFIG;
 use core::malloc::{heap_nearly_full, malloc_init, sqlite3_malloc64, Allocation};
 use core::mutex::{mutex_alloc, MutexHandle, SQLITE_MUTEX_STATIC_PMEM};
-use core::sqliteint::{DbError, DbResult, ResultCode, SQLITE_DEFAULT_PCACHE_INITSZ};
+use core::sqliteint::{DbError, DbResult, PageCacheBacking, ResultCode, SQLITE_DEFAULT_PCACHE_INITSZ};
 use core::status::{
     global_status, set_page_cache_mutex, SQLITE_STATUS_PAGECACHE_OVERFLOW,
     SQLITE_STATUS_PAGECACHE_SIZE, SQLITE_STATUS_PAGECACHE_USED,
@@ -53,6 +53,7 @@ enum FreeSlots {
         bytes: Allocation,
         free: Vec<usize>,
     },
+    External(Vec<usize>),
 }
 
 struct SlotPool {
@@ -60,6 +61,7 @@ struct SlotPool {
     reserve: usize,
     status: Option<MutexHandle>,
     slots: Mutex<FreeSlots>,
+    external: Option<Arc<dyn PageCacheBacking>>,
 }
 
 impl SlotPool {
@@ -74,12 +76,14 @@ impl SlotPool {
         let count = match &slots {
             FreeSlots::Configured { free, .. } => free.len(),
             FreeSlots::Bulk { free, .. } => free.len(),
+            FreeSlots::External(free) => free.len(),
         };
         Self {
             size,
             reserve: if count > 90 { 10 } else { count / 10 + 1 },
             status: None,
             slots: Mutex::new(slots),
+            external: None,
         }
     }
 
@@ -94,8 +98,9 @@ impl SlotPool {
                 (slot.index, Some(slot.bytes))
             }
             FreeSlots::Bulk { free, .. } => (free.pop()?, None),
+            FreeSlots::External(free) => (free.pop()?, None),
         };
-        if lease.is_some() {
+        if lease.is_some() || self.external.is_some() {
             global_status().highwater(SQLITE_STATUS_PAGECACHE_SIZE, len as i64);
             global_status().up(SQLITE_STATUS_PAGECACHE_USED, 1);
         }
@@ -115,6 +120,7 @@ impl SlotPool {
         let available = match &*slots {
             FreeSlots::Configured { free, .. } => free.len(),
             FreeSlots::Bulk { free, .. } => free.len(),
+            FreeSlots::External(free) => free.len(),
         };
         available < self.reserve
     }
@@ -152,6 +158,14 @@ impl PageBuffer {
                 index,
                 lease: None,
             } => {
+                if let Some(external) = &pool.external {
+                    let mut f = Some(f);
+                    let mut result = None;
+                    external.with_slot(*index, self.len, &mut |bytes| {
+                        result = Some(f.take().expect("single slot visit")(bytes));
+                    });
+                    return result.expect("external slot was visited");
+                }
                 let mut slots = pool.slots.lock().expect("page buffer pool lock");
                 let FreeSlots::Bulk { bytes, .. } = &mut *slots else {
                     unreachable!("configured slots own their bytes");
@@ -181,6 +195,10 @@ impl Drop for PageBuffer {
                         global_status().down(SQLITE_STATUS_PAGECACHE_USED, 1);
                     }
                     FreeSlots::Bulk { free, .. } => free.push(*index),
+                    FreeSlots::External(free) => {
+                        free.push(*index);
+                        global_status().down(SQLITE_STATUS_PAGECACHE_USED, 1);
+                    }
                 }
             }
         }
@@ -198,6 +216,9 @@ struct BufferConfig {
 impl BufferConfig {
     fn take_pool_bytes(&mut self) -> Option<Vec<u8>> {
         let pool = Arc::into_inner(self.pool.take()?).expect("no live page buffer slots");
+        if pool.external.is_some() {
+            return None;
+        }
         let FreeSlots::Configured { mut original, free } =
             pool.slots.into_inner().expect("page buffer pool lock")
         else {
@@ -416,6 +437,7 @@ impl CacheBackendFactory for BuiltinFactory {
     fn initialize(&self) -> DbResult<()> {
         malloc_init()?;
         let status = mutex_alloc(SQLITE_MUTEX_STATIC_PMEM)?;
+        let use_external = configured_backend().is_none();
         let mut memory = self.memory.lock().expect("built-in page cache lock");
         if memory.is_some() {
             return Err(DbError::new(
@@ -433,10 +455,20 @@ impl CacheBackendFactory for BuiltinFactory {
             .get_mut()
             .expect("page cache buffer setup lock");
         let mut config = SQLITE3_CONFIG.write().expect("SQLite configuration lock");
-        if config.page_buffer.is_some() && !config.core_mutex {
+        let external = config.external_page_buffer.as_ref();
+        if (config.page_buffer.is_some() || (use_external && external.is_some())) && !config.core_mutex {
             cache.unified = Some(Arc::new(Mutex::new(SharedLru::default())));
         }
-        if let Some(bytes) = config.page_buffer.as_ref() {
+        if let Some(external) = external {
+            buffer.bulk_pages = 0;
+            if use_external && config.page_count > 0 && config.page_size >= 8 {
+                let free = SlotPool::free_slots(config.page_count as usize)?;
+                let mut pool = SlotPool::new(FreeSlots::External(free), config.page_size as usize & !7);
+                pool.status = cache.status.clone();
+                pool.external = Some(Arc::clone(external));
+                buffer.pool = Some(Arc::new(pool));
+            }
+        } else if let Some(bytes) = config.page_buffer.as_ref() {
             buffer.bulk_pages = 0;
             if config.page_count > 0 {
                 let (size, free) = PCacheGlobal::prepare_buffer(

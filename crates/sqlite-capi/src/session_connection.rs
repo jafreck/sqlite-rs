@@ -1,4 +1,4 @@
-//! Connection services for changeset apply and schema-aware changegroups.
+//! Connection services for session capture, changeset apply and schema-aware changegroups.
 
 use crate::connection::Handle;
 use crate::library::log;
@@ -41,6 +41,18 @@ impl SessionConnection {
             filter_error: Mutex::default(),
             apply_error: Mutex::default(),
         })
+    }
+
+    pub(super) fn with_capture_admission<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _admission = self.db.admit();
+        work()
+    }
+
+    pub(super) fn capture_filter_result(&self) -> DbResult<()> {
+        match &*self.filter_error.lock().expect("session table filter error") {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn with_rebase_savepoint<T>(&self, apply: impl FnOnce() -> DbResult<T>) -> DbResult<T> {
@@ -216,7 +228,12 @@ impl SessionHost for SessionConnection {
     }
 
     fn set_preupdate_hook(&self, hook: Option<PreUpdateHook>) {
-        main::sqlite3_preupdate_hook(self.db.lock().runtime.connection_mut(), hook);
+        if let Err(error) = self.db.lock().runtime.with_session_scope(|scope| {
+            scope.replace_scoped_preupdate_hook(hook);
+            Ok(())
+        }) {
+            log(error.code, error.message_bytes());
+        }
     }
 
     fn table_xinfo(&self, database: &[u8], table: &[u8]) -> DbResult<Option<Vec<SessionColumn>>> {

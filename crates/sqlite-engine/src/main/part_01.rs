@@ -271,6 +271,11 @@ pub enum LibraryConfig<'a> {
         size: i32,
         count: i32,
     },
+    ExternalPageCacheBuffer {
+        buffer: Arc<dyn core::sqliteint::PageCacheBacking>,
+        size: i32,
+        count: i32,
+    },
     PageCacheHeaderSize(&'a mut i32),
     LegacyPageCache,
     GetLegacyPageCache,
@@ -336,6 +341,13 @@ pub fn sqlite3_config(request: LibraryConfig<'_>) -> DbResult<()> {
                     count,
                 } => {
                     config.page_buffer = buffer.filter(|_| count != 0);
+                    config.external_page_buffer = None;
+                    config.page_size = size;
+                    config.page_count = count;
+                }
+                ExternalPageCacheBuffer { buffer, size, count } => {
+                    config.page_buffer = None;
+                    config.external_page_buffer = Some(buffer);
                     config.page_size = size;
                     config.page_count = count;
                 }

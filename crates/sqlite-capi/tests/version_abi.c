@@ -35,6 +35,21 @@ static void check_memory_api(void) {
     assert(sqlite3_memory_highwater(0) >= baseline + (sqlite3_int64)size);
 }
 
+static void deprecated_alarm(void *arg, sqlite3_int64 used, int requested) {
+    (void)used;
+    (void)requested;
+    ++*(int *)arg;
+}
+
+static void check_deprecated_exports(void) {
+    int calls = 0;
+    assert(sqlite3_global_recover() == SQLITE_OK);
+    assert(sqlite3_memory_alarm(deprecated_alarm, &calls, 1) == SQLITE_OK);
+    void *block = sqlite3_malloc(256);
+    assert(block != NULL && calls == 0);
+    sqlite3_free(block);
+}
+
 static void check_extended_result_codes(void) {
     sqlite3 *db = NULL;
     assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
@@ -1144,6 +1159,7 @@ static void check_rtree_queries(void) {
 static sqlite3_mutex_methods base_mutexes;
 static int configured_mutex_inits;
 static int configured_recursive_mutexes;
+static int configured_vfs3_mutexes;
 
 static int configured_mutex_init(void) {
     ++configured_mutex_inits;
@@ -1152,6 +1168,7 @@ static int configured_mutex_init(void) {
 
 static sqlite3_mutex *configured_mutex_alloc(int kind) {
     if (kind == SQLITE_MUTEX_RECURSIVE) ++configured_recursive_mutexes;
+    if (kind == SQLITE_MUTEX_STATIC_VFS3) ++configured_vfs3_mutexes;
     return base_mutexes.xMutexAlloc(kind);
 }
 
@@ -1184,10 +1201,45 @@ static void check_mutex_configuration(void) {
     sqlite3_mutex_leave(mutex);
     sqlite3_mutex_leave(mutex);
     assert(sqlite3_close(db) == SQLITE_OK);
+    sqlite3_mutex *first = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_VFS3);
+    assert(first && first == sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_VFS3));
+    int allocations = configured_vfs3_mutexes;
+    assert(sqlite3_shutdown() == SQLITE_OK);
+    assert(sqlite3_initialize() == SQLITE_OK);
+    assert(sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_VFS3));
+    assert(configured_vfs3_mutexes > allocations);
     assert(sqlite3_shutdown() == SQLITE_OK);
     assert(sqlite3_config(SQLITE_CONFIG_MUTEX, &before) == SQLITE_OK);
     assert(sqlite3_config(SQLITE_CONFIG_GETMUTEX, &configured) == SQLITE_OK);
     assert(configured.xMutexAlloc == NULL);
+}
+
+static void check_caller_page_cache(void) {
+    enum { SLOT_SIZE = 8192, SLOT_COUNT = 4 };
+    static sqlite3_uint64 pool[SLOT_SIZE * SLOT_COUNT / sizeof(sqlite3_uint64)];
+    memset(pool, 0xAB, sizeof(pool));
+    assert(sqlite3_config(SQLITE_CONFIG_PAGECACHE, pool, SLOT_SIZE, SLOT_COUNT) == SQLITE_OK);
+    sqlite3 *db = NULL;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(sqlite3_exec(db, "CREATE TABLE cache_probe(x);"
+                       "WITH rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<8)"
+                       "INSERT INTO cache_probe SELECT zeroblob(3600) FROM rows",
+                       NULL, NULL, NULL) == SQLITE_OK);
+    int used, high;
+    assert(sqlite3_status(SQLITE_STATUS_PAGECACHE_USED, &used, &high, 0) == SQLITE_OK);
+    assert(used > 0 && used <= SLOT_COUNT);
+    int overflow;
+    assert(sqlite3_status(SQLITE_STATUS_PAGECACHE_OVERFLOW, &overflow, &high, 0) == SQLITE_OK);
+    assert(overflow > 0);
+    sqlite3_uint64 untouched = UINT64_C(0xABABABABABABABAB);
+    int touched = 0;
+    for (size_t i = 0; i < sizeof(pool) / sizeof(*pool); ++i) {
+        if (pool[i] != untouched) touched = 1;
+    }
+    assert(touched);
+    assert(sqlite3_close(db) == SQLITE_OK);
+    assert(sqlite3_shutdown() == SQLITE_OK);
+    assert(sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0, 0) == SQLITE_OK);
 }
 
 int main(int argc, char **argv) {
@@ -1217,8 +1269,10 @@ int main(int argc, char **argv) {
     int (*volatile os_end_symbol)(void) = sqlite3_os_end;
     assert(os_init_symbol != NULL && os_end_symbol != NULL);
     check_mutex_configuration();
+    check_caller_page_cache();
     assert(sqlite3_initialize() == SQLITE_OK);
     check_memory_api();
+    check_deprecated_exports();
     check_extended_result_codes();
     check_diagnostic_text();
     check_statement_api();

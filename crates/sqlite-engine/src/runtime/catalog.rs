@@ -484,6 +484,50 @@ impl ConnectionRuntime {
         self.db.db_flags.remove(DbFlags::SCHEMA_KNOWN_OK);
         Ok(())
     }
+
+    pub(super) fn request_schema_reset(
+        &mut self,
+        database: Option<DbId>,
+        excluding: Option<StatementId>,
+    ) -> DbResult<()> {
+        if let Some(db) = database {
+            self.catalog.schema_mut(db)?.flags.insert(SchemaFlags::RESET_WANTED);
+            self.catalog.schema_mut(DbId::TEMP)?.flags.insert(SchemaFlags::RESET_WANTED);
+        } else {
+            for index in 0..self.db.databases.len() {
+                let db = DbId::new(index as u8).ok_or_else(stale)?;
+                self.catalog.schema_mut(db)?.flags.insert(SchemaFlags::RESET_WANTED);
+            }
+        }
+        self.db.db_flags.remove(DbFlags::SCHEMA_KNOWN_OK);
+        self.drain_schema_resets(excluding)
+    }
+
+    pub(super) fn drain_schema_resets(&mut self, excluding: Option<StatementId>) -> DbResult<()> {
+        if self.vtabs.schema_lock != 0 {
+            return Ok(());
+        }
+        let mut in_use = DbMask::default();
+        for slot in &self.statements {
+            if slot.active && Some(slot.id) != excluding {
+                in_use.union(slot.databases);
+            }
+        }
+        for index in 0..self.db.databases.len() {
+            let db = DbId::new(index as u8).ok_or_else(stale)?;
+            if in_use.test(db) || !self.catalog.schema(db)?.flags.contains(SchemaFlags::RESET_WANTED) {
+                continue;
+            }
+            self.clear_schema_slot(db)?;
+            self.catalog.schema_mut(db)?.flags.remove(SchemaFlags::RESET_WANTED);
+            for (slot, expiration) in self.statements.iter().zip(&mut self.db.statements) {
+                if Some(slot.id) != excluding && slot.databases.test(db) {
+                    *expiration = StatementExpiration::Immediate;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl CompileHost for ConnectionRuntime {
@@ -1042,7 +1086,13 @@ impl CompileHost for ConnectionRuntime {
         &mut self, id: VirtualTableId, attempt: &VtabPlanAttempt<'_>,
     ) -> DbResult<compiler::VtabPlan> {
         let table = self.vtab_instance(id)?;
-        self.with_vtab_callback(|runtime| table.best_index_scoped(runtime, attempt))
+        if self.vtabs.registry.instance(id).ok_or_else(stale)?.uses_all_schemas {
+            attempt.require_all_schemas();
+        }
+        self.vtab_schema_lock(true);
+        let result = self.with_vtab_callback(|runtime| table.best_index_scoped(runtime, attempt));
+        self.vtab_schema_lock(false);
+        result
     }
 
     fn vtab_risk(&self, id: VirtualTableId) -> DbResult<VtabRisk> {
@@ -1530,8 +1580,17 @@ impl PrepareHost for ConnectionRuntime {
             return Err(error.clone());
         }
         let guard = self.db.locks.enter_all();
-        for tree in self.db.trees.iter().flatten() {
-            mutation::schema_locked(tree, &guard)?;
+        for (slot, tree) in self.db.databases.iter().zip(&self.db.trees) {
+            let Some(tree) = tree else { continue };
+            if let Err(error) = mutation::schema_locked(tree, &guard) {
+                if error.code == ResultCode(ResultCode::LOCKED.0 | (1 << 8)) {
+                    let mut message = copy_bytes(b"database schema is locked: ")?;
+                    message.try_reserve_exact(slot.schema_name.len())?;
+                    message.extend_from_slice(&slot.schema_name);
+                    return Err(DbError::from_bytes(error.code, message));
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -1541,21 +1600,11 @@ impl PrepareHost for ConnectionRuntime {
     }
 
     fn reset_schema(&mut self, db: Option<DbId>) -> DbResult<()> {
-        match db {
-            Some(db) if db != DbId::TEMP => self.clear_schema_slot(db)?,
-            Some(_) => {}
-            None => {
-                self.clear_schema_slot(DbId::MAIN)?;
-                for index in 2..2 + self.catalog.attached.len() {
-                    let db = u8::try_from(index)
-                        .ok()
-                        .and_then(DbId::new)
-                        .ok_or_else(stale)?;
-                    self.clear_schema_slot(db)?;
-                }
-            }
-        }
-        self.clear_schema_slot(DbId::TEMP)
+        self.request_schema_reset(db, None)
+    }
+
+    fn process_pending_schema_resets(&mut self) -> DbResult<()> {
+        self.drain_schema_resets(None)
     }
 
     fn lookaside_for_prepare(&mut self, disable: bool) {

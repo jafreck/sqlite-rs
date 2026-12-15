@@ -15,6 +15,10 @@ type StaticLocks = Mutex<[Option<Box<CMutex>>; STATIC_COUNT]>;
 static PUBLIC_STATIC: StaticLocks = Mutex::new([const { None }; STATIC_COUNT]);
 static CONFIGURED: Mutex<Option<Arc<ConfiguredMutexes>>> = Mutex::new(None);
 
+pub(super) fn clear_public_static() {
+    *PUBLIC_STATIC.lock().expect("C static mutexes") = [const { None }; STATIC_COUNT];
+}
+
 pub(super) struct CMutex {
     lock: MutexHandle,
     owned: bool,
@@ -297,7 +301,7 @@ pub(super) unsafe fn configure(out: *mut sqlite3_mutex_methods, get: bool) -> c_
             });
             main::sqlite3_config(LibraryConfig::Mutex(MutexMethods::Custom(custom.clone())))?;
             *CONFIGURED.lock().expect("C mutex method table") = Some(custom);
-            *PUBLIC_STATIC.lock().expect("C static mutexes") = [const { None }; STATIC_COUNT];
+            clear_public_static();
         }
         Ok(())
     })())

@@ -11,6 +11,7 @@ mod rtree;
 pub(super) use rtree::NodeBlob;
 
 use super::{copy_bytes, unsupported, ConnectionRuntime};
+use crate::prepare::{parser_options, PrepareHost};
 use crate::vtab::{
     self, VtabCall, VtabConfig, VtabDefinition, VtabHost, VtabRegistration, VtabRegistry,
 };
@@ -221,6 +222,7 @@ pub(super) struct RuntimeVtabs {
     conflict: Option<ConflictAction>,
     pub(super) node_blobs: Vec<(BlobId, NodeBlob)>,
     pub(super) next_node_blob: u32,
+    fts5_overloads: Vec<(fts5::AuxiliaryId, FunctionStep)>,
 }
 
 impl RuntimeVtabs {
@@ -249,6 +251,20 @@ impl ConnectionRuntime {
         fts3::invoke_scalar(self, function, args)
     }
 
+    pub(super) fn invoke_fts5_scalar(
+        &mut self,
+        statement: StatementId,
+        function: &FuncDef,
+        args: &[FunctionValue<'_>],
+    ) -> DbResult<Option<Value>> {
+        fts5::invoke_scalar(self, statement, function, args)
+    }
+
+    pub(super) fn is_fts5_overload(&self, function: &FuncDef) -> bool {
+        matches!(&function.implementation, FunctionImplementation::Scalar(step)
+            if self.vtabs.fts5_overloads.iter().any(|(_, candidate)| Arc::ptr_eq(candidate, step)))
+    }
+
     pub fn register_virtual_table_module(
         &mut self,
         name: &[u8],
@@ -267,7 +283,9 @@ impl ConnectionRuntime {
     }
 
     pub fn declare_virtual_table(&mut self, sql: &[u8]) -> DbResult<()> {
-        vtab::sqlite3_declare_vtab(self, sql, CompileOptions::default())
+        let interrupt = self.prepare_interrupt();
+        let parser = parser_options(self, 0, interrupt.as_deref());
+        vtab::sqlite3_declare_vtab(self, sql, CompileOptions { parser, ..CompileOptions::default() })
     }
 
     pub fn configure_virtual_table(&mut self, request: VtabConfig) -> DbResult<()> {
@@ -455,15 +473,20 @@ impl ConnectionRuntime {
         Ok(Some(entry))
     }
 
+    pub(super) fn next_virtual_cursor_id(&mut self) -> DbResult<VirtualCursorId> {
+        let id = VirtualCursorId(self.vtabs.next_cursor);
+        self.vtabs.next_cursor = id.0.checked_add(1).ok_or_else(|| {
+            DbError::new(ResultCode::FULL, "virtual cursor identifiers exhausted")
+        })?;
+        Ok(id)
+    }
+
     pub(super) fn open_vtab_cursor(
         &mut self,
         table: VirtualTableId,
         statement: StatementId,
     ) -> DbResult<VirtualCursorId> {
-        let id = VirtualCursorId(self.vtabs.next_cursor);
-        self.vtabs.next_cursor = id.0.checked_add(1).ok_or_else(|| {
-            DbError::new(ResultCode::FULL, "virtual cursor identifiers exhausted")
-        })?;
+        let id = self.next_virtual_cursor_id()?;
         self.vtabs.cursors.try_reserve(1)?;
         let instance = self.runtime_instance(table)?;
         let shared = if let Some(shared) = &instance.shared {

@@ -1,23 +1,24 @@
 //! C session changeset operations.
 
-use crate::library::{alloc_string, c_bytes, code, misuse, sqlite3_free, sqlite3_malloc64, terminated};
+use crate::library::{alloc_string, c_bytes, code, misuse, sqlite3_free, sqlite3_malloc64, terminated, CallbackArg};
 use crate::sqlite3::{
-    sqlite3, sqlite3_changegroup, sqlite3_changeset_iter, sqlite3_rebaser, sqlite3_value,
+    sqlite3, sqlite3_changegroup, sqlite3_changeset_iter, sqlite3_rebaser, sqlite3_session, sqlite3_value,
     ChangesetConflict, ChangesetFilter, ChangesetInput, ChangesetOutput, ChangesetTableFilter,
     SQLITE_DELETE, SQLITE_DONE, SQLITE_ERROR, SQLITE_INSERT, SQLITE_OK, SQLITE_ROW,
     SQLITE_SESSION_CONFIG_STRMSIZE, SQLITE_UPDATE,
 };
 use core::sqliteint::{ChangeOp, DbError, DbResult, ResultCode};
 use core::vdbemem::Mem;
-use session::sqlite3session::part_01::{self as iter, ChangesetIterator, SessionHost};
+use session::sqlite3session::part_01::{self as iter, ChangesetIterator, SessionCapture, SessionHost};
 use session::sqlite3session::part_02::{self as native, Changegroup, Rebaser};
 use session::sqlite3session::part_03 as builder;
 use session::sqlite3session::{
     ChangesetApplyFlags, ChangesetStartFlags, ChangesetStep, ConflictAction, RebaseOutcome,
+    SessionTableFilter,
 };
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uchar, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::{ptr, slice};
 
 #[path = "session_connection.rs"]
@@ -107,6 +108,257 @@ fn writer(
             .map_err(|_| DbError::new(ResultCode::TOOBIG, "changeset output chunk is too large"))?;
         stream_error(unsafe { callback(arg, buffer.as_ptr().cast(), size) })
     })
+}
+
+struct CaptureHandle {
+    host: Arc<SessionConnection>,
+    capture: Mutex<Option<SessionCapture>>,
+}
+
+unsafe fn with_capture<T>(
+    session: *mut sqlite3_session,
+    run: impl FnOnce(&CaptureHandle, &mut SessionCapture) -> DbResult<T>,
+) -> DbResult<T> {
+    let handle = unsafe { session.cast::<CaptureHandle>().as_ref() }
+        .ok_or_else(|| invalid("session capture requires a valid handle"))?;
+    handle.host.with_capture_admission(|| {
+        let mut capture = handle
+            .capture
+            .try_lock()
+            .map_err(|_| invalid("session capture is already in use"))?;
+        run(
+            handle,
+            capture
+                .as_mut()
+                .ok_or_else(|| invalid("session capture is being deleted"))?,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_create(
+    db: *mut sqlite3,
+    schema: *const c_char,
+    output: *mut *mut sqlite3_session,
+) -> c_int {
+    if output.is_null() {
+        return misuse("session creation requires an output pointer");
+    }
+    unsafe { output.write(ptr::null_mut()) };
+    code((|| {
+        let host = Arc::new(unsafe { SessionConnection::new(db) }?);
+        let database = unsafe { c_bytes(schema) }.unwrap_or(b"main");
+        let capture_host: Arc<dyn SessionHost> = host.clone();
+        let capture = iter::sqlite3session_create(&capture_host, database)?;
+        let handle = Box::new(CaptureHandle {
+            host,
+            capture: Mutex::new(Some(capture)),
+        });
+        unsafe { output.write(Box::into_raw(handle).cast()) };
+        Ok(())
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_delete(session: *mut sqlite3_session) {
+    let Some(handle) = (unsafe { session.cast::<CaptureHandle>().as_ref() }) else {
+        return;
+    };
+    let host = Arc::clone(&handle.host);
+    host.with_capture_admission(|| {
+        let capture = match handle.capture.try_lock() {
+            Ok(mut capture) => capture.take(),
+            Err(_) => {
+                misuse("session capture is already in use");
+                return;
+            }
+        };
+        if let Some(capture) = capture {
+            iter::sqlite3session_delete(capture);
+            drop(unsafe { Box::from_raw(session.cast::<CaptureHandle>()) });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_object_config(
+    session: *mut sqlite3_session,
+    op: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(setting) = (unsafe { arg.cast::<c_int>().as_mut() }) else {
+        return misuse("session configuration requires a setting");
+    };
+    code(unsafe {
+        with_capture(session, |_, capture| {
+            iter::sqlite3session_object_config(capture, op, setting)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_enable(
+    session: *mut sqlite3_session,
+    enabled: c_int,
+) -> c_int {
+    unsafe {
+        with_capture(session, |_, capture| {
+            Ok(iter::sqlite3session_enable(capture, enabled))
+        })
+    }
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_indirect(
+    session: *mut sqlite3_session,
+    indirect: c_int,
+) -> c_int {
+    unsafe {
+        with_capture(session, |_, capture| {
+            Ok(iter::sqlite3session_indirect(capture, indirect))
+        })
+    }
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_attach(
+    session: *mut sqlite3_session,
+    table: *const c_char,
+) -> c_int {
+    code(unsafe {
+        with_capture(session, |_, capture| {
+            iter::sqlite3session_attach(capture, c_bytes(table))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_table_filter(
+    session: *mut sqlite3_session,
+    filter: ChangesetTableFilter,
+    arg: *mut c_void,
+) {
+    drop(unsafe {
+        with_capture(session, |handle, capture| {
+            let host = Arc::clone(&handle.host);
+            let arg = CallbackArg(arg);
+            let filter = filter.map(|filter| -> Box<SessionTableFilter> {
+                Box::new(move |table| match terminated(table) {
+                    Ok(table) => filter(arg.get(), table.as_ptr().cast()) != 0,
+                    Err(error) => {
+                        host.record_filter_error(error);
+                        false
+                    }
+                })
+            });
+            iter::sqlite3session_table_filter(capture, filter);
+            Ok(())
+        })
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_diff(
+    session: *mut sqlite3_session,
+    from: *const c_char,
+    table: *const c_char,
+    error: *mut *mut c_char,
+) -> c_int {
+    if !error.is_null() {
+        unsafe { error.write(ptr::null_mut()) };
+    }
+    code(unsafe {
+        with_capture(session, |handle, capture| {
+            let from =
+                c_bytes(from).ok_or_else(|| invalid("session diff requires a database name"))?;
+            let table =
+                c_bytes(table).ok_or_else(|| invalid("session diff requires a table name"))?;
+            handle.host.capture_filter_result()?;
+            let result = iter::sqlite3session_diff(capture, from, table);
+            if let Err(failure) = &result {
+                if !error.is_null() && failure.code == ResultCode::SCHEMA {
+                    let message = alloc_string(failure.message_bytes());
+                    if message.is_null() {
+                        return Err(DbError::new(
+                            ResultCode::NOMEM,
+                            "cannot allocate session diff error",
+                        ));
+                    }
+                    error.write(message);
+                }
+            }
+            result
+        })
+    })
+}
+
+macro_rules! capture_output {
+    ($buffered:ident, $streamed:ident) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $buffered(
+            session: *mut sqlite3_session,
+            size: *mut c_int,
+            output: *mut *mut c_void,
+        ) -> c_int {
+            unsafe {
+                write_output(size, output, || {
+                    with_capture(session, |handle, capture| {
+                        handle.host.capture_filter_result()?;
+                        iter::$buffered(capture)
+                    })
+                })
+            }
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $streamed(
+            session: *mut sqlite3_session,
+            output: ChangesetOutput,
+            arg: *mut c_void,
+        ) -> c_int {
+            code(unsafe {
+                with_capture(session, |handle, capture| {
+                    handle.host.capture_filter_result()?;
+                    iter::$streamed(capture, &mut writer(output, arg)?)
+                })
+            })
+        }
+    };
+}
+
+capture_output!(sqlite3session_changeset, sqlite3session_changeset_strm);
+capture_output!(sqlite3session_patchset, sqlite3session_patchset_strm);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_changeset_size(session: *mut sqlite3_session) -> i64 {
+    unsafe {
+        with_capture(session, |_, capture| {
+            Ok(iter::sqlite3session_changeset_size(capture))
+        })
+    }
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_isempty(session: *mut sqlite3_session) -> c_int {
+    unsafe {
+        with_capture(session, |_, capture| {
+            Ok(iter::sqlite3session_isempty(capture).into())
+        })
+    }
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_memory_used(session: *mut sqlite3_session) -> i64 {
+    unsafe {
+        with_capture(session, |_, capture| {
+            Ok(iter::sqlite3session_memory_used(capture))
+        })
+    }
+    .unwrap_or(0)
 }
 
 fn count_i32(count: usize) -> DbResult<c_int> {
@@ -958,6 +1210,44 @@ mod tests {
 
     // An insertion and its inverse for a one-column integer primary key.
     const INSERT: &[u8] = b"T\x01\x01t\0\x12\0\x01\0\0\0\0\0\0\0\x2a";
+
+    #[test]
+    fn public_session_captures_rows_and_streams_the_same_changeset() {
+        unsafe extern "C" fn append(arg: *mut c_void, data: *const c_void, len: c_int) -> c_int {
+            let bytes = unsafe { &mut *arg.cast::<Vec<u8>>() };
+            bytes.extend_from_slice(unsafe { slice::from_raw_parts(data.cast(), len as usize) });
+            SQLITE_OK
+        }
+
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(abi::sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let exec = |sql: &std::ffi::CStr| {
+                abi::sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+            };
+            assert_eq!(exec(c"CREATE TABLE t(id INTEGER PRIMARY KEY); CREATE TABLE ignored(id PRIMARY KEY)"), SQLITE_OK);
+            let mut capture = ptr::null_mut();
+            assert_eq!(sqlite3session_create(db, c"main".as_ptr(), &mut capture), SQLITE_OK);
+            let mut setting = 1_i32;
+            assert_eq!(sqlite3session_object_config(capture, abi::SQLITE_SESSION_OBJCONFIG_SIZE,
+                ptr::from_mut(&mut setting).cast()), SQLITE_OK);
+            assert_eq!(sqlite3session_attach(capture, c"t".as_ptr()), SQLITE_OK);
+            assert_eq!(sqlite3session_isempty(capture), 1);
+            assert_eq!(exec(c"INSERT INTO ignored VALUES(9); INSERT INTO t VALUES(42)"), SQLITE_OK);
+            assert_eq!(sqlite3session_isempty(capture), 0);
+            let (mut size, mut changeset) = (-1, ptr::null_mut());
+            assert_eq!(sqlite3session_changeset(capture, &mut size, &mut changeset), SQLITE_OK);
+            let mut stream = Vec::<u8>::new();
+            assert_eq!(sqlite3session_changeset_strm(capture, Some(append), ptr::from_mut(&mut stream).cast()), SQLITE_OK);
+            assert_eq!(stream, INSERT);
+            assert_eq!(slice::from_raw_parts(changeset.cast::<u8>(), size as usize), stream);
+            assert!(sqlite3session_changeset_size(capture) >= i64::from(size));
+            sqlite3_free(changeset);
+            sqlite3session_delete(capture);
+            assert_eq!(exec(c"DELETE FROM t"), SQLITE_OK);
+            assert_eq!(abi::sqlite3_close(db), SQLITE_OK);
+        }
+    }
 
     #[test]
     fn schema_aware_changegroup_and_apply_use_the_live_connection() {

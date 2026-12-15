@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, ThreadId};
-use vfs::os::{OpenFlags, OsFile, Vfs};
+use vfs::os::{OpenFlags, OsFile, PagerFileKind, PagerOpenNames, Vfs};
 
 use crate::wal::WalCloseMode;
 
@@ -194,6 +194,15 @@ pub struct PagerFilenames {
 }
 
 impl PagerFilenames {
+    pub(crate) fn for_open(&self, kind: PagerFileKind) -> Option<PagerOpenNames<'_>> {
+        Some(PagerOpenNames {
+            kind,
+            database: self.database.as_ref()?,
+            journal: self.journal()?,
+            wal: self.wal()?,
+        })
+    }
+
     /// `None` represents SQLite's empty public filename for memory and
     /// unnamed temporary databases, not a missing B-tree.
     pub fn database(&self) -> Option<&FileName> {
@@ -240,6 +249,12 @@ pub enum JournalFileIdentity {
     Rollback { id: PagerFileIdentity, open: bool },
     /// The active WAL has a new identity each time its handle is opened.
     Wal(PagerFileIdentity),
+}
+
+/// Scoped access used by the ABI layer to lend a pager's existing file object.
+pub enum PagerIo<'a> {
+    Disk(&'a mut OsFile),
+    MemoryJournal(&'a mut crate::memjournal::JournalFile),
 }
 
 /// Borrowed storage-only information used to service B-tree file controls.
@@ -356,6 +371,10 @@ pub(crate) trait Pager: Send {
     /// Alternate pager implementations may not support file-control access.
     #[doc(hidden)]
     fn file_access(&self) -> Option<PagerFileAccess<'_>> {
+        None
+    }
+
+    fn journal_io(&mut self, _id: PagerFileIdentity) -> Option<PagerIo<'_>> {
         None
     }
     fn file(&self) -> Option<&Mutex<OsFile>>;

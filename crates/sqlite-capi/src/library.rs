@@ -221,6 +221,20 @@ pub extern "C" fn sqlite3_threadsafe() -> c_int {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_global_recover() -> c_int {
+    part_02::sqlite3_global_recover().0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_memory_alarm(
+    _alarm: Option<unsafe extern "C" fn(*mut c_void, i64, c_int)>,
+    _arg: *mut c_void,
+    threshold: i64,
+) -> c_int {
+    malloc::sqlite3_memory_alarm(None, threshold).0
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_randomness(size: c_int, output: *mut c_void) {
     let result = initialize_platform()
         .and_then(|()| main::sqlite3_initialize())
@@ -248,6 +262,7 @@ pub unsafe extern "C" fn sqlite3_randomness(size: c_int, output: *mut c_void) {
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_shutdown() -> c_int {
     code(main::sqlite3_shutdown().map(|()| {
+        crate::mutex::clear_public_static();
         crate::extensions::clear_auto_extensions();
         // As with the native shutdown, the caller must exclude all other users.
         let mut overridden = C_TEMP_OVERRIDE.lock().expect("C temporary directory setting");

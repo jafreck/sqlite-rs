@@ -1,6 +1,6 @@
 //! Rollback-journal playback, pager configuration, and dirty-page I/O.
 
-use super::access::{PagerAccess, PagerAccessOps, PagerState};
+use super::access::{MainJournal, PagerAccess, PagerAccessOps, PagerState};
 use super::commit::PagerCommitOps;
 use super::state::{
     header_offset, main_journal, path, read_super_journal, record_size, super_journal_name,
@@ -8,7 +8,8 @@ use super::state::{
 };
 use super::{
     lock_database_file, super_journal_page, ClosePolicy, DbPage, JournalFileIdentity, JournalMode,
-    LockingMode, PageReinitializer, Pager, PagerFileAccess, PagerFilenames, Pgno, VfsBusyHandler,
+    LockingMode, PageReinitializer, Pager, PagerFileAccess, PagerFileIdentity, PagerFilenames,
+    PagerIo, Pgno, VfsBusyHandler,
     PAGER_CACHESPILL, PAGER_CKPT_FULLFSYNC, PAGER_FULLFSYNC, PAGER_SYNCHRONOUS_EXTRA,
     PAGER_SYNCHRONOUS_FULL, PAGER_SYNCHRONOUS_MASK, PAGER_SYNCHRONOUS_OFF,
 };
@@ -1188,6 +1189,19 @@ impl Pager for JournalPager {
                     open: pager.journal.is_some(),
                 }
             },
+        })
+    }
+
+    fn journal_io(&mut self, id: PagerFileIdentity) -> Option<PagerIo<'_>> {
+        if self.access.wal_id == Some(id) {
+            return self.access.wal.as_mut().map(|wal| PagerIo::Disk(wal.file()));
+        }
+        if self.access.rollback_id != id {
+            return None;
+        }
+        self.access.journal.as_mut().map(|journal| match journal {
+            MainJournal::New(file) => file.pager_io(),
+            MainJournal::Recovered(file) => PagerIo::Disk(file),
         })
     }
 

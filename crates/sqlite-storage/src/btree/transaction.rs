@@ -982,13 +982,21 @@ pub(super) fn with_pager_busy<T>(
     busy: Option<&mut BusyHandler>,
     operation: impl FnOnce(&mut BtSharedState) -> DbResult<T>,
 ) -> DbResult<T> {
-    let Some(caller) = busy else {
-        return with_shared(tree, guard, operation);
-    };
     tree.binding.check(guard)?;
+    with_shared_pager_busy(&tree.shared, busy, operation)
+}
+
+pub(super) fn with_shared_pager_busy<T>(
+    tree: &BtShared,
+    busy: Option<&mut BusyHandler>,
+    operation: impl FnOnce(&mut BtSharedState) -> DbResult<T>,
+) -> DbResult<T> {
     with_page_diagnostics(|| {
-        tree.shared.state.with_checked_out(|shared| {
-            tree.shared.busy.with_handler(caller, false, || {
+        let Some(caller) = busy else {
+            return operation(&mut *tree.state.lock()?);
+        };
+        tree.state.with_checked_out(|shared| {
+            tree.busy.with_handler(caller, false, || {
                 shared.pager.reset_busy_handler();
                 operation(shared)
             })

@@ -1,6 +1,7 @@
 //! B-tree page format, cache bookkeeping, and cursor invalidation.
 
 use super::cursor::{self, RecordCompare};
+use super::transaction::with_pager_busy;
 use super::{BtCursor, Btree, BTREE_BULKLOAD, BTREE_SEEK_EQ};
 use crate::bitvec::Bitvec;
 use crate::btmutex::{BtreeGuard, ConnectionId};
@@ -375,6 +376,7 @@ fn check_cursor(tree: &Btree, guard: &BtreeGuard<'_>, cursor: &BtCursor) -> DbRe
     Ok(())
 }
 
+#[cfg(test)]
 fn btree_moveto(
     tree: &Btree,
     guard: &BtreeGuard<'_>,
@@ -384,7 +386,7 @@ fn btree_moveto(
     load: cursor::LoadPage,
     index: Option<IndexRecordOps<'_>>,
 ) -> DbResult<Ordering> {
-    with_page_diagnostics(|| btree_moveto_inner(tree, guard, cursor, key, bias_right, load, index))
+    with_page_diagnostics(|| btree_moveto_inner(tree, guard, cursor, key, (bias_right, None), load, index))
 }
 
 fn btree_moveto_inner(
@@ -392,17 +394,16 @@ fn btree_moveto_inner(
     guard: &BtreeGuard<'_>,
     cursor: &mut BtCursor,
     key: &SavedKey,
-    bias_right: bool,
+    (bias_right, busy): (bool, Option<&mut BusyHandler>),
     load: cursor::LoadPage,
     index: Option<IndexRecordOps<'_>>,
 ) -> DbResult<Ordering> {
     check_cursor(tree, guard, cursor)?;
     match key {
-        SavedKey::RowId(rowid) => {
-            let mut shared = tree.shared.state.lock().expect("B-tree data lock");
+        SavedKey::RowId(rowid) => with_pager_busy(tree, guard, busy, |shared| {
             let mut data = cursor.data.lock().expect("B-tree cursor lock");
-            cursor::seek_table(&mut shared, &mut data, *rowid, bias_right, load)
-        }
+            cursor::seek_table(shared, &mut data, *rowid, bias_right, load)
+        }),
         SavedKey::Index(bytes) => {
             let info = cursor
                 .data
@@ -446,7 +447,7 @@ fn btree_moveto_inner(
                 error: None,
                 equality_seen: false,
             };
-            cursor::seek_index(tree, guard, cursor, &mut unpacked, load, index.compare)
+            cursor::seek_index_with_busy(tree, guard, cursor, &mut unpacked, load, index.compare, busy)
         }
     }
 }
@@ -458,6 +459,7 @@ fn btree_restore_cursor_position(
     load: cursor::LoadPage,
     index: Option<IndexRecordOps<'_>>,
     fault: Option<&FaultHook>,
+    busy: Option<&mut BusyHandler>,
 ) -> DbResult<()> {
     let (key, skip) = {
         let mut data = cursor.data.lock().expect("B-tree cursor lock");
@@ -482,7 +484,7 @@ fn btree_restore_cursor_position(
             "injected cursor restore failure",
         ))
     } else {
-        btree_moveto(tree, guard, cursor, &key, false, load, index)
+        btree_moveto_inner(tree, guard, cursor, &key, (false, busy), load, index)
     };
     let mut data = cursor.data.lock().expect("B-tree cursor lock");
     match result {
@@ -515,7 +517,19 @@ pub(super) fn restore_cursor_position(
     fault: Option<&FaultHook>,
 ) -> DbResult<()> {
     check_cursor(tree, guard, cursor)?;
-    with_page_diagnostics(|| btree_restore_cursor_position(tree, guard, cursor, load, index, fault))
+    with_page_diagnostics(|| btree_restore_cursor_position(tree, guard, cursor, load, index, fault, None))
+}
+
+pub(super) fn restore_cursor_position_with_busy(
+    tree: &Btree,
+    guard: &BtreeGuard<'_>,
+    cursor: &mut BtCursor,
+    load: cursor::LoadPage,
+    index: Option<IndexRecordOps<'_>>,
+    busy: Option<&mut BusyHandler>,
+) -> DbResult<()> {
+    check_cursor(tree, guard, cursor)?;
+    with_page_diagnostics(|| btree_restore_cursor_position(tree, guard, cursor, load, index, None, busy))
 }
 
 pub(super) fn sqlite3_btree_cursor_restore(

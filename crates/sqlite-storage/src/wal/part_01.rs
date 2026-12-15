@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use vfs::os::{
-    os_delete, os_open, FileControl, LockLevel, OpenFlags, OsFile, ShmLock, ShmMapping, SyncFlags,
+    os_delete, os_open, os_open_with_pager_names, FileControl, LockLevel, OpenFlags, OsFile, PagerOpenNames, ShmLock, ShmMapping, SyncFlags,
     Vfs, VfsEntropy, IOERR_LOCK, IOERR_SHMMAP, IOERR_SHORT_READ, WAL_LOCK_COUNT,
 };
 use vfs::os_unix::part_02::READONLY_CANTINIT;
@@ -1441,13 +1441,26 @@ impl WriteAheadLog {
     }
 }
 
-impl Wal for WriteAheadLog {
-    fn open(
+impl WriteAheadLog {
+    pub(crate) fn open_pager(
+        vfs: Arc<dyn Vfs>,
+        db: Arc<Mutex<OsFile>>,
+        names: PagerOpenNames<'_>,
+        no_shm: bool,
+        journal_size_limit: i64,
+    ) -> DbResult<Self> {
+        Self::open_with(vfs, db, names.active_name(), no_shm, journal_size_limit, |vfs, flags| {
+            os_open_with_pager_names(vfs, names, flags)
+        })
+    }
+
+    fn open_with(
         vfs: Arc<dyn Vfs>,
         db: Arc<Mutex<OsFile>>,
         filename: &FileName,
         no_shm: bool,
         journal_size_limit: i64,
+        open: impl FnOnce(&dyn Vfs, OpenFlags) -> DbResult<(OsFile, OpenFlags)>,
     ) -> DbResult<Self> {
         if filename.path.is_empty() {
             return Err(misuse("empty WAL filename"));
@@ -1456,11 +1469,7 @@ impl Wal for WriteAheadLog {
         name.try_reserve_exact(filename.path.len())?;
         name.extend_from_slice(&filename.path);
         let characteristics = db_file(&db)?.device_characteristics();
-        let (file, flags) = os_open(
-            vfs.as_ref(),
-            Some(filename),
-            OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::WAL,
-        )?;
+        let (file, flags) = open(vfs.as_ref(), OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::WAL)?;
         Ok(Self {
             vfs,
             db,
@@ -1493,6 +1502,21 @@ impl Wal for WriteAheadLog {
             rewrite_from: None,
             sequence: 0,
             on_commit: 0,
+        })
+    }
+
+}
+
+impl Wal for WriteAheadLog {
+    fn open(
+        vfs: Arc<dyn Vfs>,
+        db: Arc<Mutex<OsFile>>,
+        filename: &FileName,
+        no_shm: bool,
+        journal_size_limit: i64,
+    ) -> DbResult<Self> {
+        Self::open_with(vfs, db, filename, no_shm, journal_size_limit, |vfs, flags| {
+            os_open(vfs, Some(filename), flags)
         })
     }
 

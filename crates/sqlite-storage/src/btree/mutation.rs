@@ -13,7 +13,7 @@ use super::page::{
     release_page_not_null, save_all_cursors, save_cursor_key, set_shared_cache_table_lock,
     with_page_diagnostics, zero_page, AllocationMode, IndexRecordOps,
 };
-use super::transaction::with_pager_busy;
+use super::transaction::{with_pager_busy, with_shared_pager_busy};
 use super::{
     BtCursor, Btree, BtreePayload, CursorPosition, TransactionRequest, BTREE_APPEND,
     BTREE_AUXDELETE, BTREE_DATA_VERSION, BTREE_INCR_VACUUM, BTREE_INTKEY, BTREE_LARGEST_ROOT_PAGE,
@@ -1288,6 +1288,17 @@ pub fn delete(
     flags: u8,
     index_ops: Option<IndexRecordOps<'_>>,
 ) -> DbResult<()> {
+    delete_with_busy(tree, guard, handle, flags, index_ops, None)
+}
+
+pub fn delete_with_busy(
+    tree: &mut Btree,
+    guard: &BtreeGuard<'_>,
+    handle: &mut BtCursor,
+    flags: u8,
+    index_ops: Option<IndexRecordOps<'_>>,
+    mut busy: Option<&mut BusyHandler>,
+) -> DbResult<()> {
     check_cursor(tree, guard, handle)?;
     if flags & !(BTREE_SAVEPOSITION | BTREE_AUXDELETE) != 0 {
         return Err(misuse("invalid B-tree delete flags"));
@@ -1305,147 +1316,152 @@ pub fn delete(
             }
         };
         if restore {
-            page::restore_cursor_position(tree, guard, handle, get_and_init_page, index_ops, None)?;
+            page::restore_cursor_position_with_busy(
+                tree,
+                guard,
+                handle,
+                get_and_init_page,
+                index_ops,
+                busy.as_deref_mut(),
+            )?;
             if !cursor::is_valid(&handle.data.lock().expect("B-tree cursor lock")) {
                 // The saved key was deleted by another cursor.
                 return Ok(());
             }
         }
 
-        let mut shared = tree.shared.state.lock().expect("B-tree data lock");
-        let mut old = Vec::new();
-        let (root, multiple, rowid, depth, index, info, position) = {
-            let mut data = handle.data.lock().expect("B-tree cursor lock");
-            let depth = data
-                .path
-                .pages()
-                .len()
-                .checked_sub(1)
-                .ok_or_else(|| corrupt("delete cursor has no page"))?;
-            let at = current_mut(&mut data)?;
-            if at.page.free_bytes.is_none() {
-                btree_compute_free_space(&shared, &mut at.page)?;
-            }
-            let info = cell_snapshot(&shared, &at.page, at.index, &mut old)?;
-            let index = at.index;
-            let leaf = at.page.leaf;
-            let rowid = at.page.integer_key.then_some(info.key);
-            let position = if flags & BTREE_SAVEPOSITION == 0 {
-                DeletePosition::Reset
-            } else if !leaf
-                || at.page.cell_count == 1
-                || u32::from(at.page.free_bytes.expect("measured free bytes"))
-                    + u32::from(info.cell_size)
-                    + 2
-                    > shared.geometry.usable_size() * 2 / 3
-            {
-                DeletePosition::Save(save_cursor_key(&mut shared, &mut data)?)
-            } else {
-                DeletePosition::Adjacent
-            };
-            if !leaf
-                && cursor::previous(&mut shared, &mut data, 0, get_and_init_page, no_restore)?
-                    == CursorPosition::End
-            {
-                return Err(corrupt_page(
-                    data.root,
-                    "interior delete has no predecessor",
-                ));
-            }
-            (
-                data.root,
-                data.flags & BTCF_MULTIPLE != 0,
-                rowid,
-                depth,
-                index,
-                info,
-                position,
-            )
-        };
-        if multiple {
-            save_all_cursors(&mut shared, root, Some(&handle.data))?;
-        }
-        if let Some(rowid) = rowid.filter(|_| tree.state.has_incrblob_cursor) {
-            invalidate_incrblob_cursors(&shared, &mut tree.state, root, rowid, false)?;
-        }
-        let mut data = handle.data.lock().expect("B-tree cursor lock");
-        invalidate_cell(&mut data);
-        data.flags &= !BTCF_AT_LAST;
-
-        let (parents, descendants) = data.path.pages_mut().split_at_mut(depth + 1);
-        let page = &mut parents[depth].page;
-        shared.pager.write(&page.page)?;
-        if info.payload_size != u32::from(info.local_size) {
-            clear_cell_overflow(&mut shared, &old, &info)?;
-        }
-        drop_cell(&mut shared, page, index, info.cell_size)?;
-        if !page.leaf {
-            let child = descendants
-                .first()
-                .ok_or_else(|| corrupt("missing predecessor subtree"))?
-                .page
-                .page_number();
-            let at = descendants
-                .last_mut()
-                .ok_or_else(|| corrupt("missing predecessor leaf"))?;
-            let leaf = &mut at.page;
-            if !leaf.leaf || at.index.checked_add(1) != Some(leaf.cell_count) {
-                return Err(corrupt_page(
-                    leaf.page_number(),
-                    "invalid interior delete predecessor",
-                ));
-            }
-            if leaf.free_bytes.is_none() {
-                btree_compute_free_space(&shared, leaf)?;
-            }
-            let pred = cell_snapshot(&shared, leaf, at.index, &mut old)?;
-            let size = pred.local_payload_range()?.end
-                + usize::from(pred.payload_size != u32::from(pred.local_size)) * 4;
-            old.truncate(size);
-            old.try_reserve(4)?;
-            old.resize(size + 4, 0);
-            old.copy_within(..size, 4);
-            shared.pager.write(&leaf.page)?;
-            insert_cell(&mut shared, page, index, &old, child)?;
-            drop_cell(&mut shared, leaf, at.index, pred.cell_size)?;
-        }
-        balance(&mut shared, &mut data, Some(handle))?;
-        if data.path.pages().len() > depth + 1 {
-            while data.path.pages().len() > depth + 1 {
-                release_page_not_null(
-                    &mut shared,
-                    data.path.pop().expect("cursor descendant").page,
-                );
-            }
-            balance(&mut shared, &mut data, Some(handle))?;
-        }
-        match position {
-            DeletePosition::Adjacent => {
+        with_shared_pager_busy(&tree.shared, busy, |shared| {
+            let mut old = Vec::new();
+            let (root, multiple, rowid, depth, index, info, position) = {
+                let mut data = handle.data.lock().expect("B-tree cursor lock");
+                let depth = data
+                    .path
+                    .pages()
+                    .len()
+                    .checked_sub(1)
+                    .ok_or_else(|| corrupt("delete cursor has no page"))?;
                 let at = current_mut(&mut data)?;
-                let direction = if index >= at.page.cell_count {
-                    at.index = at
-                        .page
-                        .cell_count
-                        .checked_sub(1)
-                        .ok_or_else(|| corrupt("empty delete position"))?;
-                    StepDirection::Previous
+                if at.page.free_bytes.is_none() {
+                    btree_compute_free_space(shared, &mut at.page)?;
+                }
+                let info = cell_snapshot(shared, &at.page, at.index, &mut old)?;
+                let index = at.index;
+                let leaf = at.page.leaf;
+                let rowid = at.page.integer_key.then_some(info.key);
+                let position = if flags & BTREE_SAVEPOSITION == 0 {
+                    DeletePosition::Reset
+                } else if !leaf
+                    || at.page.cell_count == 1
+                    || u32::from(at.page.free_bytes.expect("measured free bytes"))
+                        + u32::from(info.cell_size)
+                        + 2
+                        > shared.geometry.usable_size() * 2 / 3
+                {
+                    DeletePosition::Save(save_cursor_key(shared, &mut data)?)
                 } else {
-                    at.index = index;
-                    StepDirection::Next
+                    DeletePosition::Adjacent
                 };
-                data.state = CursorState::SkipNext(direction);
+                if !leaf
+                    && cursor::previous(shared, &mut data, 0, get_and_init_page, no_restore)?
+                        == CursorPosition::End
+                {
+                    return Err(corrupt_page(
+                        data.root,
+                        "interior delete has no predecessor",
+                    ));
+                }
+                (
+                    data.root,
+                    data.flags & BTCF_MULTIPLE != 0,
+                    rowid,
+                    depth,
+                    index,
+                    info,
+                    position,
+                )
+            };
+            if multiple {
+                save_all_cursors(shared, root, Some(&handle.data))?;
             }
-            DeletePosition::Save(key) => {
-                reset_cursor(&mut shared, &mut data)?;
-                btree_release_all_cursor_pages(&mut shared, &mut data);
-                data.saved_key = Some(key);
-                data.state = CursorState::RequireSeek { skip: None };
+            if let Some(rowid) = rowid.filter(|_| tree.state.has_incrblob_cursor) {
+                invalidate_incrblob_cursors(shared, &mut tree.state, root, rowid, false)?;
             }
-            DeletePosition::Reset => {
-                reset_cursor(&mut shared, &mut data)?;
+            let mut data = handle.data.lock().expect("B-tree cursor lock");
+            invalidate_cell(&mut data);
+            data.flags &= !BTCF_AT_LAST;
+
+            let (parents, descendants) = data.path.pages_mut().split_at_mut(depth + 1);
+            let page = &mut parents[depth].page;
+            shared.pager.write(&page.page)?;
+            if info.payload_size != u32::from(info.local_size) {
+                clear_cell_overflow(shared, &old, &info)?;
             }
-        }
-        Ok(())
+            drop_cell(shared, page, index, info.cell_size)?;
+            if !page.leaf {
+                let child = descendants
+                    .first()
+                    .ok_or_else(|| corrupt("missing predecessor subtree"))?
+                    .page
+                    .page_number();
+                let at = descendants
+                    .last_mut()
+                    .ok_or_else(|| corrupt("missing predecessor leaf"))?;
+                let leaf = &mut at.page;
+                if !leaf.leaf || at.index.checked_add(1) != Some(leaf.cell_count) {
+                    return Err(corrupt_page(
+                        leaf.page_number(),
+                        "invalid interior delete predecessor",
+                    ));
+                }
+                if leaf.free_bytes.is_none() {
+                    btree_compute_free_space(shared, leaf)?;
+                }
+                let pred = cell_snapshot(shared, leaf, at.index, &mut old)?;
+                let size = pred.local_payload_range()?.end
+                    + usize::from(pred.payload_size != u32::from(pred.local_size)) * 4;
+                old.truncate(size);
+                old.try_reserve(4)?;
+                old.resize(size + 4, 0);
+                old.copy_within(..size, 4);
+                shared.pager.write(&leaf.page)?;
+                insert_cell(shared, page, index, &old, child)?;
+                drop_cell(shared, leaf, at.index, pred.cell_size)?;
+            }
+            balance(shared, &mut data, Some(handle))?;
+            if data.path.pages().len() > depth + 1 {
+                while data.path.pages().len() > depth + 1 {
+                    release_page_not_null(shared, data.path.pop().expect("cursor descendant").page);
+                }
+                balance(shared, &mut data, Some(handle))?;
+            }
+            match position {
+                DeletePosition::Adjacent => {
+                    let at = current_mut(&mut data)?;
+                    let direction = if index >= at.page.cell_count {
+                        at.index = at
+                            .page
+                            .cell_count
+                            .checked_sub(1)
+                            .ok_or_else(|| corrupt("empty delete position"))?;
+                        StepDirection::Previous
+                    } else {
+                        at.index = index;
+                        StepDirection::Next
+                    };
+                    data.state = CursorState::SkipNext(direction);
+                }
+                DeletePosition::Save(key) => {
+                    reset_cursor(shared, &mut data)?;
+                    btree_release_all_cursor_pages(shared, &mut data);
+                    data.saved_key = Some(key);
+                    data.state = CursorState::RequireSeek { skip: None };
+                }
+                DeletePosition::Reset => {
+                    reset_cursor(shared, &mut data)?;
+                }
+            }
+            Ok(())
+        })
     })
 }
 

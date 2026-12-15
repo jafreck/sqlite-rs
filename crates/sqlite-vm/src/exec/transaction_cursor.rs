@@ -1873,13 +1873,12 @@ fn delete_record(
     let (_, cursor) = btree_cursor(&mut slot.cursor)?;
     let result = with_source(host, source, |host| {
         if slot.execution.key.is_some() {
-            let access = host.column_index_access(source)?;
+            let (access, busy) = host.sorter_index_schema_host()?.index_insert_access(source)?;
             with_index_ops(access.records, |ops| {
-                mutation::delete(access.tree, access.guard, cursor, mutate, Some(ops))
+                mutation::delete_with_busy(access.tree, access.guard, cursor, mutate, Some(ops), busy)
             })
         } else {
-            let (tree, guard) = host.btree(source)?;
-            mutation::delete(tree, guard, cursor, mutate, None)
+            host.delete_table_row(source, cursor, mutate)
         }
     });
     slot.execution.invalidate_column_cache();

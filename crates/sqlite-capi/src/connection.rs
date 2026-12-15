@@ -6,10 +6,11 @@ use crate::library::{
 };
 use crate::mutex::CMutex;
 use crate::sqlite3::{
-    sqlite3, sqlite3_mutex, sqlite3_vfs, DestructorCallback, SQLITE_DBCONFIG_ENABLE_COMMENTS,
+    sqlite3, sqlite3_file, sqlite3_mutex, sqlite3_vfs, DestructorCallback, SQLITE_DBCONFIG_ENABLE_COMMENTS,
     SQLITE_DBCONFIG_ENABLE_FKEY, SQLITE_FCNTL_CHUNK_SIZE,
     SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_EXTERNAL_READER, SQLITE_FCNTL_GET_LOCKPROXYFILE,
-    SQLITE_FCNTL_HAS_MOVED, SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_MMAP_SIZE,
+    SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_HAS_MOVED, SQLITE_FCNTL_JOURNAL_POINTER,
+    SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_MMAP_SIZE,
     SQLITE_FCNTL_PERSIST_WAL, SQLITE_FCNTL_POWERSAFE_OVERWRITE, SQLITE_FCNTL_PRAGMA,
     SQLITE_FCNTL_RESERVE_BYTES, SQLITE_FCNTL_RESET_CACHE, SQLITE_FCNTL_SET_LOCKPROXYFILE,
     SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_SIZE_LIMIT, SQLITE_FCNTL_TEMPFILENAME, SQLITE_FCNTL_VFSNAME,
@@ -58,6 +59,7 @@ pub(super) struct Handle {
     pub(super) session_hooks: OnceLock<Arc<session::sqlite3session::part_01::SessionHooks>>,
     fts5: OnceLock<fts5::Api>,
     filenames: Mutex<filename::Cache>,
+    pager_files: Mutex<c_vfs::PagerCFiles>,
     schema_names: Mutex<HashMap<c_int, SchemaName>>,
     error_message: Mutex<Vec<u8>>,
     error_message16: Mutex<Vec<u16>>,
@@ -250,6 +252,7 @@ impl Handle {
             session_hooks: OnceLock::new(),
             fts5: OnceLock::new(),
             filenames: Mutex::default(),
+            pager_files: Mutex::default(),
             schema_names: Mutex::default(),
             error_message: Mutex::default(),
             error_message16: Mutex::default(),
@@ -395,6 +398,7 @@ impl Handle {
                 },
             )?;
         }
+
         let status = FileControlStatus {
             counters: std::array::from_fn(|op| {
                 db_status(runtime.connection_mut(), op as c_int, false)
@@ -407,6 +411,29 @@ impl Handle {
         busy.count = count;
         runtime.connection_mut().busy = busy;
         result
+    }
+
+    fn file_pointer(
+        &self,
+        runtime: &ConnectionRuntime,
+        schema: Option<&[u8]>,
+        journal: bool,
+    ) -> DbResult<*mut sqlite3_file> {
+        let connection = runtime.connection();
+        let tree = part_02::db_name_to_btree(connection, schema)
+            .ok_or_else(|| DbError::new(ResultCode::ERROR, "file control database is not open"))?;
+        let guard = tree.enter(&connection.locks)?;
+        if !journal && self.in_file_control_callback() {
+            // xFileControl already has the foreign file mutably lent to it.
+            if let Some(file) = c_vfs::foreign_main_file(tree.pager_filenames()?.as_ref()) {
+                return Ok(file);
+            }
+        }
+        let file = tree.pager_io_handle(&guard, journal)?;
+        self.pager_files
+            .lock()
+            .expect("C pager file cache")
+            .pointer(file)
     }
 
     fn dispatch_file_control(
@@ -1218,6 +1245,17 @@ pub unsafe extern "C" fn sqlite3_file_control(
         return misuse("file_control requires a connection");
     };
     let schema = unsafe { c_bytes(schema) };
+    if matches!(op, SQLITE_FCNTL_FILE_POINTER | SQLITE_FCNTL_JOURNAL_POINTER) {
+        if arg.is_null() {
+            return misuse("file_control requires a file pointer output");
+        }
+        let lookup = |runtime: &ConnectionRuntime| {
+            db.file_pointer(runtime, schema, op == SQLITE_FCNTL_JOURNAL_POINTER)
+        };
+        let result = db.with_file_control_runtime(lookup)
+            .unwrap_or_else(|| lookup(&db.lock().runtime));
+        return code(result.map(|file| unsafe { arg.cast::<*mut sqlite3_file>().write(file) }));
+    }
     let callback_read = if matches!(op, SQLITE_FCNTL_DATA_VERSION | SQLITE_FCNTL_VFS_POINTER) {
         db.with_file_control_runtime(|runtime| {
             let connection = runtime.connection();

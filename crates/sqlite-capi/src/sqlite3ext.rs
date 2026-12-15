@@ -455,6 +455,7 @@ implemented_slots! {
     }
     filename {
         create_filename => sqlite3_create_filename,
+        database_file_object => sqlite3_database_file_object,
         db_filename => sqlite3_db_filename,
         filename_database => sqlite3_filename_database,
         filename_journal => sqlite3_filename_journal,

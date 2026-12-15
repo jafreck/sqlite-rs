@@ -45,6 +45,10 @@ pub trait PrepareHost: CompileHost {
     fn check_schema_locks(&mut self) -> DbResult<()>;
     fn drain_vtab_disconnects(&mut self) -> DbResult<()>;
     fn reset_schema(&mut self, db: Option<DbId>) -> DbResult<()>;
+    /// Drain deferred requests without invalidating unrelated schemas.
+    fn process_pending_schema_resets(&mut self) -> DbResult<()> {
+        Ok(())
+    }
     fn lookaside_for_prepare(&mut self, disable: bool);
     fn prepare_interrupt(&self) -> Option<Arc<InterruptFlag>>;
     fn has_active_vm(&self) -> bool;
@@ -225,7 +229,7 @@ fn lock_and_prepare(
                     attempts += 1;
                     match failure.error.code {
                         ResultCode::ERROR_RETRY if attempts <= SQLITE_MAX_PREPARE_RETRY => continue,
-                        ResultCode::SCHEMA => match host.reset_schema(None) {
+                        ResultCode::SCHEMA => match host.process_pending_schema_resets() {
                             Ok(()) if attempts == 1 => continue,
                             Ok(()) => {}
                             Err(error) => failure.error = error,
@@ -1073,6 +1077,7 @@ pub(crate) mod tests {
         btrees: bool,
         attempts: usize,
         resets: usize,
+        pending_reset_drains: usize,
         api_exits: usize,
         busy_resets: usize,
         lookaside: Vec<bool>,
@@ -1260,6 +1265,11 @@ pub(crate) mod tests {
                     return Err(DbError::new(code, "all-schema reset failed"));
                 }
             }
+            Ok(())
+        }
+        fn process_pending_schema_resets(&mut self) -> DbResult<()> {
+            assert!(self.btrees);
+            self.pending_reset_drains += 1;
             Ok(())
         }
         fn lookaside_for_prepare(&mut self, disable: bool) {
@@ -1539,8 +1549,8 @@ pub(crate) mod tests {
             Ok(_) => panic!("second schema failure was ignored"),
         }
         assert_eq!(
-            (host.attempts, host.resets, host.api_exits, host.busy_resets),
-            (2, 2, 1, 1)
+            (host.attempts, host.pending_reset_drains, host.resets, host.api_exits, host.busy_resets),
+            (2, 2, 0, 1, 1)
         );
 
         let mut host = PrepareFixture {
@@ -1552,8 +1562,8 @@ pub(crate) mod tests {
             Ok(_) => panic!("retry loop did not stop at the retry limit"),
         }
         assert_eq!(
-            (host.attempts, host.resets, host.api_exits, host.busy_resets),
-            (26, 0, 1, 1)
+            (host.attempts, host.pending_reset_drains, host.resets, host.api_exits, host.busy_resets),
+            (26, 0, 0, 1, 1)
         );
     }
 
@@ -1568,7 +1578,7 @@ pub(crate) mod tests {
         assert_eq!(&input[prepared.tail..], b" SELECT 2;");
         assert_eq!(prepared.code.unwrap().metadata.prepare_flags().0, 0x81);
         assert_eq!(host.lookaside, [true, false]);
-        assert_eq!((host.attempts, host.resets), (2, 1));
+        assert_eq!((host.attempts, host.pending_reset_drains, host.resets), (2, 1, 0));
         let legacy = sqlite3_prepare(&mut host, Some(input), 9).unwrap();
         assert_eq!(legacy.code.unwrap().metadata.prepare_flags().0, 0);
     }

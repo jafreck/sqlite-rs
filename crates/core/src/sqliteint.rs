@@ -623,6 +623,11 @@ pub struct LocalTime {
     pub second: u8,
 }
 
+/// Connection-independent page slots owned by an embedding application.
+pub trait PageCacheBacking: Send + Sync {
+    fn with_slot(&self, index: usize, len: usize, visit: &mut dyn FnMut(&mut [u8]));
+}
+
 pub struct Sqlite3Config {
     pub memory_status: bool,
     pub core_mutex: bool,
@@ -642,6 +647,7 @@ pub struct Sqlite3Config {
     pub mmap_size: i64,
     pub max_mmap_size: i64,
     pub page_buffer: Option<Box<[u8]>>,
+    pub external_page_buffer: Option<Arc<dyn PageCacheBacking>>,
     pub page_size: i32,
     pub page_count: i32,
     pub max_parser_stack: i32,
@@ -684,6 +690,7 @@ impl Default for Sqlite3Config {
             mmap_size: SQLITE_DEFAULT_MMAP_SIZE,
             max_mmap_size: SQLITE_MAX_MMAP_SIZE,
             page_buffer: None,
+            external_page_buffer: None,
             page_size: 0,
             page_count: SQLITE_DEFAULT_PCACHE_INITSZ,
             max_parser_stack: 0,
@@ -1000,6 +1007,7 @@ pub const SQLITE_RESULT_SUBTYPE: u32 = 0x0100_0000;
 pub const SQLITE_FUNC_ANYORDER: u32 = 0x0800_0000;
 /// The adapter invokes this scalar with a scoped loan of the live connection.
 pub const SQLITE_FUNC_ADAPTER_SCOPED: u32 = 0x1000_0000;
+pub const SQLITE_FUNC_NATIVE_SCOPED: u32 = 0x2000_0000;
 pub const SQLITE_SELFORDER1: u32 = 0x0200_0000;
 pub const SQLITE_FUNC_HASH_SZ: usize = 23;
 

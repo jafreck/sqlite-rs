@@ -450,13 +450,9 @@ impl RuntimeVtabTable for Table {
                 &mut message,
             )
         });
-        let message = Text(message).copy()?;
-        if rc == SQLITE_OK {
-            Ok(message)
-        } else {
-            status(rc, message)?;
-            unreachable!("non-OK integrity result");
-        }
+        let message = Text(message);
+        status(rc, None)?;
+        message.copy()
     }
 
     fn update(
@@ -1134,15 +1130,32 @@ mod tests {
         SQLITE_OK
     }
 
+    thread_local! {
+        static INTEGRITY_CODE: Cell<c_int> = const { Cell::new(SQLITE_OK) };
+    }
+
+    unsafe extern "C" fn integrity(
+        _: *mut sqlite3_vtab,
+        _: *const c_char,
+        _: *const c_char,
+        _: c_int,
+        report: *mut *mut c_char,
+    ) -> c_int {
+        let text = crate::library::alloc_string(b"virtual integrity report");
+        assert!(!text.is_null());
+        unsafe { report.write(text) };
+        INTEGRITY_CODE.get()
+    }
+
     #[test]
     fn c_module_negotiates_constraints_and_executes_through_extension_slots() {
         let module = sqlite3_module {
-            iVersion: 1,
-            xCreate: None,
+            iVersion: 4,
+            xCreate: Some(connect),
             xConnect: Some(connect),
             xBestIndex: Some(best_index),
             xDisconnect: Some(disconnect),
-            xDestroy: None,
+            xDestroy: Some(disconnect),
             xOpen: Some(open),
             xClose: Some(close),
             xFilter: Some(filter),
@@ -1161,7 +1174,7 @@ mod tests {
             xRelease: None,
             xRollbackTo: None,
             xShadowName: None,
-            xIntegrity: None,
+            xIntegrity: Some(integrity),
         };
         unsafe {
             let mut db = ptr::null_mut();
@@ -1193,6 +1206,21 @@ mod tests {
                 assert_eq!(sqlite3_step(stmt), SQLITE_DONE);
                 assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
             }
+            assert_eq!(sqlite3_exec(db, c"CREATE VIRTUAL TABLE check_probe USING c_scan".as_ptr(),
+                None, ptr::null_mut(), ptr::null_mut()), SQLITE_OK);
+            let mut stmt = ptr::null_mut();
+            let sql = c"PRAGMA integrity_check";
+            assert_eq!(sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()), SQLITE_OK);
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(c_bytes(sqlite3_column_text(stmt, 0).cast()), Some(b"virtual integrity report".as_slice()));
+            assert_eq!(sqlite3_step(stmt), SQLITE_DONE);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            INTEGRITY_CODE.set(SQLITE_IOERR);
+            assert_eq!(sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()), SQLITE_OK);
+            assert_eq!(sqlite3_step(stmt), SQLITE_IOERR);
+            assert_eq!(c_bytes(sqlite3_errmsg(db)), Some(b"disk I/O error".as_slice()));
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_IOERR);
+            INTEGRITY_CODE.set(SQLITE_OK);
             assert_eq!(sqlite3_close(db), SQLITE_OK);
         }
     }

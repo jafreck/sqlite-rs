@@ -257,7 +257,7 @@ fn scalar(vm: &mut VmState, op: &Instruction, host: &mut dyn VmHost) -> DbResult
     let builtin_load =
         function.flags & SQLITE_FUNC_BUILTIN != 0 && function.name.as_ref() == b"load_extension";
     if builtin_load
-        || (function.flags & SQLITE_FUNC_INTERNAL != 0
+        || (function.flags & (SQLITE_FUNC_INTERNAL | core::sqliteint::SQLITE_FUNC_NATIVE_SCOPED) != 0
             && matches!(function.implementation, FunctionImplementation::Scalar(_)))
     {
         let handled = vm.with_function_frame(|frame, _, _, _| -> DbResult<bool> {

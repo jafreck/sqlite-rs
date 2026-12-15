@@ -6,15 +6,15 @@ use crate::btmutex::{BtreeGuard, BtreeId, BtreeLocks, ConnectionId};
 use crate::btreeint::{BtSharedState, BtreeState, CursorData, TableLockKind};
 use crate::pager::{
     dispatch_file_control, lock_database_file, ClosePolicy, JournalFileIdentity, PagerFileAccess,
-    PagerFileIdentity, PagerFilenames, Pgno, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
+    PagerFileIdentity, PagerFilenames, PagerIo, Pgno, PAGER_MEMORY, PAGER_OMIT_JOURNAL,
 };
 use core::sqliteint::{
     BusyHandler, CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName, InterruptFlag,
     KeyInfo, ResultCode, SavepointOp, Schema, UnpackedRecord, Value,
 };
 use std::cmp::Ordering;
-use std::sync::{Arc, Mutex};
-use vfs::os::{FileControl, OpenFlags, Vfs};
+use std::sync::{Arc, Mutex, Weak};
+use vfs::os::{FileControl, OpenFlags, OsFile, Vfs};
 
 pub use crate::btreeint::{BtShared, TransactionState};
 
@@ -111,6 +111,44 @@ pub struct Btree {
     pub(super) state: BtreeState,
 }
 
+enum PagerIoSource {
+    Database(Option<Weak<Mutex<OsFile>>>),
+    Journal(Weak<BtShared>),
+}
+
+/// A non-owning capability for a pager file slot. It does not keep a file open.
+pub struct PagerIoHandle {
+    id: PagerFileIdentity,
+    source: PagerIoSource,
+}
+
+impl PagerIoHandle {
+    pub fn identity(&self) -> PagerFileIdentity {
+        self.id
+    }
+
+    pub fn with_file<T>(
+        &self,
+        run: impl FnOnce(Option<PagerIo<'_>>) -> DbResult<T>,
+    ) -> DbResult<T> {
+        match &self.source {
+            PagerIoSource::Database(file) => match file.as_ref().and_then(Weak::upgrade) {
+                Some(file) => {
+                    let mut file = lock_database_file(&file)?;
+                    run(Some(PagerIo::Disk(&mut file)))
+                }
+                None => run(None),
+            },
+            PagerIoSource::Journal(tree) => match tree.upgrade() {
+                Some(tree) => tree
+                    .state
+                    .with_checked_out(|state| run(state.pager.journal_io(self.id))),
+                None => run(None),
+            },
+        }
+    }
+}
+
 /// Copied planning metadata. No schema, cursor, or pager guard escapes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BtreeReadView {
@@ -180,6 +218,29 @@ impl Btree {
     /// otherwise the rollback slot (even if it is unopened).
     pub fn journal_file_identity(&self, guard: &BtreeGuard<'_>) -> DbResult<JournalFileIdentity> {
         self.with_pager_files(guard, |files| files.journal_id)
+    }
+
+    pub fn pager_io_handle(
+        &self,
+        guard: &BtreeGuard<'_>,
+        journal: bool,
+    ) -> DbResult<PagerIoHandle> {
+        self.with_pager_files(guard, |files| {
+            if journal {
+                let id = match files.journal_id {
+                    JournalFileIdentity::Rollback { id, .. } | JournalFileIdentity::Wal(id) => id,
+                };
+                PagerIoHandle {
+                    id,
+                    source: PagerIoSource::Journal(Arc::downgrade(&self.shared)),
+                }
+            } else {
+                PagerIoHandle {
+                    id: files.database_id,
+                    source: PagerIoSource::Database(files.database_file.map(Arc::downgrade)),
+                }
+            }
+        })
     }
 
     /// Delegate an xFileControl to the database file, or return NOTFOUND if

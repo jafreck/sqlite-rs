@@ -1,12 +1,13 @@
 use super::{ConnectionRuntime, OpenState};
 use compiler::CompileHost;
 use core::sqliteint::*;
-use core::vdbemem::{value_from_expr, ValueEnvironment, ValueSettings};
+use core::vdbemem::{value_from_expr, Mem, ValueEnvironment, ValueSettings};
 use std::cell::RefCell;
+use std::sync::Arc;
 use storage::btmutex::BtreeGuard;
 use vm::exec::transaction_cursor::{ChangeSite, PreUpdateInput, PreUpdateInsert, PreUpdateRecord};
 use vm::vdbeapi::{PreUpdateColumn, PreUpdateRow, PreUpdateRows, PreUpdateSide};
-use vm::vdbeaux::part_02::{preupdate_hook, PreUpdateChange, PreUpdateKey};
+use vm::vdbeaux::part_02::{preupdate_event, PreUpdateChange, PreUpdateKey};
 
 /// Session capture and apply use these ports without an engine dependency on
 /// the session implementation or any foreign callback types.
@@ -37,7 +38,14 @@ impl RuntimeSessionScope<'_> {
 
     /// Session capture shares SQLite's single preupdate registration.
     pub fn replace_preupdate_hook(&mut self, hook: Option<PreUpdateHook>) -> Option<PreUpdateHook> {
+        self.runtime.scoped_preupdate = None;
         super::super::sqlite3_preupdate_hook(&mut self.runtime.db, hook)
+    }
+
+    /// Lend the live runtime to the adapter only after copying the callback row.
+    pub fn replace_scoped_preupdate_hook(&mut self, hook: Option<PreUpdateHook>) {
+        self.runtime.scoped_preupdate = hook.clone();
+        super::super::sqlite3_preupdate_hook(&mut self.runtime.db, hook);
     }
 
     /// Look up a table without preparing SQL or invoking the SQL authorizer.
@@ -51,6 +59,88 @@ impl RuntimeSessionScope<'_> {
             Some(id) => Ok(!self.runtime.table(*id)?.is_view()),
             None => Ok(false),
         }
+    }
+}
+
+pub(super) struct OwnedPreUpdate {
+    op: ChangeOp,
+    database: Vec<u8>,
+    table: Vec<u8>,
+    old_rowid: Option<i64>,
+    new_rowid: Option<i64>,
+    column_count: u16,
+    trigger_depth: u32,
+    blob_write_column: Option<u16>,
+    old: Vec<DbResult<Value>>,
+    new: Vec<DbResult<Value>>,
+}
+
+impl OwnedPreUpdate {
+    pub(super) fn copy(event: PreUpdate<'_>) -> DbResult<Self> {
+        fn copy_row(
+            count: u16,
+            read: impl Fn(u16) -> DbResult<Value>,
+        ) -> DbResult<Vec<DbResult<Value>>> {
+            let mut row = Vec::new();
+            row.try_reserve_exact(count.into())?;
+            row.extend((0..count).map(read));
+            Ok(row)
+        }
+        let copy = |value| Mem::try_from_value(value, ValueSettings::default())?.into_value();
+        Ok(Self {
+            op: event.op,
+            database: super::copy_bytes(event.database)?,
+            table: super::copy_bytes(event.table)?,
+            old_rowid: event.old_rowid,
+            new_rowid: event.new_rowid,
+            column_count: event.column_count,
+            trigger_depth: event.trigger_depth,
+            blob_write_column: event.blob_write_column,
+            old: if event.op == ChangeOp::Insert {
+                Vec::new()
+            } else {
+                copy_row(event.column_count, |column| copy(event.values.old(column)?))?
+            },
+            new: if event.op == ChangeOp::Delete {
+                Vec::new()
+            } else {
+                copy_row(event.column_count, |column| {
+                    copy(event.values.new_value(column)?)
+                })?
+            },
+        })
+    }
+
+    fn event(&self) -> PreUpdate<'_> {
+        PreUpdate {
+            op: self.op,
+            database: &self.database,
+            table: &self.table,
+            old_rowid: self.old_rowid,
+            new_rowid: self.new_rowid,
+            column_count: self.column_count,
+            trigger_depth: self.trigger_depth,
+            blob_write_column: self.blob_write_column,
+            values: self,
+        }
+    }
+}
+
+impl PreUpdateValues for OwnedPreUpdate {
+    fn old(&self, column: u16) -> DbResult<&Value> {
+        self.old
+            .get(usize::from(column))
+            .ok_or_else(|| invalid_preupdate("missing old preupdate column"))?
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn new_value(&self, column: u16) -> DbResult<&Value> {
+        self.new
+            .get(usize::from(column))
+            .ok_or_else(|| invalid_preupdate("missing new preupdate column"))?
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -85,8 +175,31 @@ fn expand_record(bytes: &[u8], zero_tail: usize) -> DbResult<Vec<u8>> {
 }
 
 impl ConnectionRuntime {
+    pub(super) fn is_scoped_preupdate(&self, hook: &PreUpdateHook) -> bool {
+        self.scoped_preupdate
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, hook))
+    }
+
+    pub(super) fn invoke_scoped_preupdate(
+        &mut self,
+        hook: &PreUpdateHook,
+        event: OwnedPreUpdate,
+    ) -> DbResult<()> {
+        let invoke = self.scoped_function.clone().ok_or_else(|| {
+            DbError::new(
+                ResultCode::INTERNAL,
+                "scoped preupdate adapter is not installed",
+            )
+        })?;
+        invoke(self, &mut || {
+            hook(event.event());
+            Ok(())
+        })
+    }
+
     pub(super) fn emit_preupdate(
-        &self,
+        &mut self,
         site: &ChangeSite,
         guard: &BtreeGuard<'_>,
         old: Option<PreUpdateRecord<'_>>,
@@ -126,6 +239,7 @@ impl ConnectionRuntime {
         let mut columns = Vec::new();
         defaults.try_reserve_exact(usize::from(count))?;
         columns.try_reserve_exact(usize::from(count))?;
+        let environment = &*self;
         for column in &table.columns {
             defaults.push(column.default_index.map(|index| {
                 move || {
@@ -140,7 +254,7 @@ impl ConnectionRuntime {
                         .ok_or_else(|| {
                             invalid_preupdate("preupdate default index is out of range")
                         })?;
-                    value_from_expr(self, Some(&expr.expr), encoding, column.affinity)?
+                    value_from_expr(environment, Some(&expr.expr), encoding, column.affinity)?
                         .ok_or_else(|| invalid_preupdate("invalid preupdate default value"))
                 }
             }));
@@ -223,8 +337,7 @@ impl ConnectionRuntime {
                 new: rowid(site.new_rowid)?,
             },
         };
-        preupdate_hook(
-            &hook,
+        let event = preupdate_event(
             database,
             table,
             PreUpdateChange {
@@ -234,10 +347,17 @@ impl ConnectionRuntime {
                 blob_write_column: None,
                 values: &rows,
             },
-        )
+        )?;
+        if self.is_scoped_preupdate(&hook) {
+            let event = OwnedPreUpdate::copy(event)?;
+            self.invoke_scoped_preupdate(&hook, event)
+        } else {
+            hook(event);
+            Ok(())
+        }
     }
 
-    pub(super) fn emit_preupdate_insert(&self, insert: &PreUpdateInsert<'_>) -> DbResult<()> {
+    pub(super) fn emit_preupdate_insert(&mut self, insert: &PreUpdateInsert<'_>) -> DbResult<()> {
         let Some(hook) = self.db.hooks.pre_update.clone() else {
             return Ok(());
         };
@@ -266,7 +386,7 @@ impl ConnectionRuntime {
                 insert.columns,
             )),
         };
-        hook(PreUpdate {
+        let event = PreUpdate {
             op: ChangeOp::Insert,
             database: &self.db.databases[insert.database.index()].schema_name,
             table: insert.table,
@@ -277,7 +397,13 @@ impl ConnectionRuntime {
                 .map_err(|_| invalid_preupdate("invalid preupdate trigger depth"))?,
             blob_write_column: None,
             values: &rows,
-        });
-        Ok(())
+        };
+        if self.is_scoped_preupdate(&hook) {
+            let event = OwnedPreUpdate::copy(event)?;
+            self.invoke_scoped_preupdate(&hook, event)
+        } else {
+            hook(event);
+            Ok(())
+        }
     }
 }

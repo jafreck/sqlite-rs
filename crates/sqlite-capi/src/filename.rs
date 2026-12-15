@@ -1,8 +1,8 @@
 //! Connection-owned C filenames, including the pager's URI parameters.
 
 use super::Handle;
-use crate::library::{c_bytes, log, misuse};
-use crate::sqlite3::{sqlite3, sqlite3_filename};
+use crate::library::{c_bytes, log, misuse, CallbackArg};
+use crate::sqlite3::{sqlite3, sqlite3_file, sqlite3_filename};
 use core::sqliteint::{DbError, DbResult, IntegerParse, ResultCode};
 use core::util::{atoi, dec_or_hex_to_i64};
 use engine::main::part_02::{self, CreatedFilename, Filename};
@@ -46,6 +46,36 @@ pub(super) fn database_pointer(file: &CreatedFilename) -> sqlite3_filename {
 
 static CREATED_FILENAMES: LazyLock<Mutex<HashMap<usize, CreatedFilename>>> =
     LazyLock::new(Mutex::default);
+
+static COMPANION_FILES: LazyLock<Mutex<HashMap<usize, Weak<CallbackArg>>>> =
+    LazyLock::new(Mutex::default);
+
+pub(super) struct CompanionFile(usize);
+
+impl CompanionFile {
+    pub(super) fn register(name: sqlite3_filename, main: Weak<CallbackArg>) -> DbResult<Self> {
+        let mut files = COMPANION_FILES.lock().expect("C companion filenames");
+        files.try_reserve(1)?;
+        files.insert(name.addr(), main);
+        Ok(Self(name.addr()))
+    }
+}
+
+impl Drop for CompanionFile {
+    fn drop(&mut self) {
+        COMPANION_FILES.lock().expect("C companion filenames").remove(&self.0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_database_file_object(name: sqlite3_filename) -> *mut sqlite3_file {
+    COMPANION_FILES
+        .lock()
+        .expect("C companion filenames")
+        .get(&name.addr())
+        .and_then(Weak::upgrade)
+        .map_or(ptr::null_mut(), |file| file.get().cast())
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_create_filename(

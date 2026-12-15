@@ -296,6 +296,18 @@ pub trait VmHost {
         mutation::insert(tree, guard, cursor, payload, hint, None)
     }
 
+    /// Delete under the current admission. Hosts with a registered busy handler
+    /// must lend it for the pager operation.
+    fn delete_table_row(
+        &mut self,
+        source: BtreeSource,
+        cursor: &mut BtCursor,
+        flags: u8,
+    ) -> DbResult<()> {
+        let (tree, guard) = self.btree(source)?;
+        mutation::delete(tree, guard, cursor, flags, None)
+    }
+
     /// Access an index and its record callbacks in the current B-tree scope.
     fn column_index_access(&mut self, source: BtreeSource) -> DbResult<IndexAccess<'_>> {
         self.sorter_index_schema_host()?.index_access(source)

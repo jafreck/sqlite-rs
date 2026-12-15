@@ -1086,6 +1086,15 @@ pub fn preupdate_hook(
     table: &Table,
     change: PreUpdateChange<'_>,
 ) -> DbResult<()> {
+    hook(preupdate_event(database, table, change)?);
+    Ok(())
+}
+
+pub fn preupdate_event<'a>(
+    database: &'a [u8],
+    table: &'a Table,
+    change: PreUpdateChange<'a>,
+) -> DbResult<PreUpdate<'a>> {
     let (op, old_rowid, new_rowid) = match change.key {
         PreUpdateKey::Insert(rowid) => (ChangeOp::Insert, rowid, rowid),
         PreUpdateKey::Delete(rowid) => (ChangeOp::Delete, rowid, rowid),
@@ -1094,7 +1103,7 @@ pub fn preupdate_hook(
     let column_count = u16::try_from(table.columns.len())
         .map_err(|_| misuse("preupdate column count exceeds u16"))?;
     let has_rowid = table.has_rowid();
-    hook(PreUpdate {
+    Ok(PreUpdate {
         op,
         database,
         table: &table.name,
@@ -1104,8 +1113,7 @@ pub fn preupdate_hook(
         trigger_depth: change.trigger_depth,
         blob_write_column: change.blob_write_column,
         values: change.values,
-    });
-    Ok(())
+    })
 }
 
 #[cfg(test)]

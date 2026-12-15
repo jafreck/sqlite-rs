@@ -5,15 +5,34 @@
 use core::malloc::{sqlite3_malloc64, Allocation};
 use core::sqliteint::{DbError, DbResult, FileName, ResultCode};
 use std::sync::Arc;
-use vfs::os::{os_open, OpenFlags, OsFile, SyncFlags, Vfs, IOERR_SHORT_READ, IOERR_WRITE};
+use crate::pager::PagerFilenames;
+use vfs::os::{os_open, os_open_with_pager_names, OpenFlags, OsFile, PagerFileKind, SyncFlags, Vfs, IOERR_SHORT_READ, IOERR_WRITE};
 
 const MEMJOURNAL_DFLT_FILECHUNKSIZE: usize = 1024;
 const CHUNK_LINK_SIZE: usize = size_of::<usize>();
 
 struct Spill {
     vfs: Arc<dyn Vfs>,
-    name: Option<FileName>,
+    name: JournalName,
     flags: OpenFlags,
+}
+
+enum JournalName {
+    Standalone(Option<FileName>),
+    Pager(Arc<PagerFilenames>),
+}
+
+impl Spill {
+    fn open(&self) -> DbResult<OsFile> {
+        match &self.name {
+            JournalName::Standalone(name) => os_open(self.vfs.as_ref(), name.as_ref(), self.flags),
+            JournalName::Pager(names) => os_open_with_pager_names(
+                self.vfs.as_ref(),
+                names.for_open(PagerFileKind::Journal).expect("named rollback journal"),
+                self.flags,
+            ),
+        }.map(|(file, _)| file)
+    }
 }
 
 struct MemJournal {
@@ -54,7 +73,7 @@ impl MemJournal {
     }
 
     fn create_file(&self, spill: &Spill) -> DbResult<OsFile> {
-        let (mut file, _) = os_open(spill.vfs.as_ref(), spill.name.as_ref(), spill.flags)?;
+        let mut file = spill.open()?;
         let mut offset = 0;
         for chunk in &self.chunks {
             let count = (self.len - offset).min(self.chunk_size as u64);
@@ -133,6 +152,13 @@ enum Backing {
 pub struct JournalFile(Backing);
 
 impl JournalFile {
+    pub(crate) fn pager_io(&mut self) -> crate::pager::PagerIo<'_> {
+        match self.0 {
+            Backing::Disk(ref mut file) => crate::pager::PagerIo::Disk(file),
+            Backing::Memory(_) => crate::pager::PagerIo::MemoryJournal(self),
+        }
+    }
+
     pub fn is_in_memory(&self) -> bool {
         matches!(self.0, Backing::Memory(_))
     }
@@ -201,14 +227,26 @@ pub fn journal_open(
     flags: OpenFlags,
     spill: i32,
 ) -> DbResult<JournalFile> {
+    open_journal(Spill { vfs, name: JournalName::Standalone(name), flags }, spill)
+}
+
+pub(crate) fn pager_journal_open(
+    vfs: Arc<dyn Vfs>,
+    names: Arc<PagerFilenames>,
+    flags: OpenFlags,
+    spill: i32,
+) -> DbResult<JournalFile> {
+    open_journal(Spill { vfs, name: JournalName::Pager(names), flags }, spill)
+}
+
+fn open_journal(options: Spill, spill: i32) -> DbResult<JournalFile> {
     if spill < 0 {
         return Ok(mem_journal_open());
     }
     if spill == 0 {
-        let (file, _) = os_open(vfs.as_ref(), name.as_ref(), flags)?;
-        return Ok(JournalFile(Backing::Disk(file)));
+        return options.open().map(|file| JournalFile(Backing::Disk(file)));
     }
-    if name.is_none() && !flags.contains(OpenFlags::EXCLUSIVE) {
+    if matches!(options.name, JournalName::Standalone(None)) && !options.flags.contains(OpenFlags::EXCLUSIVE) {
         return Err(DbError::new(
             ResultCode::MISUSE,
             "unnamed journal must open exclusively",
@@ -216,7 +254,7 @@ pub fn journal_open(
     }
     Ok(JournalFile(Backing::Memory(MemJournal::new(
         spill as usize,
-        Some(Spill { vfs, name, flags }),
+        Some(options),
     ))))
 }
 

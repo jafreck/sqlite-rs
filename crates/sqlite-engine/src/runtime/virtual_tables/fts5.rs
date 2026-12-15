@@ -2,14 +2,15 @@ use super::{ConnectionRuntime, RuntimeVtabCursor, RuntimeVtabModule, RuntimeVtab
 use crate::vtab::{Constructor, VtabCall, VtabConfig, VtabMethods, VtabRegistration};
 use compiler::{VtabConstraintUse, VtabPlan, VtabPlanRequest};
 use core::sqliteint::*;
-use core::vdbemem::Mem;
+use core::vdbemem::{Mem, ScalarInvocation};
 use fts5::index::format::Fts5Index;
 use fts5::table::callbacks::{
     shadow_name, Fts5CallbackTable, Fts5RuntimeRegistry, FTS5_MODULE_VERSION,
 };
+pub(super) use fts5::table::callbacks::Fts5AuxiliaryId as AuxiliaryId;
 use fts5::table::cursor::{
     fts5_best_index, fts5_update, Fts5ConnectHost, Fts5Constraint, Fts5ConstraintOp, Fts5Cursor,
-    Fts5FullTable, Fts5OrderBy, Fts5Query, FTS5_BI_ORDER_RANK,
+    Fts5FullTable, Fts5IndexPlan, Fts5OrderBy, Fts5Query, FTS5_BI_ORDER_RANK,
 };
 use fts5::vocab::Fts5VocabHost;
 use fts5::{Fts5Config, Fts5TransactionOp};
@@ -131,6 +132,7 @@ impl RuntimeVtabModule for Module {
         table.set_virtual_table_id(id);
         Ok(Arc::new(Table(Arc::new(SharedTable {
             registry: Arc::clone(&self.0),
+            sort_plan: Mutex::new(None),
             state: Mutex::new(Some(State {
                 table: Some(table),
                 cursors: Vec::new(),
@@ -149,6 +151,7 @@ struct State {
 }
 
 struct SharedTable {
+    sort_plan: Mutex<Option<Fts5IndexPlan>>,
     registry: Arc<Fts5RuntimeRegistry>,
     state: Mutex<Option<State>>,
 }
@@ -189,12 +192,71 @@ fn disconnected() -> DbError {
 
 struct Table(Arc<SharedTable>);
 
+fn vtab_plan(plan: &Fts5IndexPlan) -> DbResult<VtabPlan> {
+    let mut usage = Vec::new();
+    usage.try_reserve_exact(plan.usage.len())?;
+    for used in &plan.usage {
+        let argument = u32::try_from(used.argv_index)
+            .map_err(|_| DbError::new(ResultCode::TOOBIG, "FTS5 index argument overflow"))?;
+        usage.push(VtabConstraintUse {
+            argument: NonZeroU32::new(argument),
+            omit: used.omit,
+            all_in: false,
+        });
+    }
+    Ok(VtabPlan {
+        usage,
+        index_number: i32::from(plan.idx_num),
+        index_string: Some(super::copy_bytes(&plan.idx_str)?.into_boxed_slice()),
+        order_consumed: plan.order_by_consumed,
+        estimated_cost: plan.estimated_cost,
+        estimated_rows: plan.estimated_rows,
+        unique: plan.unique,
+        explain_index_hex: false,
+    })
+}
+
 impl RuntimeVtabTable for Table {
+    fn function(
+        &self,
+        host: &mut ConnectionRuntime,
+        name: &[u8],
+        arity: i16,
+    ) -> DbResult<Option<FuncDef>> {
+        let Some(id) = self.0.registry.find_function(name) else {
+            return Ok(None);
+        };
+        let overloads = &mut host.vtabs.fts5_overloads;
+        let step = if let Some((_, step)) = overloads.iter().find(|(aux, _)| *aux == id) {
+            Arc::clone(step)
+        } else {
+            overloads.try_reserve(1)?;
+            let step: FunctionStep = Arc::new(|ctx, _| {
+                ctx.set_error(DbError::new(ResultCode::INTERNAL, "FTS5 auxiliary requires a live cursor"));
+            });
+            overloads.push((id, Arc::clone(&step)));
+            step
+        };
+        Ok(Some(FuncDef {
+            name: Arc::from(name),
+            arity,
+            encoding: Encoding::Utf8,
+            flags: SQLITE_FUNC_INTERNAL | Encoding::Utf8 as u32,
+            implementation: FunctionImplementation::Scalar(step),
+            destructor: None,
+        }))
+    }
+
     fn best_index(
         &self,
         _: &mut ConnectionRuntime,
         request: &VtabPlanRequest<'_>,
     ) -> DbResult<VtabPlan> {
+        if request.constraints.is_empty() && request.order_by.is_empty() {
+            if let Some(plan) = &*self.0.sort_plan.lock().expect("FTS5 sort plan") {
+                return vtab_plan(plan);
+            }
+        }
         let mut constraints = Vec::new();
         constraints.try_reserve_exact(request.constraints.len())?;
         constraints.extend(request.constraints.iter().map(|term| Fts5Constraint {
@@ -218,36 +280,9 @@ impl RuntimeVtabTable for Table {
             column: term.column,
             descending: term.descending,
         }));
-        let plan = self.0.with(|state| {
+        self.0.with(|state| {
             let table = state.table.as_ref().ok_or_else(disconnected)?;
-            let plan = fts5_best_index(&table.table.config, &table.state, &constraints, &order)?;
-            if plan.idx_num & FTS5_BI_ORDER_RANK != 0 {
-                // This host does not lend a scoped cursor to nested sort SQL.
-                // Leave rank ordering to the enclosing VM, using xColumn for the key.
-                return fts5_best_index(&table.table.config, &table.state, &constraints, &[]);
-            }
-            Ok(plan)
-        })?;
-        let mut usage = Vec::new();
-        usage.try_reserve_exact(plan.usage.len())?;
-        for used in plan.usage {
-            let argument = u32::try_from(used.argv_index)
-                .map_err(|_| DbError::new(ResultCode::TOOBIG, "FTS5 index argument overflow"))?;
-            usage.push(VtabConstraintUse {
-                argument: NonZeroU32::new(argument),
-                omit: used.omit,
-                all_in: false,
-            });
-        }
-        Ok(VtabPlan {
-            usage,
-            index_number: i32::from(plan.idx_num),
-            index_string: Some(plan.idx_str.into_boxed_slice()),
-            order_consumed: plan.order_by_consumed,
-            estimated_cost: plan.estimated_cost,
-            estimated_rows: plan.estimated_rows,
-            unique: plan.unique,
-            explain_index_hex: false,
+            vtab_plan(&fts5_best_index(&table.table.config, &table.state, &constraints, &order)?)
         })
     }
 
@@ -348,6 +383,48 @@ struct Cursor {
     eof: bool,
 }
 
+pub(super) fn invoke_scalar(
+    host: &mut ConnectionRuntime,
+    statement: StatementId,
+    function: &FuncDef,
+    args: &[FunctionValue<'_>],
+) -> DbResult<Option<Value>> {
+    let FunctionImplementation::Scalar(step) = &function.implementation else {
+        return Ok(None);
+    };
+    let Some((auxiliary, _)) = host.vtabs.fts5_overloads.iter().find(|(_, candidate)| {
+        Arc::ptr_eq(candidate, step)
+    }) else {
+        return Ok(None);
+    };
+    let auxiliary = *auxiliary;
+    let id = args.first().map_or(0, |value| value.int_value());
+    let slot = host.vtabs.cursors.iter().find_map(|slot| {
+        if slot.statement != statement {
+            return None;
+        }
+        let cursor = (slot.cursor.as_deref()? as &dyn Any).downcast_ref::<Cursor>()?;
+        (cursor.id == id).then_some(slot.id)
+    }).ok_or_else(|| DbError::new(ResultCode::ERROR, format!("no such cursor: {id}")))?;
+    let mut output =
+        Mem::with_connection_encoding(host.value_settings(), host.db.collations.encoding())
+            .with_memory(host.db.memory.memory());
+    host.with_vtab_cursor(slot, |cursor, host| {
+        let cursor = (cursor as &mut dyn Any).downcast_mut::<Cursor>().ok_or_else(disconnected)?;
+        output.call_scoped_callback(
+            |context, _| cursor.with(host, |cursor, table| {
+                cursor.invoke_auxiliary(table, auxiliary, context, args)
+            }),
+            args,
+            None,
+            ScalarInvocation::default(),
+            None,
+            None,
+        )
+    })?;
+    output.into_value().map(Some)
+}
+
 pub(super) fn callback_values<'a>(args: &'a [Mem<'static>]) -> DbResult<Vec<FunctionValue<'a>>> {
     let mut values = Vec::new();
     values.try_reserve_exact(args.len())?;
@@ -385,7 +462,17 @@ impl RuntimeVtabCursor for Cursor {
         self.eof = self.with(host, |cursor, table| {
             let query =
                 Fts5Query::prepare(table, cursor.id(), index, plan.unwrap_or_default(), &values)?;
-            cursor.filter(table, &query)?;
+            let sorting = index & FTS5_BI_ORDER_RANK != 0;
+            if sorting {
+                // The nested rank statement plans a full scan while filter owns the table.
+                let plan = fts5_best_index(&table.table.config, table.state, &[], &[])?;
+                *self.table.sort_plan.lock().expect("FTS5 sort plan") = Some(plan);
+            }
+            let result = cursor.filter(table, &query);
+            if sorting {
+                self.table.sort_plan.lock().expect("FTS5 sort plan").take();
+            }
+            result?;
             Ok(cursor.eof())
         })?;
         Ok(())

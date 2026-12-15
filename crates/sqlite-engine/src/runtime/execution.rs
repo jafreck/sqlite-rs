@@ -10,7 +10,7 @@ use compiler::alter::{invoke_alter_scalar, AlterRuntime};
 use compiler::CompileHost;
 use core::malloc::ConnectionMemory;
 use core::sqliteint::*;
-use core::vdbemem::{FunctionHost, Mem};
+use core::vdbemem::{FunctionHost, Mem, ScalarInvocation};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ffi::OsStr;
@@ -61,6 +61,17 @@ pub(super) struct NativeVm<'a, 'guard> {
     transaction: Option<TransactionState>,
     auto_commit: Option<AutocommitChange>,
     clock: Option<Box<dyn FnMut() -> Option<i64>>>,
+    pub(super) scoped_source: Option<&'a mut dyn ScopedVtabSource>,
+}
+
+pub(super) fn validate_scoped_scan(program: &vm::Program, table: VirtualTableId) -> DbResult<()> {
+    if program.read_only() && program.instructions().iter().filter(|op| {
+        op.opcode == vm::Opcode::VOpen && matches!(op.p4, P4::VirtualTable(id) if id == table)
+    }).count() == 1 {
+        Ok(())
+    } else {
+        Err(DbError::new(ResultCode::MISUSE, "statement does not scan the scoped virtual table once"))
+    }
 }
 
 struct VtabFilterScope<'a, 'run, 'runtime, 'guard> {
@@ -86,6 +97,7 @@ impl RuntimeVtabFilterHost for VtabFilterScope<'_, '_, '_, '_> {
 pub(super) struct TreeScope<'a> {
     admission: &'a BtreeAdmission,
     guard: Option<BtreeGuard<'a>>,
+    mask: DbMask,
     transient: &'a BtreeAdmission,
     transient_guard: Option<BtreeGuard<'a>>,
 }
@@ -94,13 +106,34 @@ impl<'a> TreeScope<'a> {
     pub(super) fn enter(
         admission: &'a BtreeAdmission,
         transient: &'a BtreeAdmission,
+        runtime: &ConnectionRuntime,
+        mask: DbMask,
     ) -> DbResult<Self> {
         Ok(Self {
             admission,
-            guard: Some(admission.enter_all()?),
+            guard: Some(Self::selected(admission, runtime, mask)?),
+            mask,
             transient,
             transient_guard: None,
         })
+    }
+
+    fn selected(
+        admission: &'a BtreeAdmission,
+        runtime: &ConnectionRuntime,
+        mask: DbMask,
+    ) -> DbResult<BtreeGuard<'a>> {
+        let mut trees = Vec::new();
+        trees.try_reserve_exact(runtime.db.trees.len())?;
+        for (index, tree) in runtime.db.trees.iter().enumerate() {
+            if let Some(tree) = tree {
+                let db = DbId::new(index as u8).expect("installed database slot");
+                if mask.test(db) || !mutation::is_sharable(tree) {
+                    trees.push(tree);
+                }
+            }
+        }
+        admission.enter(&trees)
     }
 
     fn guard(&self) -> &BtreeGuard<'a> {
@@ -128,13 +161,18 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
         drop(self.scope.guard.take());
         let result = run(self.runtime);
         // Connection admission remains held while the operation changes the tree set.
-        self.scope.guard = Some(
-            self.scope
-                .admission
-                .enter_all()
-                .expect("connection remains admitted"),
-        );
-        result
+        let reopened = TreeScope::selected(self.scope.admission, self.runtime, self.scope.mask);
+        match reopened {
+            Ok(guard) => {
+                self.scope.guard = Some(guard);
+                result
+            }
+            Err(error) => {
+                // Leave a valid admission for error cleanup even if selecting the set ran out of memory.
+                self.scope.guard = Some(self.scope.admission.enter_all().expect("connection remains admitted"));
+                Err(result.err().unwrap_or(error))
+            }
+        }
     }
 
     pub(super) fn new(
@@ -163,7 +201,22 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
             transaction: None,
             auto_commit: None,
             clock,
+            scoped_source: None,
         }
+    }
+
+    fn scoped_scan(&self) -> Option<&super::ScopedScan> {
+        self.runtime.statements[self.runtime.slot(self.id)?].scoped_scan.as_ref()
+    }
+
+    fn scoped_cursor(&self, id: VirtualCursorId) -> Option<bool> {
+        let (cursor, eof) = self.scoped_scan()?.cursor?;
+        (id == cursor).then_some(eof)
+    }
+
+    fn update_scoped_cursor(&mut self, id: VirtualCursorId, eof: bool) {
+        let i = self.runtime.slot(self.id).expect("executing statement");
+        self.runtime.statements[i].scoped_scan.as_mut().expect("scoped scan").cursor = Some((id, eof));
     }
 
     fn sync_transaction(&mut self) {
@@ -187,6 +240,9 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
     }
 
     fn count_execution(&mut self, active: bool) {
+        if let Some(slot) = self.runtime.slot(self.id) {
+            self.runtime.statements[slot].active = active;
+        }
         let db = &mut self.runtime.db;
         if active {
             db.active_statements += 1;
@@ -230,13 +286,19 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
         let db = &mut self.runtime.db;
         let index = i32::try_from(token.get() - 1)
             .map_err(|_| unsupported("invalid statement savepoint"))?;
+        let mut trees = Vec::new();
+        trees.try_reserve_exact(db.trees.len())?;
+        trees.extend(db.trees.iter().flatten().filter(|tree| {
+            mutation::transaction_state(Some(tree)) == storage::btree::TransactionState::Write
+        }));
+        let guard = self.scope.admission.enter(&trees)?;
         let mut result = Ok(());
-        for tree in db.trees.iter().flatten() {
+        for tree in trees {
             let status = (|| {
                 if rollback {
-                    transaction::savepoint(tree, self.scope.guard(), SavepointOp::Rollback, index)?;
+                    transaction::savepoint(tree, &guard, SavepointOp::Rollback, index)?;
                 }
-                transaction::savepoint(tree, self.scope.guard(), SavepointOp::Release, index)
+                transaction::savepoint(tree, &guard, SavepointOp::Release, index)
             })();
             result = result.and(status);
         }
@@ -272,6 +334,7 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
                 statement: self.id,
                 keep_read,
                 databases: std::array::from_fn(|_| None),
+                main: None,
                 random_error: None,
             },
             message,
@@ -317,6 +380,7 @@ struct LiveCommit<'a, 'guard> {
     statement: StatementId,
     keep_read: bool,
     databases: [Option<(CommitDatabase, Arc<PagerFilenames>)>; SQLITE_MAX_DB],
+    main: Option<Arc<PagerFilenames>>,
     random_error: Option<DbError>,
 }
 
@@ -356,10 +420,18 @@ impl CommitServices for LiveCommit<'_, '_> {
     fn virtual_sync(&mut self, message: &mut Option<Cow<'static, [u8]>>) -> DbResult<()> {
         vtab::sqlite3_vtab_sync_with_message(self.runtime, self.statement, message)?;
         // xSync may attach a database that was not in the VM's original admission.
-        let guard = self.admission.enter_all()?;
         let db = &self.runtime.db;
+        self.main = db.trees[DbId::MAIN.index()].as_ref().map(Btree::pager_filenames).transpose()?;
+        let mut trees = Vec::new();
+        trees.try_reserve_exact(db.trees.len())?;
+        trees.extend(db.trees.iter().flatten().filter(|tree| {
+            mutation::transaction_state(Some(tree)) != storage::btree::TransactionState::None
+        }));
+        let guard = self.admission.enter(&trees)?;
         for (index, tree) in db.trees.iter().enumerate() {
-            if let Some(tree) = tree {
+            if let Some(tree) = tree.as_ref().filter(|tree| {
+                mutation::transaction_state(Some(tree)) != storage::btree::TransactionState::None
+            }) {
                 let pager = mutation::pager_diagnostics(tree, &guard)?;
                 self.databases[index] = Some((
                     CommitDatabase {
@@ -416,7 +488,7 @@ impl CommitServices for LiveCommit<'_, '_> {
     }
 
     fn main_filename(&self) -> Option<&FileName> {
-        self.databases[DbId::MAIN.index()].as_ref()?.1.database()
+        self.main.as_ref()?.database()
     }
 
     fn journal_filename(&self, db: DbId) -> Option<&FileName> {
@@ -565,8 +637,20 @@ impl VmHost for NativeVm<'_, '_> {
         }
         Some((interval, self.runtime.invoke_progress()))
     }
-    fn with_btree_locks(&mut self, _: DbMask, run: &mut LockedRun<'_>) -> DbResult<()> {
+    fn with_btree_locks(&mut self, mask: DbMask, run: &mut LockedRun<'_>) -> DbResult<()> {
+        let previous_mask = self.scope.mask;
+        let mut combined = previous_mask;
+        combined.union(mask);
+        if combined == previous_mask {
+            run(self);
+            return Ok(());
+        }
+        let guard = TreeScope::selected(self.scope.admission, self.runtime, combined)?;
+        let previous = self.scope.guard.replace(guard);
+        self.scope.mask = combined;
         run(self);
+        self.scope.guard = previous;
+        self.scope.mask = previous_mask;
         Ok(())
     }
     fn transaction_cursor_host(&mut self) -> DbResult<&mut dyn TransactionCursorHost> {
@@ -678,6 +762,16 @@ impl VmHost for NativeVm<'_, '_> {
     ) -> DbResult<()> {
         let (tree, guard, busy) = self.btree_with_busy(source)?;
         mutation::insert_with_busy(tree, guard, cursor, payload, hint, None, busy)
+    }
+
+    fn delete_table_row(
+        &mut self,
+        source: BtreeSource,
+        cursor: &mut BtCursor,
+        flags: u8,
+    ) -> DbResult<()> {
+        let (tree, guard, busy) = self.btree_with_busy(source)?;
+        mutation::delete_with_busy(tree, guard, cursor, flags, None, busy)
     }
 
     fn set_journal_file_version(&mut self, db: DbId, version: u8) -> DbResult<()> {
@@ -897,7 +991,7 @@ impl VmHost for NativeVm<'_, '_> {
         CompileHost::schema(self.runtime, db).map(|s| s.schema)
     }
     fn reset_schema(&mut self, db: DbId) -> DbResult<()> {
-        self.runtime.reset_schema(Some(db))
+        self.runtime.request_schema_reset(Some(db), Some(self.id))
     }
     fn nested_sql(&mut self, _: DbId, sql: &[u8]) -> DbResult<()> {
         self.runtime.exec(Some(sql), None)
@@ -938,12 +1032,34 @@ impl VmHost for NativeVm<'_, '_> {
         args: &[FunctionValue<'_>],
     ) -> DbResult<Option<Value>> {
         self.sync_transaction();
+        if self.scoped_scan().is_some_and(|scan| scan.cursor.is_some())
+            && self.runtime.is_fts5_overload(function)
+        {
+            let mut output = self.make_cell();
+            let source = self.scoped_source.as_deref_mut().ok_or_else(super::invalid_stmt)?;
+            let args = args.get(1..).ok_or_else(super::invalid_stmt)?;
+            output.call_scoped_callback(
+                |context, _| source.call_auxiliary(self.runtime, &function.name, context, args),
+                args,
+                None,
+                ScalarInvocation::default(),
+                None,
+                None,
+            )?;
+            return output.into_value().map(Some);
+        }
         if is_attachment_scalar(function) {
             return self.with_released_btrees(|runtime| {
                 runtime.invoke_attachment_function(function, args)
             });
         }
         if let Some(result) = self.runtime.invoke_fts3_scalar(function, args)? {
+            return Ok(Some(result));
+        }
+        if let Some(result) = self.runtime.invoke_fts5_scalar(self.id, function, args)? {
+            return Ok(Some(result));
+        }
+        if let Some(result) = self.runtime.invoke_rtree_scalar(function, args)? {
             return Ok(Some(result));
         }
         let interrupt = self.runtime.prepare_interrupt();
@@ -958,7 +1074,7 @@ impl VmHost for NativeVm<'_, '_> {
             .clone()
             .ok_or_else(|| DbError::new(ResultCode::INTERNAL, "scoped function adapter is not installed"))?;
         self.sync_transaction();
-        self.with_released_btrees(|runtime| invoke(runtime, call))
+        invoke(self.runtime, call)
     }
 
     fn invoke_load_extension(&mut self, args: &[FunctionValue<'_>]) -> DbResult<()> {
@@ -1024,10 +1140,14 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn virtual_integrity(&mut self, _: DbId, table: TableId, flags: i32) -> DbResult<Option<Vec<u8>>> {
-        let id = vtab::sqlite3_get_vtable(self.runtime, table)
-            .ok_or_else(|| DbError::new(ResultCode::SCHEMA, "virtual table is disconnected"))?;
+        let Some(id) = vtab::sqlite3_get_vtable(self.runtime, table) else {
+            return Ok(None);
+        };
         let instance = self.runtime.vtab_instance(id)?;
-        self.runtime.with_vtab_callback(|runtime| instance.integrity(runtime, flags))
+        vtab::sqlite3_vtab_lock(self.runtime, id)?;
+        let result = self.runtime.with_vtab_callback(|runtime| instance.integrity(runtime, flags));
+        let released = vtab::sqlite3_vtab_unlock(self.runtime, id);
+        result.and_then(|report| released.map(|()| report))
     }
 
     fn virtual_update(
@@ -1042,10 +1162,33 @@ impl VmHost for NativeVm<'_, '_> {
 
     fn open_virtual_cursor(&mut self, table: VirtualTableId) -> DbResult<VirtualCursorId> {
         self.sync_transaction();
+        if self.scoped_scan().is_some_and(|scan| scan.table == table) {
+            if self.scoped_scan().is_some_and(|scan| scan.cursor.is_some()) {
+                return Err(super::invalid_stmt());
+            }
+            let source = self.scoped_source.as_deref_mut().ok_or_else(super::invalid_stmt)?;
+            let id = self.runtime.next_virtual_cursor_id()?;
+            self.runtime.vtabs.registry.cursor_opened(table)?;
+            let result = self.runtime.with_vtab_callback(|runtime| source.open(runtime));
+            if let Err(error) = result {
+                if let Err(cleanup) = vtab::vtab_cursor_closed(self.runtime, table) {
+                    report(&cleanup);
+                }
+                return Err(error);
+            }
+            self.update_scoped_cursor(id, true);
+            return Ok(id);
+        }
         self.runtime.open_vtab_cursor(table, self.id)
     }
 
     fn virtual_filter(&mut self, id: VirtualCursorId, index: i32, plan: Option<&[u8]>, args: &mut [Mem<'static>]) -> DbResult<()> {
+        if self.scoped_cursor(id).is_some() {
+            let source = self.scoped_source.as_deref_mut().ok_or_else(super::invalid_stmt)?;
+            let step = self.runtime.with_vtab_callback(|runtime| source.rewind(runtime))?;
+            self.update_scoped_cursor(id, step == StepOutcome::Done);
+            return Ok(());
+        }
         self.runtime.with_vtab_cursor(id, |cursor, host| cursor.filter(host, index, plan, args))
     }
 
@@ -1065,22 +1208,51 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn virtual_next(&mut self, id: VirtualCursorId) -> DbResult<()> {
+        if self.scoped_cursor(id).is_some() {
+            let source = self.scoped_source.as_deref_mut().ok_or_else(super::invalid_stmt)?;
+            let step = self.runtime.with_vtab_callback(|runtime| source.next(runtime))?;
+            self.update_scoped_cursor(id, step == StepOutcome::Done);
+            return Ok(());
+        }
         self.runtime.with_vtab_cursor(id, |cursor, host| cursor.next(host))
     }
 
     fn virtual_eof(&mut self, id: VirtualCursorId) -> DbResult<bool> {
+        if let Some(eof) = self.scoped_cursor(id) {
+            return Ok(eof);
+        }
         self.runtime.with_vtab_cursor(id, |cursor, _| Ok(cursor.eof()))
     }
 
     fn virtual_rowid(&mut self, id: VirtualCursorId) -> DbResult<i64> {
+        if self.scoped_cursor(id).is_some() {
+            return self.scoped_source.as_deref().ok_or_else(super::invalid_stmt)?.rowid();
+        }
         self.runtime.with_vtab_cursor(id, |cursor, host| cursor.rowid(host))
     }
 
     fn virtual_column(&mut self, id: VirtualCursorId, column: i32, no_change: bool, output: &mut Mem<'static>) -> DbResult<()> {
+        if self.scoped_cursor(id).is_some() {
+            let column = usize::try_from(column).map_err(|_| super::invalid_column())?;
+            let source = self.scoped_source.as_deref_mut().ok_or_else(super::invalid_stmt)?;
+            return self.runtime.with_vtab_callback(|runtime| {
+                output.call_virtual_column(|context| source.column(runtime, column, context))
+            });
+        }
         self.runtime.with_vtab_cursor(id, |cursor, host| cursor.column(host, column, no_change, output))
     }
 
     fn close_virtual_cursor_with_status(&mut self, id: VirtualCursorId) -> DbResult<ResultCode> {
+        if self.scoped_cursor(id).is_some() {
+            let source = self.scoped_source.as_deref_mut().ok_or_else(super::invalid_stmt)?;
+            let i = self.runtime.slot(self.id).expect("executing statement");
+            let scan = self.runtime.statements[i].scoped_scan.as_mut().expect("scoped scan");
+            scan.cursor = None;
+            let table = scan.table;
+            self.runtime.with_vtab_callback(|runtime| source.close(runtime));
+            vtab::vtab_cursor_closed(self.runtime, table)?;
+            return Ok(ResultCode::OK);
+        }
         self.runtime.close_vtab_cursor(id)
     }
 
@@ -1146,7 +1318,7 @@ impl VmFinalizationHost for NativeVm<'_, '_> {
         run(self);
     }
     fn dispose_virtual_cursor(&mut self, id: VirtualCursorId) {
-        if let Err(error) = self.runtime.close_vtab_cursor(id) {
+        if let Err(error) = self.close_virtual_cursor_with_status(id) {
             report(&error);
         }
     }
@@ -1250,6 +1422,13 @@ impl StatementHost for NativeVm<'_, '_> {
         let compiled = self
             .runtime
             .reprepare_statement(self.id, input, bindings, explain)?;
+        if let Some(scan) = self.scoped_scan() {
+            validate_scoped_scan(&compiled.program, scan.table)?;
+        }
+        let mask = compiled.program.metadata().lock_mask;
+        let guard = TreeScope::selected(self.scope.admission, self.runtime, mask)?;
+        self.scope.guard = Some(guard);
+        self.scope.mask = mask;
         if let Some(i) = self.runtime.slot(self.id) {
             self.runtime.db.statements[i] = StatementExpiration::Current;
             self.runtime.statements[i].databases = compiled.program.metadata().databases;
@@ -1440,10 +1619,12 @@ impl TransactionCursorServices for NativeVm<'_, '_> {
         old: Option<PreUpdateRecord<'_>>,
         new: Option<PreUpdateInput<'_>>,
     ) -> DbResult<()> {
+        self.sync_transaction();
         self.runtime
             .emit_preupdate(site, self.scope.guard(), old, new)
     }
     fn pre_update_insert(&mut self, insert: &PreUpdateInsert<'_>) -> DbResult<()> {
+        self.sync_transaction();
         self.runtime.emit_preupdate_insert(insert)
     }
     fn post_update(&mut self, site: &ChangeSite) {

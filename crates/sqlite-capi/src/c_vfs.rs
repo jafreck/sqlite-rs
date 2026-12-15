@@ -17,17 +17,19 @@ use engine::main::{
 use engine::PragmaFileControl;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::{Cell, UnsafeCell};
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, OsStr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
-use storage::pager::VfsBusyHandler;
+use storage::btree::PagerIoHandle;
+use storage::pager::{PagerFileIdentity, PagerFilenames, PagerIo, VfsBusyHandler};
 use vfs::os::{
-    self, Access, ExtensionLibrary, FileControl, FullPath, IoMethods, LockLevel, OpenFlags,
+    self, Access, ExtensionLibrary, FileControl, FullPath, IoMethods, LockLevel, OpenFlags, OsFile,
     PagerFileKind, PagerOpenNames, ShmLock, ShmMapping, ShmRegion, SyncFlags, Vfs, VfsFile,
 };
 
@@ -222,6 +224,37 @@ struct ForwardOpen {
     previous: *const Self,
 }
 
+// The pager keeps the same owned database path allocation for all its opens.
+static MAIN_FILES: LazyLock<Mutex<HashMap<usize, Weak<CallbackArg>>>> =
+    LazyLock::new(Mutex::default);
+
+struct MainFile {
+    key: usize,
+    _address: Arc<CallbackArg>,
+}
+
+impl MainFile {
+    fn register(key: usize, address: CallbackArg) -> DbResult<Self> {
+        let mut files = MAIN_FILES.lock().expect("C main VFS files");
+        files.try_reserve(1)?;
+        let address = Arc::new(address);
+        files.insert(key, Arc::downgrade(&address));
+        Ok(Self { key, _address: address })
+    }
+}
+
+pub(super) fn foreign_main_file(names: &PagerFilenames) -> Option<*mut sqlite3_file> {
+    let key = names.database()?.path.as_ptr().addr();
+    MAIN_FILES.lock().expect("C main VFS files").get(&key)?.upgrade()
+        .map(|file| file.get().cast())
+}
+
+impl Drop for MainFile {
+    fn drop(&mut self) {
+        MAIN_FILES.lock().expect("C main VFS files").remove(&self.key);
+    }
+}
+
 impl Drop for ForwardOpen {
     fn drop(&mut self) {
         FORWARD_OPEN.set(self.previous);
@@ -248,6 +281,7 @@ impl ForeignVfs {
         &self,
         name: Option<(CreatedFilename, PagerFileKind)>,
         flags: OpenFlags,
+        pager_key: Option<(usize, PagerFileKind)>,
     ) -> DbResult<(Box<dyn VfsFile>, OpenFlags)> {
         let open = required(unsafe { (*self.pointer()).xOpen })?;
         let layout = Layout::from_size_align(self.file_size, align_of::<u128>())
@@ -262,6 +296,8 @@ impl ForeignVfs {
             region: None,
             busy: None,
             fetched: None,
+            main: None,
+            companion: None,
         };
         let name = file
             .name
@@ -274,6 +310,16 @@ impl ForeignVfs {
                     PagerFileKind::Wal => filename::sqlite3_filename_wal(database),
                 }
             });
+        if let Some((key, kind)) = pager_key {
+            if kind == PagerFileKind::Database {
+                file.main = Some(MainFile::register(key, file.address)?);
+            } else {
+                let main = MAIN_FILES.lock().expect("C main VFS files").get(&key).cloned();
+                if let Some(main) = main {
+                    file.companion = Some(filename::CompanionFile::register(name, main)?);
+                }
+            }
+        }
         let mut out = flags.bits() as c_int;
         {
             let scope = ForwardOpen {
@@ -338,7 +384,7 @@ impl Vfs for ForeignVfs {
                     .map(|name| (name, PagerFileKind::Database))
             })
             .transpose()?;
-        self.open_file(name, flags)
+        self.open_file(name, flags, None)
     }
 
     fn open_with_pager_names(
@@ -352,7 +398,11 @@ impl Vfs for ForeignVfs {
             &names.wal.path,
             names.uri_parameters(),
         )?;
-        self.open_file(Some((name, names.kind)), flags)
+        self.open_file(
+            Some((name, names.kind)),
+            flags,
+            Some((names.database.path.as_ptr().addr(), names.kind)),
+        )
     }
 
     fn access(&self, path: &Path, mode: Access) -> DbResult<bool> {
@@ -527,6 +577,8 @@ struct ForeignFile {
     region: Option<ForeignRegion>,
     busy: Option<Box<VfsBusyHandler>>,
     fetched: Option<(i64, CallbackArg)>,
+    main: Option<MainFile>,
+    companion: Option<filename::CompanionFile>,
 }
 
 struct ForwardShmMap {
@@ -607,6 +659,8 @@ impl Drop for ForeignFile {
         if let Err(error) = self.close_file() {
             log(error.code, error.message_bytes());
         }
+        drop(self.companion.take());
+        drop(self.main.take());
         unsafe { dealloc(self.address.get().cast(), self.layout) };
     }
 }
@@ -1223,8 +1277,16 @@ unsafe extern "C" fn native_reserved(file: *mut sqlite3_file, out: *mut c_int) -
     )
 }
 unsafe extern "C" fn native_control(file: *mut sqlite3_file, op: c_int, arg: *mut c_void) -> c_int {
-    use crate::sqlite3::*;
     let file = unsafe { native_file(file) };
+    unsafe { native_control_with(op, arg, |control| file.file_control(control)) }
+}
+
+unsafe fn native_control_with(
+    op: c_int,
+    arg: *mut c_void,
+    mut control_file: impl FnMut(FileControl<'_>) -> DbResult<()>,
+) -> c_int {
+    use crate::sqlite3::*;
     if matches!(op, SQLITE_FCNTL_VFSNAME | SQLITE_FCNTL_TEMPFILENAME) && !arg.is_null() {
         let mut name = Vec::new();
         let mut path: Option<PathBuf> = None;
@@ -1234,7 +1296,7 @@ unsafe extern "C" fn native_control(file: *mut sqlite3_file, op: c_int, arg: *mu
             &mut path
         };
         return code(
-            file.file_control(FileControl::Custom {
+            control_file(FileControl::Custom {
                 opcode: op,
                 argument,
             })
@@ -1258,7 +1320,7 @@ unsafe extern "C" fn native_control(file: *mut sqlite3_file, op: c_int, arg: *mu
             argument: unsafe { c_bytes(args.add(2).read()) }.map(Into::into),
             result: None,
         };
-        let result = file.file_control(FileControl::Custom {
+        let result = control_file(FileControl::Custom {
             opcode: op,
             argument: &mut pragma,
         });
@@ -1307,7 +1369,7 @@ unsafe extern "C" fn native_control(file: *mut sqlite3_file, op: c_int, arg: *mu
             argument: &mut raw,
         },
     };
-    code(file.file_control(control).map(|()| {
+    code(control_file(control).map(|()| {
         if op == SQLITE_FCNTL_LOCKSTATE && !arg.is_null() {
             unsafe { arg.cast::<c_int>().write(level as c_int) };
         }
@@ -1362,17 +1424,23 @@ unsafe extern "C" fn native_shm_lock(
     count: c_int,
     flags: c_int,
 ) -> c_int {
+    code(shm_lock_arguments(slot, count, flags).and_then(|(slot, count, lock)| unsafe {
+        native_file(file).shm_lock(slot, count, lock)
+    }))
+}
+
+fn shm_lock_arguments(slot: c_int, count: c_int, flags: c_int) -> DbResult<(usize, usize, ShmLock)> {
     let lock = match flags {
         flags if flags == SQLITE_SHM_UNLOCK | SQLITE_SHM_SHARED => ShmLock::UnlockShared,
         flags if flags == SQLITE_SHM_LOCK | SQLITE_SHM_SHARED => ShmLock::LockShared,
         flags if flags == SQLITE_SHM_UNLOCK | SQLITE_SHM_EXCLUSIVE => ShmLock::UnlockExclusive,
         flags if flags == SQLITE_SHM_LOCK | SQLITE_SHM_EXCLUSIVE => ShmLock::LockExclusive,
-        _ => return os::IOERR_SHMLOCK.0,
+        _ => return Err(error(os::IOERR_SHMLOCK.0)),
     };
     let (Ok(slot), Ok(count)) = (usize::try_from(slot), usize::try_from(count)) else {
-        return os::IOERR_SHMLOCK.0;
+        return Err(error(os::IOERR_SHMLOCK.0));
     };
-    code(unsafe { native_file(file) }.shm_lock(slot, count, lock))
+    Ok((slot, count, lock))
 }
 
 unsafe extern "C" fn native_shm_unmap(file: *mut sqlite3_file, delete: c_int) -> c_int {
@@ -1410,6 +1478,318 @@ static NATIVE_IO: sqlite3_io_methods = sqlite3_io_methods {
     xUnfetch: None,
 };
 
+// Both the connection and the pager own the loan's lifetime. The capability
+// itself is weak so holding a C facade cannot keep a database or WAL open.
+#[repr(C)]
+struct PagerCFile {
+    base: UnsafeCell<sqlite3_file>,
+    file: PagerIoHandle,
+}
+
+// Only SQLite writes pMethods, while admitting the pager and locking the
+// facade registry. C callers must synchronize use with file close/reopen.
+unsafe impl Send for PagerCFile {}
+unsafe impl Sync for PagerCFile {}
+
+static PAGER_FILES: LazyLock<Mutex<HashMap<PagerFileIdentity, Weak<PagerCFile>>>> =
+    LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+pub(super) struct PagerCFiles(HashMap<PagerFileIdentity, Arc<PagerCFile>>);
+
+impl PagerCFiles {
+    pub(super) fn pointer(&mut self, file: PagerIoHandle) -> DbResult<*mut sqlite3_file> {
+        let methods = file.with_file(|open| match open {
+            Some(PagerIo::Disk(file)) => {
+                if let Some(foreign) = file.downcast_file_mut::<ForeignFile>() {
+                    return Ok(Err(foreign.pointer()));
+                }
+                let methods = if file
+                    .io_methods()
+                    .is_some_and(|methods| methods.shared_memory)
+                {
+                    &PAGER_SHM_IO
+                } else {
+                    &PAGER_IO
+                };
+                Ok(Ok(ptr::from_ref(methods)))
+            }
+            Some(PagerIo::MemoryJournal(_)) => Ok(Ok(ptr::from_ref(&PAGER_IO))),
+            None => Ok(Ok(ptr::null())),
+        })?;
+        let methods = match methods {
+            Ok(methods) => methods,
+            Err(foreign) => return Ok(foreign),
+        };
+        let id = file.identity();
+        let mut registry = PAGER_FILES.lock().expect("C pager file objects");
+        let record = if let Some(record) = self.0.get(&id) {
+            record
+        } else {
+            self.0.try_reserve(1)?;
+            let record = if let Some(record) = registry.get(&id).and_then(Weak::upgrade) {
+                record
+            } else {
+                registry.retain(|_, record| record.strong_count() != 0);
+                registry.try_reserve(1)?;
+                let record = Arc::new(PagerCFile {
+                    base: UnsafeCell::new(sqlite3_file { pMethods: methods }),
+                    file,
+                });
+                registry.insert(id, Arc::downgrade(&record));
+                record
+            };
+            self.0.entry(id).or_insert(record)
+        };
+        let pointer = record.base.get();
+        unsafe {
+            if (*pointer).pMethods != methods {
+                (*pointer).pMethods = methods;
+            }
+        }
+        Ok(pointer)
+    }
+}
+
+unsafe fn pager_io<R>(
+    file: *mut sqlite3_file,
+    run: impl FnOnce(PagerIo<'_>) -> DbResult<R>,
+) -> DbResult<R> {
+    let record = unsafe { &*file.cast::<PagerCFile>() };
+    record
+        .file
+        .with_file(|file| run(file.ok_or_else(|| error(ResultCode::IOERR.0))?))
+}
+
+unsafe fn pager_disk<R>(
+    file: *mut sqlite3_file,
+    run: impl FnOnce(&mut OsFile) -> DbResult<R>,
+) -> DbResult<R> {
+    unsafe {
+        pager_io(file, |io| match io {
+            PagerIo::Disk(file) => run(file),
+            PagerIo::MemoryJournal(_) => Err(error(ResultCode::NOTFOUND.0)),
+        })
+    }
+}
+
+unsafe extern "C" fn pager_close(_: *mut sqlite3_file) -> c_int {
+    misuse("cannot close a borrowed pager file")
+}
+
+unsafe extern "C" fn pager_read(
+    file: *mut sqlite3_file,
+    out: *mut c_void,
+    n: c_int,
+    at: i64,
+) -> c_int {
+    code(dims(n, at).and_then(|(n, at)| unsafe {
+        pager_io(file, |io| match io {
+            PagerIo::Disk(file) => {
+                let out = if n == 0 {
+                    &mut []
+                } else {
+                    out.cast::<u8>().write_bytes(0, n);
+                    slice::from_raw_parts_mut(out.cast(), n)
+                };
+                file.read(at, out)
+            }
+            PagerIo::MemoryJournal(file) => {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(n)?;
+                bytes.resize(n, 0);
+                file.read(at, &mut bytes)?;
+                if n != 0 {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast(), n);
+                }
+                Ok(())
+            }
+        })
+    }))
+}
+
+unsafe extern "C" fn pager_write(
+    file: *mut sqlite3_file,
+    data: *const c_void,
+    n: c_int,
+    at: i64,
+) -> c_int {
+    code(dims(n, at).and_then(|(n, at)| {
+        let data = if n == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(data.cast(), n) }
+        };
+        unsafe {
+            pager_io(file, |io| match io {
+                PagerIo::Disk(file) => file.write(at, data),
+                PagerIo::MemoryJournal(file) => file.write(at, data),
+            })
+        }
+    }))
+}
+
+unsafe extern "C" fn pager_truncate(file: *mut sqlite3_file, size: i64) -> c_int {
+    code(dims(0, size).and_then(|(_, size)| unsafe {
+        pager_io(file, |io| match io {
+            PagerIo::Disk(file) => file.truncate(size),
+            PagerIo::MemoryJournal(file) => file.truncate(size),
+        })
+    }))
+}
+
+unsafe extern "C" fn pager_sync(file: *mut sqlite3_file, flags: c_int) -> c_int {
+    let flags = SyncFlags::from_bits(flags as u32);
+    code(unsafe {
+        pager_io(file, |io| match io {
+            PagerIo::Disk(file) => file.sync(flags),
+            PagerIo::MemoryJournal(file) => file.sync(flags),
+        })
+    })
+}
+
+unsafe extern "C" fn pager_size(file: *mut sqlite3_file, out: *mut i64) -> c_int {
+    code(unsafe {
+        pager_io(file, |io| match io {
+            PagerIo::Disk(file) => file.file_size(),
+            PagerIo::MemoryJournal(file) => file.file_size(),
+        })
+        .and_then(offset)
+        .map(|size| out.write(size))
+    })
+}
+
+unsafe extern "C" fn pager_lock(file: *mut sqlite3_file, level: c_int) -> c_int {
+    code(lock_level(level).and_then(|level| unsafe { pager_disk(file, |file| file.lock(level)) }))
+}
+
+unsafe extern "C" fn pager_unlock(file: *mut sqlite3_file, level: c_int) -> c_int {
+    code(lock_level(level).and_then(|level| unsafe { pager_disk(file, |file| file.unlock(level)) }))
+}
+
+unsafe extern "C" fn pager_reserved(file: *mut sqlite3_file, out: *mut c_int) -> c_int {
+    code(unsafe {
+        pager_disk(file, OsFile::check_reserved_lock).map(|value| out.write(value.into()))
+    })
+}
+
+unsafe extern "C" fn pager_control(file: *mut sqlite3_file, op: c_int, arg: *mut c_void) -> c_int {
+    unsafe {
+        native_control_with(op, arg, |control| {
+            pager_disk(file, |file| file.file_control(control))
+        })
+    }
+}
+
+unsafe extern "C" fn pager_sector(file: *mut sqlite3_file) -> c_int {
+    unsafe {
+        pager_io(file, |io| {
+            Ok(match io {
+                PagerIo::Disk(file) => file.sector_size() as c_int,
+                PagerIo::MemoryJournal(_) => vfs::os::SQLITE_DEFAULT_SECTOR_SIZE as c_int,
+            })
+        })
+    }
+    .unwrap_or_else(|error| {
+        log(error.code, error.message_bytes());
+        vfs::os::SQLITE_DEFAULT_SECTOR_SIZE as c_int
+    })
+}
+
+unsafe extern "C" fn pager_device(file: *mut sqlite3_file) -> c_int {
+    unsafe {
+        pager_io(file, |io| {
+            Ok(match io {
+                PagerIo::Disk(file) => file.device_characteristics() as c_int,
+                PagerIo::MemoryJournal(_) => 0,
+            })
+        })
+    }
+    .unwrap_or_else(|error| {
+        log(error.code, error.message_bytes());
+        0
+    })
+}
+
+unsafe extern "C" fn pager_shm_map(
+    file: *mut sqlite3_file,
+    page: c_int,
+    len: c_int,
+    extend: c_int,
+    out: *mut *mut c_void,
+) -> c_int {
+    if out.is_null() {
+        return os::IOERR_SHMMAP.0;
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    if page < 0 || len <= 0 || extend != 0 {
+        return os::IOERR_SHMMAP.0;
+    }
+    code(unsafe {
+        pager_disk(file, |file| {
+            match file.shm_map(page as u32, len as usize, false)? {
+                ShmMapping::Unmapped => Ok(()),
+                ShmMapping::ReadOnlyUnmapped => Err(error(READONLY_CANTINIT)),
+                _ => Err(error(os::IOERR_SHMMAP.0)),
+            }
+        })
+    })
+}
+
+unsafe extern "C" fn pager_shm_lock(
+    file: *mut sqlite3_file,
+    slot: c_int,
+    count: c_int,
+    flags: c_int,
+) -> c_int {
+    code(
+        shm_lock_arguments(slot, count, flags).and_then(|(slot, count, lock)| unsafe {
+            pager_disk(file, |file| file.shm_lock(slot, count, lock))
+        }),
+    )
+}
+
+unsafe extern "C" fn pager_shm_barrier(file: *mut sqlite3_file) {
+    if let Err(error) = unsafe { pager_disk(file, |file| file.shm_barrier()) } {
+        log(error.code, error.message_bytes());
+    }
+}
+
+unsafe extern "C" fn pager_shm_unmap(file: *mut sqlite3_file, delete: c_int) -> c_int {
+    code(unsafe { pager_disk(file, |file| file.shm_unmap(delete != 0)) })
+}
+
+static PAGER_SHM_IO: sqlite3_io_methods = sqlite3_io_methods {
+    iVersion: 2,
+    xShmMap: Some(pager_shm_map),
+    xShmLock: Some(pager_shm_lock),
+    xShmBarrier: Some(pager_shm_barrier),
+    xShmUnmap: Some(pager_shm_unmap),
+    ..PAGER_IO
+};
+
+static PAGER_IO: sqlite3_io_methods = sqlite3_io_methods {
+    iVersion: 1,
+    xClose: Some(pager_close),
+    xRead: Some(pager_read),
+    xWrite: Some(pager_write),
+    xTruncate: Some(pager_truncate),
+    xSync: Some(pager_sync),
+    xFileSize: Some(pager_size),
+    xLock: Some(pager_lock),
+    xUnlock: Some(pager_unlock),
+    xCheckReservedLock: Some(pager_reserved),
+    xFileControl: Some(pager_control),
+    xSectorSize: Some(pager_sector),
+    xDeviceCharacteristics: Some(pager_device),
+    xShmMap: None,
+    xShmLock: None,
+    xShmBarrier: None,
+    xShmUnmap: None,
+    xFetch: None,
+    xUnfetch: None,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1421,7 +1801,8 @@ mod tests {
     use crate::exec::sqlite3_exec;
     use crate::sqlite3::{
         sqlite3, sqlite3_db_config, sqlite3_stmt, SQLITE_DBCONFIG_ENABLE_FKEY, SQLITE_ERROR,
-        SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_VFS_POINTER,
+        SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_JOURNAL_POINTER,
+        SQLITE_FCNTL_VFS_POINTER,
         SQLITE_LIMIT_COLUMN, SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_OPEN_CREATE,
         SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_READWRITE, SQLITE_ROW,
         SQLITE_STMTSTATUS_VM_STEP,
@@ -1482,11 +1863,17 @@ mod tests {
     }
 
     unsafe extern "C" fn control(file: *mut sqlite3_file, op: c_int, arg: *mut c_void) -> c_int {
+        assert!(!matches!(op, SQLITE_FCNTL_FILE_POINTER | SQLITE_FCNTL_JOURNAL_POINTER));
         if op == NO_ROW_ACCESS {
             unsafe { arg.cast::<bool>().write(true) };
             SQLITE_OK
         } else if op == READ_SCHEMA_NAMES {
             let queries = unsafe { &mut *arg.cast::<ConnectionQueries>() };
+            let mut active = ptr::null_mut::<sqlite3_file>();
+            assert_eq!(unsafe {
+                sqlite3_file_control(queries.db, ptr::null(), SQLITE_FCNTL_FILE_POINTER, ptr::from_mut(&mut active).cast())
+            }, SQLITE_OK);
+            assert_eq!(active, file);
             queries.columns = unsafe { sqlite3_column_count(queries.stmt) };
             queries.data_count = unsafe { sqlite3_data_count(queries.stmt) };
             queries.integer = unsafe { sqlite3_column_int(queries.stmt, 0) };
@@ -1585,9 +1972,27 @@ mod tests {
     ) -> c_int {
         let rc = unsafe { native_open(vfs, name, file, flags, out_flags) };
         if rc == SQLITE_OK && flags & SQLITE_OPEN_MAIN_DB != 0 {
+            MAIN_OPEN.set(file);
             unsafe { (*file).pMethods = FINAL_METHODS.get() };
         }
+        if rc == SQLITE_OK && flags & (crate::sqlite3::SQLITE_OPEN_MAIN_JOURNAL | crate::sqlite3::SQLITE_OPEN_WAL) != 0 {
+            let suffix = if flags & crate::sqlite3::SQLITE_OPEN_WAL != 0 { b"-wal".as_slice() } else { b"-journal" };
+            let database = unsafe { c_bytes(filename::sqlite3_filename_database(name)) }.unwrap();
+            assert!(database.ends_with(b".db"));
+            assert_eq!(unsafe { c_bytes(name) }.unwrap(), [database, suffix].concat());
+            assert_eq!(unsafe { c_bytes(filename::sqlite3_filename_journal(name)) }.unwrap(), [database, b"-journal"].concat());
+            assert_eq!(unsafe { c_bytes(filename::sqlite3_filename_wal(name)) }.unwrap(), [database, b"-wal"].concat());
+            assert_eq!(filename::sqlite3_database_file_object(name), MAIN_OPEN.get());
+            if flags & crate::sqlite3::SQLITE_OPEN_WAL != 0 {
+                WAL_OPEN.set(file);
+            }
+        }
         rc
+    }
+
+    thread_local! {
+        static MAIN_OPEN: Cell<*mut sqlite3_file> = const { Cell::new(ptr::null_mut()) };
+        static WAL_OPEN: Cell<*mut sqlite3_file> = const { Cell::new(ptr::null_mut()) };
     }
 
     struct RegisteredVfs(Box<sqlite3_vfs>);
@@ -1669,6 +2074,22 @@ mod tests {
                     SQLITE_OK
                 );
                 assert_eq!(MAP_CALLS.get() > 0, expected_mode == b"wal");
+                let mut file = ptr::null_mut::<sqlite3_file>();
+                assert_eq!(
+                    sqlite3_file_control(db, ptr::null(), SQLITE_FCNTL_FILE_POINTER, ptr::from_mut(&mut file).cast()),
+                    SQLITE_OK,
+                );
+                assert_eq!(file, MAIN_OPEN.get());
+                assert_eq!(
+                    sqlite3_file_control(db, ptr::null(), SQLITE_FCNTL_JOURNAL_POINTER, ptr::from_mut(&mut file).cast()),
+                    SQLITE_OK,
+                );
+                if expected_mode == b"wal" {
+                    assert_eq!(file, WAL_OPEN.get());
+                } else {
+                    assert!(!file.is_null());
+                    assert!((*file).pMethods.is_null());
+                }
 
                 assert_eq!(exec(c"ATTACH ':memory:' AS aux"), SQLITE_OK);
                 sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 4096);
@@ -1809,6 +2230,7 @@ mod tests {
                 assert_eq!(sqlite3_close(db), SQLITE_OK);
                 std::fs::remove_file(path).unwrap();
             }
+
             drop(vfs);
             send.send(()).unwrap();
         });
@@ -1816,6 +2238,72 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("forwarding VFS did not finish");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn native_pager_pointers_read_the_live_database_and_wal() {
+        let path =
+            std::env::temp_dir().join(format!("capi-file-pointer-{}.db", std::process::id()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(
+                sqlite3_open_v2(name.as_ptr(), &mut db, SQLITE_OPEN_READWRITE, ptr::null()),
+                SQLITE_OK
+            );
+            let pointer = |op| {
+                let mut file = ptr::null_mut::<sqlite3_file>();
+                assert_eq!(
+                    sqlite3_file_control(db, ptr::null(), op, ptr::from_mut(&mut file).cast()),
+                    SQLITE_OK
+                );
+                assert!(!file.is_null());
+                file
+            };
+            let exec =
+                |sql: &CStr| sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut());
+            let main = pointer(SQLITE_FCNTL_FILE_POINTER);
+            let journal = pointer(SQLITE_FCNTL_JOURNAL_POINTER);
+            assert!((*journal).pMethods.is_null());
+            assert_eq!(
+                exec(c"CREATE TABLE t(x); INSERT INTO t VALUES(1); BEGIN; INSERT INTO t VALUES(2)"),
+                SQLITE_OK
+            );
+            assert_eq!(journal, pointer(SQLITE_FCNTL_JOURNAL_POINTER));
+            let mut size = 0;
+            assert_eq!(
+                (*(*journal).pMethods).xFileSize.unwrap()(journal, &mut size),
+                SQLITE_OK
+            );
+            assert!(size > 0);
+            assert_eq!(
+                exec(c"COMMIT; PRAGMA journal_mode=WAL; INSERT INTO t VALUES(41)"),
+                SQLITE_OK
+            );
+            assert_eq!(main, pointer(SQLITE_FCNTL_FILE_POINTER));
+            let wal = pointer(SQLITE_FCNTL_JOURNAL_POINTER);
+            assert_ne!(wal, journal);
+            assert_eq!(wal, pointer(SQLITE_FCNTL_JOURNAL_POINTER));
+            let mut header = [0_u8; 16];
+            assert_eq!(
+                (*(*main).pMethods).xRead.unwrap()(main, header.as_mut_ptr().cast(), 16, 0),
+                SQLITE_OK
+            );
+            assert_eq!(&header, b"SQLite format 3\0");
+            let mut wal_magic = [0_u8; 4];
+            assert_eq!(
+                (*(*wal).pMethods).xRead.unwrap()(wal, wal_magic.as_mut_ptr().cast(), 4, 0),
+                SQLITE_OK
+            );
+            assert_eq!(u32::from_be_bytes(wal_magic) & !1, 0x377f_0682);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

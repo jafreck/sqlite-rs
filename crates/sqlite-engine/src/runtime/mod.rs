@@ -25,7 +25,8 @@ use core::mutex::MutexHandle;
 use core::printf::ErrorOffset;
 use core::sqliteint::{
     Authorizer, BlobId, BlobMode, ConnectionFlags, DbError, DbMask, DbResult, Encoding, OpenState,
-    PrepareFlags, ResultCode, SqlHost, StatementId, StepOutcome, TraceEvent, Value, VariableNumber,
+    PrepareFlags, ResultCode, ScopedVtabSource, SqlHost, StatementId, StepOutcome, TraceEvent, Value,
+    VariableNumber, VirtualTableId,
 };
 use core::util;
 use core::vdbemem::{Mem, ValueSettings};
@@ -120,10 +121,17 @@ struct StatementSlot {
     id: StatementId,
     // Schema reloads can expire a statement while its continuation is checked out.
     databases: DbMask,
+    active: bool,
     statement: Option<Statement>,
     sql_row: Option<Vec<Value>>,
     vtab_internal: bool,
     journal_deferred: Option<(i64, i64)>,
+    scoped_scan: Option<ScopedScan>,
+}
+
+struct ScopedScan {
+    table: VirtualTableId,
+    cursor: Option<(vm::vdbe::VirtualCursorId, bool)>,
 }
 
 type ScopedProgress = Arc<dyn Fn(&mut ConnectionRuntime) -> bool + Send + Sync>;
@@ -151,6 +159,7 @@ pub struct ConnectionRuntime {
     internal_sql_exec: bool,
     scoped_progress: Option<(NonZeroU32, ScopedProgress)>,
     scoped_function: Option<ScopedFunction>,
+    scoped_preupdate: Option<core::sqliteint::PreUpdateHook>,
     scoped_extension: Option<ScopedExtension>,
     prepare_admission_error: Option<DbError>,
     vtabs: RuntimeVtabs,
@@ -182,6 +191,7 @@ impl ConnectionRuntime {
                 internal_sql_exec: false,
                 scoped_progress: None,
                 scoped_function: None,
+                scoped_preupdate: None,
                 scoped_extension: None,
                 prepare_admission_error: None,
                 vtabs: RuntimeVtabs::default(),
@@ -530,7 +540,7 @@ impl ConnectionRuntime {
         let connection = self.db.id;
         let admission = self.db.locks.admission_handle();
         let transient = self.transient_locks.admission_handle();
-        let scope = TreeScope::enter(&admission, &transient)?;
+        let scope = TreeScope::enter(&admission, &transient, self, DbMask::default())?;
         let metadata = code.metadata;
         let ready = code.into_ready(&NativeVm::new(
             self, scope, id, false, false, false, metadata,
@@ -547,10 +557,12 @@ impl ConnectionRuntime {
         self.statements.push(StatementSlot {
             id,
             databases: statement.code.vm.program().metadata().databases,
+            active: false,
             statement: Some(statement),
             sql_row: None,
             vtab_internal: false,
             journal_deferred: None,
+            scoped_scan: None,
         });
         Ok(id)
     }
@@ -586,11 +598,36 @@ impl ConnectionRuntime {
         retire_on_finalize: bool,
         run: impl FnOnce(Statement, &mut NativeVm<'_, '_>) -> (Option<Statement>, DbResult<T>),
     ) -> DbResult<T> {
+        self.operate_with_source(id, retire_on_finalize, None, run)
+    }
+
+    fn operate_with_source<T>(
+        &mut self,
+        id: StatementId,
+        retire_on_finalize: bool,
+        source: Option<(VirtualTableId, &mut dyn ScopedVtabSource)>,
+        run: impl FnOnce(Statement, &mut NativeVm<'_, '_>) -> (Option<Statement>, DbResult<T>),
+    ) -> DbResult<T> {
+        let mut source = source;
         self.admit(|host| {
             let admission = host.db.locks.admission_handle();
             let transient = host.transient_locks.admission_handle();
-            let scope = TreeScope::enter(&admission, &transient)?;
             let i = host.slot(id).ok_or_else(invalid_stmt)?;
+            let program = host.statement(id)?.code.vm.program();
+            if let Some((table, _)) = &source {
+                if let Some(scan) = &host.statements[i].scoped_scan {
+                    if scan.table != *table {
+                        return Err(invalid_stmt());
+                    }
+                } else {
+                    execution::validate_scoped_scan(program, *table)?;
+                }
+            }
+            let mask = program.metadata().lock_mask;
+            let scope = TreeScope::enter(&admission, &transient, host, mask)?;
+            if let Some((table, _)) = &source {
+                host.statements[i].scoped_scan.get_or_insert(ScopedScan { table: *table, cursor: None });
+            }
             let mut statement = host.statements[i]
                 .statement
                 .take()
@@ -606,6 +643,9 @@ impl ConnectionRuntime {
             let was_active = statement.code.vm.is_active();
             host.db.statements[i] = StatementExpiration::Current;
             let mut context = NativeVm::new(host, scope, id, journal, reader, writer, metadata);
+            if let Some((_, source)) = &mut source {
+                context.scoped_source = Some(&mut **source);
+            }
             context.was_active = was_active;
             let (restored, result) = run(statement, &mut context);
             let active_flags = restored.as_ref().and_then(|statement| {
@@ -623,7 +663,8 @@ impl ConnectionRuntime {
             } else if retire_on_finalize {
                 host.retire_statement(i);
             }
-            result
+            let drained = host.drain_schema_resets(None);
+            result.and_then(|value| drained.map(|()| value))
         })
         .inspect_err(|error| {
             if error.code == ResultCode::MISUSE {
@@ -714,7 +755,43 @@ impl ConnectionRuntime {
     }
 
     fn finalize_statement(&mut self, id: StatementId) -> DbResult<()> {
+        self.check_unscoped_sql_cursor(id)?;
         self.operate(id, true, |statement, host| (None, statement.finalize(host)))
+    }
+
+    fn step_sql(
+        &mut self,
+        id: StatementId,
+        source: Option<(VirtualTableId, &mut dyn ScopedVtabSource)>,
+    ) -> DbResult<StepOutcome> {
+        let mut row = Vec::new();
+        let result = self.operate_with_source(id, true, source, |mut statement, host| {
+            let result = (|| match statement.step(host)? {
+                Step::Row(cells) => {
+                    row.try_reserve_exact(cells.len())?;
+                    for cell in cells {
+                        row.push(cell.callback_value().copy_cell()?.into_value()?);
+                    }
+                    Ok(StepOutcome::Row)
+                }
+                Step::Done => Ok(StepOutcome::Done),
+                Step::Busy(error) | Step::Reprepare(error) => Err(error),
+            })();
+            (Some(statement), result)
+        });
+        if let Some(slot) = self.slot(id) {
+            self.statements[slot].sql_row = matches!(result, Ok(StepOutcome::Row)).then_some(row);
+        }
+        result
+    }
+
+    fn check_unscoped_sql_cursor(&self, id: StatementId) -> DbResult<()> {
+        if self.slot(id).and_then(|i| self.statements[i].scoped_scan.as_ref())
+            .is_some_and(|scan| scan.cursor.is_some())
+        {
+            return Err(DbError::new(ResultCode::MISUSE, "statement requires its scoped virtual-table source"));
+        }
+        Ok(())
     }
 
     fn retire_statement(&mut self, slot: usize) {
@@ -939,23 +1016,26 @@ impl SqlHost for ConnectionRuntime {
     }
 
     fn step(&mut self, id: StatementId) -> DbResult<StepOutcome> {
-        let mut row = Vec::new();
-        let result = self.with_statement(id, |statement, host| match statement.step(host)? {
-            Step::Row(cells) => {
-                row.try_reserve_exact(cells.len())?;
-                for cell in cells {
-                    row.push(cell.callback_value().copy_cell()?.into_value()?);
-                }
-                Ok(StepOutcome::Row)
-            }
-            Step::Done => Ok(StepOutcome::Done),
-            Step::Busy(error) | Step::Reprepare(error) => Err(error),
-        });
-        if let Some(slot) = self.slot(id) {
-            self.statements[slot].sql_row = matches!(result, Ok(StepOutcome::Row)).then_some(row);
-        }
-        // The scoped SQL host keeps extended result codes for shadow-table SQL.
-        result
+        self.check_unscoped_sql_cursor(id)?;
+        self.step_sql(id, None)
+    }
+
+    fn step_with_vtab_source(
+        &mut self,
+        id: StatementId,
+        table: VirtualTableId,
+        source: &mut dyn ScopedVtabSource,
+    ) -> DbResult<StepOutcome> {
+        self.step_sql(id, Some((table, source)))
+    }
+
+    fn finalize_with_vtab_source(
+        &mut self,
+        id: StatementId,
+        table: VirtualTableId,
+        source: &mut dyn ScopedVtabSource,
+    ) -> DbResult<()> {
+        self.operate_with_source(id, true, Some((table, source)), |statement, host| (None, statement.finalize(host)))
     }
 
     fn column(&self, id: StatementId, column: usize) -> DbResult<&Value> {
@@ -992,7 +1072,7 @@ impl SqlHost for ConnectionRuntime {
     }
 
     fn finalize(&mut self, id: StatementId) -> DbResult<()> {
-        self.operate(id, true, |statement, host| (None, statement.finalize(host)))
+        self.finalize_statement(id)
     }
 
     fn changes(&self) -> i64 {

@@ -485,6 +485,145 @@ fn check_insert_spill_busy_handler(storage: &str) {
     assert_eq!(reader.close(), ResultCode::OK);
 }
 
+#[test]
+fn live_delete_calls_busy_handler_during_rollback_journal_spill() {
+    let file = RuntimeTestFile::new("delete-spill");
+    let mut writer = file.open(6);
+    writer.exec(Some(b"PRAGMA page_size=1024; PRAGMA cache_size=8;
+        CREATE TABLE t(id INTEGER PRIMARY KEY, payload);
+        CREATE INDEX ix ON t(payload, id);
+        WITH s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<32)
+        INSERT INTO t SELECT i, zeroblob(2800) FROM s;
+        BEGIN;"), None).unwrap();
+    let mut reader = file.open(6);
+    let read = reader.prepare_v2(Some(b"SELECT id FROM t"), -1).unwrap().statement.unwrap();
+    assert_eq!(reader.step(read).unwrap(), StepOutcome::Row);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let busy_calls = Arc::clone(&calls);
+    super::super::sqlite3_busy_handler(writer.connection_mut(), Some(Box::new(move |count| {
+        busy_calls.lock().unwrap().push(count);
+        false
+    })));
+    writer.exec(Some(b"DELETE FROM t WHERE id > 1"), None).unwrap();
+    assert_eq!(calls.lock().unwrap().first(), Some(&0));
+    reader.finalize(read).unwrap();
+    writer.exec(Some(b"COMMIT"), None).unwrap();
+    assert_eq!(writer.close(), ResultCode::OK);
+    assert_eq!(reader.close(), ResultCode::OK);
+}
+
+#[test]
+fn requested_schema_reset_waits_for_a_suspended_reader() {
+    use compiler::CompileHost;
+
+    let mut db = memory();
+    db.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(1),(2)"), None).unwrap();
+    let statement = db.prepare_v2(Some(b"SELECT x FROM t"), -1).unwrap().statement.unwrap();
+    assert_eq!(db.step(statement).unwrap(), StepOutcome::Row);
+    let table = CompileHost::schema(&db, DbId::MAIN).unwrap().schema.tables.find(b"t").copied().unwrap();
+    db.request_schema_reset(Some(DbId::MAIN), None).unwrap();
+    assert!(db.table(table).is_ok());
+    assert_eq!(db.step(statement).unwrap(), StepOutcome::Row);
+    db.finalize(statement).unwrap();
+    assert!(db.table(table).is_err());
+    db.exec(Some(b"SELECT x FROM t"), None).unwrap();
+}
+
+#[test]
+fn prepare_reports_the_name_of_the_locked_shared_schema() {
+    let file = RuntimeTestFile::new("locked-schema");
+    let mut writer = file.open(6 | 0x0002_0000);
+    let mut reader = ConnectionRuntime::open_v2(Some(b":memory:"), 6 | 0x40, None).connection.unwrap();
+    let attach = format!("ATTACH 'file:{}?cache=shared' AS locked_db", file.0.display());
+    reader.exec(Some(attach.as_bytes()), None).unwrap();
+    reader.connection_mut().set_extended_results(true);
+    writer.exec(Some(b"BEGIN; CREATE TABLE pending(x)"), None).unwrap();
+    let failure = reader.prepare_v2(Some(b"SELECT 1"), -1).err().unwrap().error;
+    assert_eq!(failure.code, ResultCode(ResultCode::LOCKED.0 | (1 << 8)));
+    assert_eq!(failure.message_bytes(), b"database schema is locked: locked_db");
+    writer.exec(Some(b"ROLLBACK"), None).unwrap();
+    assert_eq!(writer.close(), ResultCode::OK);
+    assert_eq!(reader.close(), ResultCode::OK);
+}
+
+#[test]
+fn vm_step_does_not_wait_for_an_unused_shared_attachment() {
+    use std::{sync::mpsc, time::Duration};
+
+    let file = RuntimeTestFile::new("unused-shared-tree");
+    let mut db = ConnectionRuntime::open_v2(Some(b":memory:"), 6 | 0x40, None).connection.unwrap();
+    let attach = format!("ATTACH 'file:{}?cache=shared' AS peer_db", file.0.display());
+    db.exec(Some(attach.as_bytes()), None).unwrap();
+    db.exec(Some(b"CREATE TABLE own(x); INSERT INTO own VALUES(1)"), None).unwrap();
+    let stmt = db.prepare_v2(Some(b"SELECT x FROM own"), -1).unwrap().statement.unwrap();
+    std::thread::scope(|scope| {
+        let (ready, held) = mpsc::channel();
+        let (done, stepped) = mpsc::channel();
+        let file = &file;
+        let peer = scope.spawn(move || {
+            let mut peer = file.open(6 | 0x0002_0000);
+            let guard = peer.tree(DbId::MAIN).unwrap().enter(&peer.db.locks).unwrap();
+            ready.send(()).unwrap();
+            let stepped_before_release = stepped.recv_timeout(Duration::from_secs(2)).is_ok();
+            drop(guard);
+            assert_eq!(peer.close(), ResultCode::OK);
+            stepped_before_release
+        });
+        held.recv().unwrap();
+        assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+        assert_eq!(db.step(stmt).unwrap(), StepOutcome::Done);
+        let _ = done.send(());
+        assert!(peer.join().unwrap());
+    });
+    db.finalize(stmt).unwrap();
+}
+
+#[test]
+fn scoped_scalar_keeps_shared_admission_and_allows_nested_sql() {
+    use crate::main::part_01::{sqlite3_create_function, FunctionCallbacks};
+    use core::sqliteint::SQLITE_FUNC_ADAPTER_SCOPED;
+    use std::{sync::mpsc, time::Duration};
+
+    let file = RuntimeTestFile::new("scoped-scalar-shared-tree");
+    let mut db = file.open(6 | 0x0002_0000);
+    db.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(19)"), None).unwrap();
+    assert_eq!(sqlite3_create_function(
+        db.connection_mut(), b"scoped", 0, 1 | SQLITE_FUNC_ADAPTER_SCOPED,
+        FunctionCallbacks::Scalar(Arc::new(|ctx, _| ctx.set_result(Value::Integer(7)))),
+    ), ResultCode::OK);
+    let stmt = db.prepare_v2(Some(b"SELECT scoped() FROM t"), -1).unwrap().statement.unwrap();
+    std::thread::scope(|scope| {
+        let (ready, peer_ready) = mpsc::channel();
+        let (callback, running) = mpsc::channel();
+        let (entered, peer_entered) = mpsc::channel();
+        let file = &file;
+        let peer = scope.spawn(move || {
+            let mut peer = file.open(6 | 0x0002_0000);
+            ready.send(()).unwrap();
+            running.recv().unwrap();
+            let guard = peer.tree(DbId::MAIN).unwrap().enter(&peer.db.locks).unwrap();
+            entered.send(()).unwrap();
+            drop(guard);
+            assert_eq!(peer.close(), ResultCode::OK);
+        });
+        peer_ready.recv().unwrap();
+        let peer_entered = Mutex::new(peer_entered);
+        db.set_scoped_function_invoker(move |db, invoke| {
+            callback.send(()).unwrap();
+            assert_eq!(peer_entered.lock().unwrap().recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout));
+            let nested = SqlHost::prepare(db, b"SELECT x FROM t", PrepareFlags::default())?.unwrap();
+            assert_eq!(SqlHost::step(db, nested)?, StepOutcome::Row);
+            assert_eq!(SqlHost::column(db, nested, 0)?, &Value::Integer(19));
+            SqlHost::finalize(db, nested)?;
+            invoke()
+        });
+        assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+        peer.join().unwrap();
+    });
+    db.finalize(stmt).unwrap();
+}
+
 fn damage_runtime_test_table(file: &RuntimeTestFile) {
     use std::os::unix::fs::FileExt;
 
@@ -4194,6 +4333,19 @@ fn fts5_registration_installs_the_sql_overload_with_a_stable_auxiliary_identity(
         runtime.fts5_auxiliary(b"adapter_aux").unwrap().unwrap(),
         first
     );
+    runtime.exec(Some(b"CREATE VIRTUAL TABLE docs USING fts5(body);
+        INSERT INTO docs VALUES ('hello world')"), None).unwrap();
+    let stmt = SqlHost::prepare(
+        &mut runtime,
+        b"SELECT adapter_aux(docs), bm25(docs), highlight(docs, 0, '[', ']')
+          FROM docs WHERE docs MATCH 'hello'",
+        PrepareFlags::default(),
+    ).unwrap().unwrap();
+    assert_eq!(SqlHost::step(&mut runtime, stmt).unwrap(), StepOutcome::Row);
+    assert_eq!(SqlHost::column(&runtime, stmt, 0).unwrap(), &Value::Integer(7));
+    assert!(matches!(SqlHost::column(&runtime, stmt, 1).unwrap(), Value::Real(score) if *score < 0.0));
+    assert_eq!(SqlHost::column_text(&mut runtime, stmt, 2).unwrap(), Some(b"[hello] world".as_slice()));
+    runtime.finalize(stmt).unwrap();
     let error = runtime
         .exec(Some(b"SELECT adapter_aux()"), None)
         .unwrap_err();
@@ -4237,6 +4389,29 @@ fn rtree_query_registration_returns_a_typed_match_argument() {
     assert!(!destroyed.load(std::sync::atomic::Ordering::Relaxed));
     assert_eq!(runtime.close(), ResultCode::OK);
     assert!(destroyed.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[test]
+fn live_rtreecheck_uses_the_connection_and_preserves_overrides() {
+    let mut runtime = memory();
+    runtime.exec(Some(b"CREATE VIRTUAL TABLE boxes USING rtree_i32(id, lo, hi);
+        INSERT INTO boxes VALUES(1,2,4)"), None).unwrap();
+    let stmt = SqlHost::prepare(&mut runtime, b"SELECT rtreecheck('boxes')", PrepareFlags::default()).unwrap().unwrap();
+    assert_eq!(SqlHost::step(&mut runtime, stmt).unwrap(), StepOutcome::Row);
+    assert_eq!(SqlHost::column_text(&mut runtime, stmt, 0).unwrap(), Some(b"ok".as_slice()));
+    runtime.finalize(stmt).unwrap();
+    let error = runtime.exec(Some(b"SELECT rtreecheck('missing')"), None).unwrap_err();
+    assert_eq!(error.code, ResultCode::ERROR);
+    assert_eq!(error.message_bytes(), b"SQL logic error");
+    super::super::sqlite3_create_func(
+        runtime.connection_mut(), b"rtreecheck", -1, 1,
+        core::sqliteint::FunctionImplementation::Scalar(Arc::new(|ctx, _| ctx.set_result(Value::Integer(91)))),
+        None,
+    ).unwrap();
+    let stmt = SqlHost::prepare(&mut runtime, b"SELECT rtreecheck('missing')", PrepareFlags::default()).unwrap().unwrap();
+    assert_eq!(SqlHost::step(&mut runtime, stmt).unwrap(), StepOutcome::Row);
+    assert_eq!(SqlHost::column(&runtime, stmt, 0).unwrap(), &Value::Integer(91));
+    runtime.finalize(stmt).unwrap();
 }
 
 #[test]
@@ -4744,6 +4919,24 @@ fn fts5_rolls_back_indexed_terms_and_orders_ranked_matches() {
         )
         .unwrap();
     assert_eq!(rowids, [b"1".to_vec(), b"2".to_vec()]);
+    let nested_function = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = Arc::clone(&nested_function);
+    runtime.set_authorizer(Some(Arc::new(move |request: AuthorizerRequest<'_>| {
+        if request.detail2 == Some(b"length") {
+            observed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(AuthorizerDecision::Allow)
+    }))).unwrap();
+    rowids.clear();
+    runtime.exec(
+        Some(b"SELECT rowid FROM docs WHERE docs MATCH 'target' AND rank MATCH 'length()' ORDER BY rank"),
+        Some(&mut |_, _, values| {
+            rowids.push(values.unwrap()[0].clone().unwrap());
+            false
+        }),
+    ).unwrap();
+    assert_eq!(rowids.len(), 2);
+    assert!(nested_function.load(std::sync::atomic::Ordering::Relaxed));
     assert_eq!(runtime.close(), ResultCode::OK);
 }
 
@@ -4806,7 +4999,16 @@ fn adapter_module_resolves_a_hidden_argument_and_runs_reentrant_sql() {
         ) -> DbResult<Arc<dyn RuntimeVtabTable>> {
             assert!(!create);
             assert_eq!(args, [b"adapter".as_slice(), b"main", b"adapter"]);
+            let limit = crate::prepare::LIMIT_SQL_LENGTH as i32;
+            let previous = super::super::sqlite3_limit(host.connection_mut(), limit, 25);
+            assert_eq!(host.declare_virtual_table(b"CREATE TABLE x(column_name_over_limit)").unwrap_err().code, ResultCode::ERROR);
+            super::super::sqlite3_limit(host.connection_mut(), limit, previous);
+            let flags = host.db.flags;
+            host.db.flags.remove(ConnectionFlags::COMMENTS);
+            assert_eq!(host.declare_virtual_table(b"CREATE TABLE x(/*comment*/ value)").unwrap_err().code, ResultCode::ERROR);
+            host.db.flags = flags;
             host.declare_virtual_table(b"CREATE TABLE x(result, input HIDDEN, items HIDDEN)")?;
+            host.configure_virtual_table(crate::vtab::VtabConfig::UsesAllSchemas)?;
             self.0.lock().unwrap().push("connect");
             Ok(Arc::new(Adapter(Arc::clone(&self.0))))
         }
@@ -4841,6 +5043,11 @@ fn adapter_module_resolves_a_hidden_argument_and_runs_reentrant_sql() {
             host: &mut ConnectionRuntime,
             attempt: &VtabPlanAttempt<'_>,
         ) -> DbResult<VtabPlan> {
+            assert_ne!(host.vtabs.schema_lock, 0);
+            host.request_schema_reset(Some(DbId::TEMP), None)?;
+            let temp = compiler::CompileHost::schema(host, DbId::TEMP)?.schema;
+            assert!(temp.tables.find(b"held_schema").is_some());
+            assert!(temp.flags.contains(core::sqliteint::SchemaFlags::RESET_WANTED));
             let request = attempt.request();
             let mut plan = self.best_index(host, request)?;
             let items = request.constraints.iter().enumerate().position(|(i, term)| {
@@ -4933,6 +5140,7 @@ fn adapter_module_resolves_a_hidden_argument_and_runs_reentrant_sql() {
     }
 
     let mut runtime = memory();
+    runtime.exec(Some(b"ATTACH ':memory:' AS aux; CREATE TEMP TABLE held_schema(x)"), None).unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
     runtime.register_virtual_table_module(
         b"adapter",
@@ -4950,6 +5158,8 @@ fn adapter_module_resolves_a_hidden_argument_and_runs_reentrant_sql() {
     let denied = SqlHost::prepare(&mut runtime, sql, PrepareFlags::NO_VTAB).unwrap_err();
     assert_eq!(denied.code, ResultCode::ERROR);
     let stmt = SqlHost::prepare(&mut runtime, sql, PrepareFlags::default()).unwrap().unwrap();
+    assert!(runtime.statement(stmt).unwrap().code.vm.program().metadata().databases
+        .test(DbId::new(2).unwrap()));
     SqlHost::bind(&mut runtime, stmt, 1, &Value::Integer(6)).unwrap();
     assert_eq!(SqlHost::step(&mut runtime, stmt).unwrap(), StepOutcome::Row);
     assert_eq!(SqlHost::column(&runtime, stmt, 0).unwrap(), &Value::Integer(12));

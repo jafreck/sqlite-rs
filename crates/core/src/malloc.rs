@@ -703,7 +703,10 @@ pub fn malloc_init_with_main_held() -> DbResult<()> {
     }
     let mutex = mutex::mutex_alloc(SQLITE_MUTEX_STATIC_MEM)?;
     let mut config = SQLITE3_CONFIG.write().expect("SQLite configuration lock");
-    if config.page_buffer.is_none() || config.page_size < 512 || config.page_count <= 0 {
+    if (config.page_buffer.is_none() && config.external_page_buffer.is_none())
+        || config.page_size < 512
+        || config.page_count <= 0
+    {
         config.page_buffer = None;
         config.page_size = 0;
     }
