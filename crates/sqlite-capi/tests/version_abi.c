@@ -103,6 +103,57 @@ static void check_statement_api(void) {
     assert(sqlite3_finalize(stmt) == SQLITE_OK);
 }
 
+struct ClientDataCheck {
+    sqlite3 *db;
+    int *destroyed;
+    int on_close;
+};
+
+static void destroy_client_data(void *arg) {
+    struct ClientDataCheck *check = arg;
+    assert(sqlite3_get_clientdata(check->db, "probe") == (check->on_close ? NULL : arg));
+    ++*check->destroyed;
+}
+
+static void check_explain_and_client_data(void) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    int destroyed = 0;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    struct ClientDataCheck first = {db, &destroyed, 0}, second = first;
+    assert(sqlite3_set_clientdata(db, "probe", &first, destroy_client_data) == SQLITE_OK);
+    assert(sqlite3_get_clientdata(db, "Probe") == NULL);
+    assert(sqlite3_set_clientdata(db, "probe", &second, destroy_client_data) == SQLITE_OK);
+    assert(destroyed == 1 && sqlite3_get_clientdata(db, "probe") == &second);
+    assert(sqlite3_set_clientdata(db, "probe", NULL, NULL) == SQLITE_OK);
+    assert(destroyed == 2 && sqlite3_get_clientdata(db, "probe") == NULL);
+    struct ClientDataCheck closing = {db, &destroyed, 1};
+    assert(sqlite3_set_clientdata(db, "probe", &closing, destroy_client_data) == SQLITE_OK);
+
+    assert(sqlite3_overload_function(db, "abs", 1) == SQLITE_OK);
+    assert(sqlite3_prepare_v2(db, "SELECT abs(?1) AS answer", -1, &stmt, NULL) == SQLITE_OK);
+    assert(sqlite3_bind_int(stmt, 1, -42) == SQLITE_OK);
+    assert(strcmp(sqlite3_column_name(stmt, 0), "answer") == 0);
+    assert(sqlite3_stmt_explain(stmt, 2) == SQLITE_OK);
+    assert(sqlite3_stmt_isexplain(stmt) == 2 && sqlite3_column_count(stmt) == 4);
+    assert(strcmp(sqlite3_column_name(stmt, 0), "id") == 0);
+    assert(sqlite3_stmt_explain(stmt, 1) == SQLITE_OK);
+    assert(sqlite3_stmt_isexplain(stmt) == 1 && sqlite3_column_count(stmt) == 8);
+    assert(strcmp(sqlite3_column_name(stmt, 0), "addr") == 0);
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_stmt_explain(stmt, 0) == SQLITE_BUSY);
+    assert(sqlite3_reset(stmt) == SQLITE_OK);
+    assert(sqlite3_stmt_explain(stmt, 0) == SQLITE_OK);
+    assert(sqlite3_stmt_isexplain(stmt) == 0 && sqlite3_column_count(stmt) == 1);
+    assert(strcmp(sqlite3_column_name(stmt, 0), "answer") == 0);
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 42);
+    assert(sqlite3_close(db) == SQLITE_BUSY);
+    assert(destroyed == 2 && sqlite3_get_clientdata(db, "probe") == &closing);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    assert(sqlite3_close(db) == SQLITE_OK);
+    assert(destroyed == 3);
+}
+
 static void check_compound_select_limit(void) {
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
@@ -739,7 +790,7 @@ static void check_file_control(const char *prefix) {
 
 static sqlite3_vfs *base_vfs;
 static int vfs_main_opens;
-static int vfs_downgrade_shm;
+static enum { RETAIN_SHM, DOWNGRADE_SHM, CLEAR_SHM_MAP } vfs_shm;
 static const sqlite3_io_methods *base_file_methods;
 static sqlite3_io_methods forwarding_file_methods;
 
@@ -748,6 +799,8 @@ struct FileControlCheck {
     const char *errmsg;
     int errcode;
     int autocommit;
+    sqlite3_int64 total;
+    sqlite3_int64 rowid;
     int result;
 };
 
@@ -757,6 +810,9 @@ static int forwarding_control(sqlite3_file *file, int op, void *arg) {
         assert(sqlite3_errcode(check->db) == check->errcode);
         assert(strcmp(sqlite3_errmsg(check->db), check->errmsg) == 0);
         assert(sqlite3_get_autocommit(check->db) == check->autocommit);
+        assert(sqlite3_total_changes(check->db) == check->total);
+        assert(sqlite3_total_changes64(check->db) == check->total);
+        assert(sqlite3_last_insert_rowid(check->db) == check->rowid);
         check->result = 0x514;
         return SQLITE_OK;
     }
@@ -776,12 +832,16 @@ static int forwarding_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *fil
         base_file_methods = file->pMethods;
         forwarding_file_methods = *base_file_methods;
         forwarding_file_methods.xFileControl = forwarding_control;
-        if (vfs_downgrade_shm) {
+        if (vfs_shm == DOWNGRADE_SHM) {
             forwarding_file_methods.iVersion = 1;
             forwarding_file_methods.xShmMap = NULL;
             forwarding_file_methods.xShmLock = NULL;
             forwarding_file_methods.xShmBarrier = NULL;
             forwarding_file_methods.xShmUnmap = NULL;
+        } else if (vfs_shm == CLEAR_SHM_MAP) {
+            assert(forwarding_file_methods.iVersion >= 2);
+            assert(forwarding_file_methods.xShmMap != NULL);
+            forwarding_file_methods.xShmMap = NULL;
         }
         file->pMethods = &forwarding_file_methods;
     }
@@ -808,10 +868,10 @@ static void check_vfs_registry(const char *prefix) {
     assert(sqlite3_file_control(db, NULL, SQLITE_FCNTL_VFS_POINTER, &active) == SQLITE_OK);
     assert(active == &forwarding);
     assert(sqlite3_exec(db, "SELECT * FROM missing_vfs_table", NULL, NULL, NULL) == SQLITE_ERROR);
-    struct FileControlCheck custom = {db, "no such table: missing_vfs_table", SQLITE_ERROR, 1, 0};
+    struct FileControlCheck custom = {db, "no such table: missing_vfs_table", SQLITE_ERROR, 1, 0, 0, 0};
     assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom.result == 0x514);
     assert(sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK);
-    custom = (struct FileControlCheck){db, "not an error", SQLITE_OK, 0, 0};
+    custom = (struct FileControlCheck){db, "not an error", SQLITE_OK, 0, 0, 0, 0};
     assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom.result == 0x514);
     assert(sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK);
     sqlite3_stmt *mode = NULL;
@@ -819,22 +879,26 @@ static void check_vfs_registry(const char *prefix) {
     assert(sqlite3_step(mode) == SQLITE_ROW);
     assert(strcmp((const char *)sqlite3_column_text(mode, 0), "wal") == 0);
     assert(sqlite3_finalize(mode) == SQLITE_OK);
-    assert(sqlite3_exec(db, "CREATE TABLE v(x); INSERT INTO v VALUES (42)", NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_exec(db, "CREATE TABLE v(x); INSERT INTO v(rowid,x) VALUES (37,42)", NULL, NULL, NULL) == SQLITE_OK);
     assert(read_int(db, "SELECT x FROM v") == 42);
+    custom = (struct FileControlCheck){db, "not an error", SQLITE_OK, 1, 1, 37, 0};
+    assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom.result == 0x514);
     assert(sqlite3_close(db) == SQLITE_OK);
     assert(remove(filename) == 0);
-    vfs_downgrade_shm = 1;
-    assert(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
-                           forwarding.zName) == SQLITE_OK);
-    assert(vfs_main_opens == 2);
-    assert(sqlite3_prepare_v2(db, "PRAGMA journal_mode=WAL", -1, &mode, NULL) == SQLITE_OK);
-    assert(sqlite3_step(mode) == SQLITE_ROW);
-    assert(strcmp((const char *)sqlite3_column_text(mode, 0), "delete") == 0);
-    assert(sqlite3_finalize(mode) == SQLITE_OK);
-    assert(sqlite3_close(db) == SQLITE_OK);
+    for (vfs_shm = DOWNGRADE_SHM; vfs_shm <= CLEAR_SHM_MAP; ++vfs_shm) {
+        assert(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
+                               forwarding.zName) == SQLITE_OK);
+        assert(vfs_main_opens == (int)vfs_shm + 1);
+        assert(sqlite3_prepare_v2(db, "PRAGMA journal_mode=WAL", -1, &mode, NULL) == SQLITE_OK);
+        assert(sqlite3_step(mode) == SQLITE_ROW);
+        assert(strcmp((const char *)sqlite3_column_text(mode, 0), "delete") == 0);
+        assert(sqlite3_finalize(mode) == SQLITE_OK);
+        assert(sqlite3_close(db) == SQLITE_OK);
+        assert(remove(filename) == 0);
+    }
+    vfs_shm = RETAIN_SHM;
     assert(sqlite3_vfs_unregister(&forwarding) == SQLITE_OK);
     assert(sqlite3_vfs_find(forwarding.zName) == NULL && sqlite3_vfs_find(NULL) == base_vfs);
-    assert(remove(filename) == 0);
     sqlite3_free(uri);
     sqlite3_free(filename);
 }
@@ -1083,6 +1147,7 @@ int main(int argc, char **argv) {
     check_memory_api();
     check_extended_result_codes();
     check_statement_api();
+    check_explain_and_client_data();
     check_compound_select_limit();
     check_json_render_respects_late_length_limit();
     check_sorter_handoff();

@@ -95,6 +95,30 @@ static int equal_text(void *arg, int left_len, const void *left, int right_len, 
     return 0;
 }
 
+static void clear_marker(void *arg) {
+    *(int *)arg = 0;
+}
+
+static int check_statement_and_client_data(sqlite3 *db) {
+    static int marker;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_set_clientdata(db, "abi-marker", &marker, clear_marker) != SQLITE_OK ||
+        sqlite3_get_clientdata(db, "abi-marker") != &marker ||
+        sqlite3_overload_function(db, "abs", 1) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, "SELECT abs(-2) AS n", -1, &stmt, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    marker = 1;
+    int ok = sqlite3_stmt_explain(stmt, 1) == SQLITE_OK &&
+             sqlite3_stmt_isexplain(stmt) == 1 &&
+             sqlite3_column_count(stmt) == 8 &&
+             sqlite3_stmt_explain(stmt, 0) == SQLITE_OK &&
+             sqlite3_column_count(stmt) == 1 &&
+             sqlite3_step(stmt) == SQLITE_ROW &&
+             sqlite3_column_int(stmt, 0) == 2;
+    return sqlite3_finalize(stmt) == SQLITE_OK && ok;
+}
+
 int sqlite3_abiprobe_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
     (void)error;
     SQLITE_EXTENSION_INIT2(api);
@@ -106,12 +130,14 @@ int sqlite3_abiprobe_init(sqlite3 *db, char **error, const sqlite3_api_routines 
         !api->str_append || !api->str_appendf || !api->str_vappendf ||
         !api->str_appendchar || !api->str_truncate ||
         !api->str_errcode || !api->str_length || !api->str_value || !api->str_finish ||
-        !api->str_free || !api->result_str) {
+        !api->str_free || !api->result_str || !api->overload_function ||
+        !api->stmt_explain || !api->stmt_isexplain || !api->get_clientdata ||
+        !api->set_clientdata) {
         return SQLITE_ERROR;
     }
     if (!sqlite3_get_autocommit(db) || !sqlite3_compileoption_used("THREADSAFE") ||
         strcmp(sqlite3_db_name(db, 0), "main") != 0 || !sqlite3_vfs_find(NULL) ||
-        !check_builders(db)) {
+        !check_builders(db) || !check_statement_and_client_data(db)) {
         return SQLITE_ERROR;
     }
     sqlite3_mutex *mutex = sqlite3_db_mutex(db);

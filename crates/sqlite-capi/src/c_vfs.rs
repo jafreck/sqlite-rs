@@ -562,19 +562,13 @@ impl ForeignFile {
             return false;
         }
         let methods = self.methods();
-        // Only inspect the version-2 fields if the wrapper retained them.
-        // The native barrier marks the typed SHM port when no raw mapping is
-        // provided; an explicit downgrade or replacement takes precedence.
+        // A forwarding VFS can opt out by clearing xShmMap, even if it keeps
+        // the other version-2 fields. Only the native mapper uses typed SHM.
         unsafe {
             (*methods).iVersion >= 2
-                && (*methods).xShmMap.is_none()
-                && (*methods).xShmLock.is_none()
-                && (*methods).xShmUnmap.is_none()
-                && (*methods).xShmBarrier.is_some_and(|barrier| {
-                    std::ptr::fn_addr_eq(
-                        barrier,
-                        native_shm_barrier as unsafe extern "C" fn(*mut sqlite3_file),
-                    )
+                && (*methods).xShmMap.is_some_and(|map| {
+                    let native: unsafe extern "C" fn(_, _, _, _, _) -> _ = native_shm_map;
+                    std::ptr::fn_addr_eq(map, native)
                 })
         }
     }
@@ -829,13 +823,16 @@ impl VfsFile for ForeignFile {
         })
     }
     fn shm_lock(&mut self, slot: usize, count: usize, lock: ShmLock) -> DbResult<()> {
-        if self.native_shm() {
-            return self.native_file().shm_lock(slot, count, lock);
-        }
         if !self.io_methods().shared_memory {
             return Err(error(os::IOERR_SHMLOCK.0));
         }
-        let call = required(unsafe { (*self.methods()).xShmLock })?;
+        let Some(call) = (unsafe { (*self.methods()).xShmLock }) else {
+            return if self.native_shm() {
+                self.native_file().shm_lock(slot, count, lock)
+            } else {
+                Err(error(os::IOERR_SHMLOCK.0))
+            };
+        };
         let flags = match lock {
             ShmLock::UnlockShared => 1 | 4,
             ShmLock::LockShared => 2 | 4,
@@ -845,26 +842,26 @@ impl VfsFile for ForeignFile {
         result(unsafe { call(self.pointer(), amount(slot)?, amount(count)?, flags) })
     }
     fn shm_barrier(&self) {
-        if self.native_shm() {
-            unsafe { (**(*self.pointer().cast::<NativeFile>()).file).shm_barrier() };
-        } else if self.io_methods().shared_memory {
+        if self.io_methods().shared_memory {
             if let Some(call) = unsafe { (*self.methods()).xShmBarrier } {
                 unsafe { call(self.pointer()) };
-                return;
+            } else if self.native_shm() {
+                unsafe { native_shm_barrier(self.pointer()) };
+            } else {
+                std::sync::atomic::fence(Ordering::SeqCst);
             }
-            std::sync::atomic::fence(Ordering::SeqCst);
         }
     }
     fn shm_unmap(&mut self, delete: bool) -> DbResult<()> {
-        if self.native_shm() {
-            return self.native_file().shm_unmap(delete);
-        }
         self.region = None;
         if !self.io_methods().shared_memory {
             return Ok(());
         }
-        let call = required(unsafe { (*self.methods()).xShmUnmap })?;
-        result(unsafe { call(self.pointer(), c_int::from(delete)) })
+        match unsafe { (*self.methods()).xShmUnmap } {
+            Some(call) => result(unsafe { call(self.pointer(), c_int::from(delete)) }),
+            None if self.native_shm() => self.native_file().shm_unmap(delete),
+            None => Err(error(ResultCode::IOERR.0)),
+        }
     }
 
     fn fetch(&mut self, at: u64, len: usize) -> DbResult<Option<&[u8]>> {
@@ -1333,10 +1330,33 @@ unsafe extern "C" fn native_shm_barrier(file: *mut sqlite3_file) {
     unsafe { (**(*file.cast::<NativeFile>()).file).shm_barrier() };
 }
 
-// Native shared memory is file-backed, not a raw mapped address. A forwarding
-// table must retain both the version and the native barrier to use typed SHM.
+unsafe extern "C" fn native_shm_map(
+    file: *mut sqlite3_file,
+    page: c_int,
+    len: c_int,
+    extend: c_int,
+    out: *mut *mut c_void,
+) -> c_int {
+    if out.is_null() {
+        return os::IOERR_SHMMAP.0;
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    // The native VFS lends a scoped, file-backed view, not a raw mapping.
+    // Only the typed bridge can consume a mapped region.
+    if page < 0 || len <= 0 || extend != 0 {
+        return os::IOERR_SHMMAP.0;
+    }
+    match unsafe { native_file(file) }.shm_map(page as u32, len as usize, false) {
+        Ok(ShmMapping::Unmapped) => ResultCode::OK.0,
+        Ok(ShmMapping::ReadOnlyUnmapped) => READONLY_CANTINIT,
+        Ok(ShmMapping::ReadOnly(_) | ShmMapping::ReadWrite(_)) => os::IOERR_SHMMAP.0,
+        Err(error) => error.code.0,
+    }
+}
+
 static NATIVE_SHM_IO: sqlite3_io_methods = sqlite3_io_methods {
     iVersion: 2,
+    xShmMap: Some(native_shm_map),
     xShmBarrier: Some(native_shm_barrier),
     ..NATIVE_IO
 };

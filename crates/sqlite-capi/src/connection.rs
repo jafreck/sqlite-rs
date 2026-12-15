@@ -6,16 +6,16 @@ use crate::library::{
 };
 use crate::mutex::CMutex;
 use crate::sqlite3::{
-    sqlite3, sqlite3_mutex, sqlite3_vfs, SQLITE_FCNTL_CHUNK_SIZE, SQLITE_FCNTL_DATA_VERSION,
-    SQLITE_FCNTL_EXTERNAL_READER, SQLITE_FCNTL_GET_LOCKPROXYFILE, SQLITE_FCNTL_HAS_MOVED,
-    SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_MMAP_SIZE,
+    sqlite3, sqlite3_mutex, sqlite3_vfs, DestructorCallback, SQLITE_FCNTL_CHUNK_SIZE,
+    SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_EXTERNAL_READER, SQLITE_FCNTL_GET_LOCKPROXYFILE,
+    SQLITE_FCNTL_HAS_MOVED, SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_MMAP_SIZE,
     SQLITE_FCNTL_PERSIST_WAL, SQLITE_FCNTL_POWERSAFE_OVERWRITE, SQLITE_FCNTL_PRAGMA,
     SQLITE_FCNTL_RESERVE_BYTES, SQLITE_FCNTL_RESET_CACHE, SQLITE_FCNTL_SET_LOCKPROXYFILE,
     SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_SIZE_LIMIT, SQLITE_FCNTL_TEMPFILENAME, SQLITE_FCNTL_VFSNAME,
     SQLITE_FCNTL_VFS_POINTER, SQLITE_OPEN_CREATE, SQLITE_OPEN_READWRITE,
 };
 use core::mutex::{MutexGuard as AdmissionGuard, MutexHandle};
-use core::sqliteint::{DbResult, InterruptFlag, ResultCode};
+use core::sqliteint::{DbResult, FuncDestructor, InterruptFlag, ResultCode};
 use engine::main::part_01 as main;
 use engine::main::part_02::{self, FileControlRequest, TableColumnMetadata};
 use engine::{ConnectionRuntime, PragmaFileControl, RuntimeOpening, RuntimeOpenOutcome};
@@ -51,11 +51,39 @@ pub(super) struct Handle {
     error_message: Mutex<Vec<u8>>,
     column_metadata: Mutex<[Option<Vec<u8>>; 2]>,
     lock_proxy_path: Mutex<Vec<u8>>,
+    client_data: Arc<CClientData>,
     admission: Option<CMutex>,
     interrupt: Arc<InterruptFlag>,
     length_limit: AtomicI32,
     changes: main::ChangeCount,
     tokenizer: Arc<TokenizerHost>,
+}
+
+#[derive(Default)]
+struct CClientData {
+    values: part_02::ClientData,
+    installed: AtomicBool,
+}
+
+impl CClientData {
+    fn install(self: &Arc<Self>, connection: &main::Connection) -> DbResult<()> {
+        // Run C destructors at the native close boundary, before extension
+        // libraries unload, without exposing the borrowed runtime to them.
+        let data = Arc::clone(self);
+        part_02::sqlite3_set_clientdata(
+            &connection.client_data,
+            b"sqlite-capi client data",
+            Some((
+                Arc::clone(self) as part_02::ClientValue,
+                Some(FuncDestructor::new(move || {
+                    data.values.clear();
+                    data.installed.store(false, Ordering::Relaxed);
+                })),
+            )),
+        )?;
+        self.installed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 pub(super) struct LockedState<'a> {
@@ -103,6 +131,8 @@ struct FileControlSnapshot {
     sqlite3_system_errno: c_int,
     message: *const c_char,
     auto_commit: bool,
+    total_changes: i64,
+    last_insert_rowid: i64,
     previous: *const Self,
 }
 
@@ -157,6 +187,7 @@ impl Handle {
             error_message: Mutex::default(),
             column_metadata: Mutex::default(),
             lock_proxy_path: Mutex::default(),
+            client_data: Arc::default(),
             admission: main::sqlite3_db_mutex(runtime.connection())
                 .cloned()
                 .map(CMutex::borrowed),
@@ -261,6 +292,8 @@ impl Handle {
             sqlite3_system_errno: main::sqlite3_system_errno(Some(connection)),
             message: self.cached_errmsg(connection)?,
             auto_commit: connection.auto_commit,
+            total_changes: main::sqlite3_total_changes64(connection),
+            last_insert_rowid: main::sqlite3_last_insert_rowid(connection),
             previous: FILE_CONTROL_STATE.get(),
         };
         let _restore = RestoreFileControlState(FILE_CONTROL_STATE.replace(&snapshot));
@@ -296,9 +329,13 @@ fn opened(begin: impl FnOnce(Arc<TokenizerHost>) -> RuntimeOpening) -> (c_int, *
         });
         crate::extensions::set_sql_extension_invoker(db, runtime);
         let _admission = handle.admit();
-        let result = fts5::install(&handle, address, runtime).and_then(|()| unsafe {
-            with_callback_runtime(db, runtime, || crate::extensions::run_auto_extensions(db))
-        });
+        let result = handle
+            .client_data
+            .install(runtime.connection())
+            .and_then(|()| fts5::install(&handle, address, runtime))
+            .and_then(|()| unsafe {
+                with_callback_runtime(db, runtime, || crate::extensions::run_auto_extensions(db))
+            });
         let RuntimeOpenOutcome { code, connection } = opening.complete(result);
         if let Some(runtime) = connection {
             *handle.runtime.lock().expect("C connection state") = Some(runtime);
@@ -536,14 +573,17 @@ pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
 }
 
 macro_rules! counter_api {
-    ($name:ident, $output:ty) => {
+    ($name:ident, $field:ident) => {
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(db: *mut sqlite3) -> $output {
+        pub unsafe extern "C" fn $name(db: *mut sqlite3) -> i64 {
             let Some(handle) = (unsafe { Handle::get(db) }) else {
                 misuse("connection counter requires a connection");
                 return 0;
             };
-            main::$name(handle.lock().runtime.connection())
+            handle.file_control_snapshot().map_or_else(
+                || main::$name(handle.lock().runtime.connection()),
+                |snapshot| snapshot.$field,
+            )
         }
     };
 }
@@ -563,9 +603,13 @@ pub unsafe extern "C" fn sqlite3_changes(db: *mut sqlite3) -> c_int {
     unsafe { sqlite3_changes64(db) as c_int }
 }
 
-counter_api!(sqlite3_total_changes, c_int);
-counter_api!(sqlite3_total_changes64, i64);
-counter_api!(sqlite3_last_insert_rowid, i64);
+counter_api!(sqlite3_total_changes64, total_changes);
+counter_api!(sqlite3_last_insert_rowid, last_insert_rowid);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_total_changes(db: *mut sqlite3) -> c_int {
+    unsafe { sqlite3_total_changes64(db) as c_int }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_set_last_insert_rowid(db: *mut sqlite3, rowid: i64) {
@@ -686,6 +730,55 @@ pub unsafe extern "C" fn sqlite3_extended_result_codes(db: *mut sqlite3, enabled
     };
     db.lock().runtime.connection_mut().set_extended_results(enabled != 0);
     ResultCode::OK.0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_overload_function(
+    db: *mut sqlite3,
+    name: *const c_char,
+    arity: c_int,
+) -> c_int {
+    let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
+        return misuse("overload_function requires a connection and function name");
+    };
+    main::sqlite3_overload_function(handle.lock().runtime.connection_mut(), name, arity).0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_get_clientdata(
+    db: *mut sqlite3,
+    name: *const c_char,
+) -> *mut c_void {
+    let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
+        misuse("get_clientdata requires a connection and key");
+        return ptr::null_mut();
+    };
+    let _admission = handle.admit();
+    part_02::sqlite3_get_clientdata(&handle.client_data.values, name)
+        .and_then(|value| value.downcast::<CallbackArg>().ok())
+        .map_or(ptr::null_mut(), |value| value.get())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_set_clientdata(
+    db: *mut sqlite3,
+    name: *const c_char,
+    arg: *mut c_void,
+    destroy: Option<DestructorCallback>,
+) -> c_int {
+    let value = (!arg.is_null()).then(|| {
+        let arg = CallbackArg(arg);
+        (Arc::new(arg) as part_02::ClientValue, arg.destructor(destroy))
+    });
+    let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
+        return misuse("set_clientdata requires a connection and key");
+    };
+    // Replacement can run C destructors without a runtime borrow.
+    let _admission = handle.admit();
+    if !handle.client_data.installed.load(Ordering::Relaxed) {
+        return misuse("set_clientdata requires an open connection");
+    }
+    code(part_02::sqlite3_set_clientdata(&handle.client_data.values, name, value))
 }
 
 #[unsafe(no_mangle)]

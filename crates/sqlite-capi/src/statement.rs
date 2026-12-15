@@ -25,7 +25,7 @@ use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use vm::vdbeapi::{InputBytes, Statement, TextEncoding};
 use vm::vdbeint::ColumnNameSlot;
@@ -36,6 +36,7 @@ pub(super) struct HandleStmt {
     sql: Option<Vec<u8>>,
     parameters: c_int,
     readonly: AtomicBool,
+    explain: AtomicI32,
     strings: Mutex<StatementStrings>,
     trace_only: bool,
     nested_trace_limit: Option<u32>,
@@ -57,6 +58,7 @@ impl OwnedStmt {
             sql,
             parameters,
             readonly: AtomicBool::new(statement.readonly()),
+            explain: AtomicI32::new(statement.is_explain()),
             strings: Mutex::default(),
             trace_only: false,
             nested_trace_limit: None,
@@ -199,6 +201,7 @@ pub(super) fn with_traced_statement(
         }),
         parameters: 0,
         readonly: AtomicBool::new(false),
+        explain: AtomicI32::new(0),
         strings: Mutex::default(),
         trace_only: true,
         nested_trace_limit: length_limit.filter(|_| sql.is_some_and(|sql| sql.starts_with(b"-- "))),
@@ -249,13 +252,17 @@ struct StatementStrings {
 }
 
 impl StatementStrings {
+    fn clear_columns(&mut self) {
+        self.buffers
+            .retain(|key, _| !matches!(key, StringKey::Column(_)));
+        self.trace_columns_cached = false;
+    }
+
     fn sync_reprepare(&mut self, statement: &Statement) {
         let reprepare = statement.code.reprepare_count();
         if self.reprepare != reprepare {
-            self.buffers
-                .retain(|key, _| !matches!(key, StringKey::Column(_)));
+            self.clear_columns();
             self.reprepare = reprepare;
-            self.trace_columns_cached = false;
         }
     }
 
@@ -612,6 +619,41 @@ pub unsafe extern "C" fn sqlite3_stmt_readonly(stmt: *mut sqlite3_stmt) -> c_int
         return 0;
     }
     stmt.readonly.load(Ordering::Relaxed).into()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_isexplain(stmt: *mut sqlite3_stmt) -> c_int {
+    unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| stmt.explain.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_explain(stmt: *mut sqlite3_stmt, mode: c_int) -> c_int {
+    let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+        return misuse("stmt_explain requires a prepared statement");
+    };
+    if stmt.trace_only {
+        return misuse("cannot change EXPLAIN mode on a nested trace handle");
+    }
+    if stmt.trace_frame().is_some() {
+        return if mode == stmt.explain.load(Ordering::Relaxed) {
+            SQLITE_OK
+        } else if (0..=2).contains(&mode) {
+            ResultCode::BUSY.0
+        } else {
+            ResultCode::ERROR.0
+        };
+    }
+    code(stmt.db.lock().runtime.with_statement(stmt.id, |native, host| {
+        let old_mode = native.is_explain();
+        let include_triggers = host.trigger_eqp();
+        native.explain(host, mode, include_triggers)?;
+        if native.is_explain() != old_mode {
+            stmt.explain.store(native.is_explain(), Ordering::Relaxed);
+            stmt.readonly.store(native.readonly(), Ordering::Relaxed);
+            stmt.strings.lock().expect("C statement metadata").clear_columns();
+        }
+        Ok(())
+    }))
 }
 
 #[unsafe(no_mangle)]
