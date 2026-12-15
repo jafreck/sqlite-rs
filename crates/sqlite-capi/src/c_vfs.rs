@@ -7,6 +7,7 @@ use crate::library::{
 };
 use crate::sqlite3::{
     sqlite3_file, sqlite3_filename, sqlite3_io_methods, sqlite3_syscall_ptr, sqlite3_vfs,
+    SQLITE_SHM_EXCLUSIVE, SQLITE_SHM_LOCK, SQLITE_SHM_SHARED, SQLITE_SHM_UNLOCK,
 };
 use core::sqliteint::{DbError, DbResult, FileName, ResultCode};
 use engine::main::{
@@ -528,6 +529,26 @@ struct ForeignFile {
     fetched: Option<(i64, CallbackArg)>,
 }
 
+struct ForwardShmMap {
+    file: *mut sqlite3_file,
+    page: c_int,
+    len: c_int,
+    extend: c_int,
+    delegated: Cell<bool>,
+}
+
+thread_local! {
+    static FORWARD_SHM_MAP: Cell<*const ForwardShmMap> = const { Cell::new(ptr::null()) };
+}
+
+struct RestoreShmMap(*const ForwardShmMap);
+
+impl Drop for RestoreShmMap {
+    fn drop(&mut self) {
+        FORWARD_SHM_MAP.set(self.0);
+    }
+}
+
 unsafe extern "C" fn invoke_busy(handler: *mut c_void) -> c_int {
     c_int::from(unsafe { &*handler.cast::<VfsBusyHandler>() }.invoke())
 }
@@ -556,21 +577,6 @@ impl ForeignFile {
     fn native(&self) -> bool {
         self.native_origin
             && (ptr::eq(self.methods(), &NATIVE_IO) || ptr::eq(self.methods(), &NATIVE_SHM_IO))
-    }
-    fn native_shm(&self) -> bool {
-        if !self.native_origin {
-            return false;
-        }
-        let methods = self.methods();
-        // A forwarding VFS can opt out by clearing xShmMap, even if it keeps
-        // the other version-2 fields. Only the native mapper uses typed SHM.
-        unsafe {
-            (*methods).iVersion >= 2
-                && (*methods).xShmMap.is_some_and(|map| {
-                    let native: unsafe extern "C" fn(_, _, _, _, _) -> _ = native_shm_map;
-                    std::ptr::fn_addr_eq(map, native)
-                })
-        }
     }
     fn native_file(&mut self) -> &mut dyn VfsFile {
         // The original method table or the forwarding-open scope identifies
@@ -757,47 +763,46 @@ impl VfsFile for ForeignFile {
         }
         let methods = self.methods();
         let version = unsafe { (*methods).iVersion }.clamp(1, 3) as u8;
-        let shared_memory = if self.native_shm() {
-            unsafe {
-                (**(*self.pointer().cast::<NativeFile>()).file)
-                    .io_methods()
-                    .shared_memory
-            }
-        } else {
-            version >= 2
-                && unsafe {
-                    (*methods).xShmMap.is_some()
-                        && (*methods).xShmLock.is_some()
-                        && (*methods).xShmUnmap.is_some()
-                }
-        };
-        IoMethods {
-            version: if shared_memory {
-                version.max(2)
-            } else {
-                version
-            },
-            shared_memory,
-        }
+        let shared_memory = version >= 2
+            && unsafe {
+                (*methods).xShmMap.is_some()
+                    && (*methods).xShmLock.is_some()
+                    && (*methods).xShmUnmap.is_some()
+            };
+        IoMethods { version, shared_memory }
     }
     fn shm_map(&mut self, page: u32, len: usize, extend: bool) -> DbResult<ShmMapping<'_>> {
-        if self.native_shm() {
-            return self.native_file().shm_map(page, len, extend);
-        }
         if !self.io_methods().shared_memory {
             return Err(error(os::IOERR_SHMMAP.0));
         }
+        if self.native() {
+            return self.native_file().shm_map(page, len, extend);
+        }
         let call = required(unsafe { (*self.methods()).xShmMap })?;
+        let file = self.pointer();
+        let page_arg = amount(page as usize)?;
+        let len_arg = amount(len)?;
+        let extend_arg = c_int::from(extend);
+        let forward = self.native_origin.then(|| ForwardShmMap {
+            file,
+            page: page_arg,
+            len: len_arg,
+            extend: extend_arg,
+            delegated: Cell::new(false),
+        });
         let mut out = ptr::null_mut();
-        let rc = unsafe {
-            call(
-                self.pointer(),
-                amount(page as usize)?,
-                amount(len)?,
-                c_int::from(extend),
-                &mut out,
-            )
+        let rc = {
+            let _restore = RestoreShmMap(
+                FORWARD_SHM_MAP.replace(forward.as_ref().map_or(ptr::null(), ptr::from_ref)),
+            );
+            unsafe { call(file, page_arg, len_arg, extend_arg, &mut out) }
         };
+        if rc == ResultCode::OK.0
+            && out.is_null()
+            && forward.is_some_and(|scope| scope.delegated.get())
+        {
+            return self.native_file().shm_map(page, len, extend);
+        }
         if rc == READONLY_CANTINIT {
             return Ok(ShmMapping::ReadOnlyUnmapped);
         }
@@ -826,18 +831,12 @@ impl VfsFile for ForeignFile {
         if !self.io_methods().shared_memory {
             return Err(error(os::IOERR_SHMLOCK.0));
         }
-        let Some(call) = (unsafe { (*self.methods()).xShmLock }) else {
-            return if self.native_shm() {
-                self.native_file().shm_lock(slot, count, lock)
-            } else {
-                Err(error(os::IOERR_SHMLOCK.0))
-            };
-        };
+        let call = required(unsafe { (*self.methods()).xShmLock })?;
         let flags = match lock {
-            ShmLock::UnlockShared => 1 | 4,
-            ShmLock::LockShared => 2 | 4,
-            ShmLock::UnlockExclusive => 1 | 8,
-            ShmLock::LockExclusive => 2 | 8,
+            ShmLock::UnlockShared => SQLITE_SHM_UNLOCK | SQLITE_SHM_SHARED,
+            ShmLock::LockShared => SQLITE_SHM_LOCK | SQLITE_SHM_SHARED,
+            ShmLock::UnlockExclusive => SQLITE_SHM_UNLOCK | SQLITE_SHM_EXCLUSIVE,
+            ShmLock::LockExclusive => SQLITE_SHM_LOCK | SQLITE_SHM_EXCLUSIVE,
         };
         result(unsafe { call(self.pointer(), amount(slot)?, amount(count)?, flags) })
     }
@@ -845,8 +844,6 @@ impl VfsFile for ForeignFile {
         if self.io_methods().shared_memory {
             if let Some(call) = unsafe { (*self.methods()).xShmBarrier } {
                 unsafe { call(self.pointer()) };
-            } else if self.native_shm() {
-                unsafe { native_shm_barrier(self.pointer()) };
             } else {
                 std::sync::atomic::fence(Ordering::SeqCst);
             }
@@ -857,11 +854,8 @@ impl VfsFile for ForeignFile {
         if !self.io_methods().shared_memory {
             return Ok(());
         }
-        match unsafe { (*self.methods()).xShmUnmap } {
-            Some(call) => result(unsafe { call(self.pointer(), c_int::from(delete)) }),
-            None if self.native_shm() => self.native_file().shm_unmap(delete),
-            None => Err(error(ResultCode::IOERR.0)),
-        }
+        let call = required(unsafe { (*self.methods()).xShmUnmap })?;
+        result(unsafe { call(self.pointer(), c_int::from(delete)) })
     }
 
     fn fetch(&mut self, at: u64, len: usize) -> DbResult<Option<&[u8]>> {
@@ -1341,6 +1335,14 @@ unsafe extern "C" fn native_shm_map(
         return os::IOERR_SHMMAP.0;
     }
     unsafe { out.write(ptr::null_mut()) };
+    if let Some(scope) = unsafe { FORWARD_SHM_MAP.get().as_ref() } {
+        if scope.file == file && scope.page == page && scope.len == len && scope.extend == extend {
+            // Hand the map back to the typed caller once the forwarding
+            // callback returns. The file-backed region has no raw C address.
+            scope.delegated.set(true);
+            return ResultCode::OK.0;
+        }
+    }
     // The native VFS lends a scoped, file-backed view, not a raw mapping.
     // Only the typed bridge can consume a mapped region.
     if page < 0 || len <= 0 || extend != 0 {
@@ -1354,10 +1356,35 @@ unsafe extern "C" fn native_shm_map(
     }
 }
 
+unsafe extern "C" fn native_shm_lock(
+    file: *mut sqlite3_file,
+    slot: c_int,
+    count: c_int,
+    flags: c_int,
+) -> c_int {
+    let lock = match flags {
+        flags if flags == SQLITE_SHM_UNLOCK | SQLITE_SHM_SHARED => ShmLock::UnlockShared,
+        flags if flags == SQLITE_SHM_LOCK | SQLITE_SHM_SHARED => ShmLock::LockShared,
+        flags if flags == SQLITE_SHM_UNLOCK | SQLITE_SHM_EXCLUSIVE => ShmLock::UnlockExclusive,
+        flags if flags == SQLITE_SHM_LOCK | SQLITE_SHM_EXCLUSIVE => ShmLock::LockExclusive,
+        _ => return os::IOERR_SHMLOCK.0,
+    };
+    let (Ok(slot), Ok(count)) = (usize::try_from(slot), usize::try_from(count)) else {
+        return os::IOERR_SHMLOCK.0;
+    };
+    code(unsafe { native_file(file) }.shm_lock(slot, count, lock))
+}
+
+unsafe extern "C" fn native_shm_unmap(file: *mut sqlite3_file, delete: c_int) -> c_int {
+    code(unsafe { native_file(file) }.shm_unmap(delete != 0))
+}
+
 static NATIVE_SHM_IO: sqlite3_io_methods = sqlite3_io_methods {
     iVersion: 2,
     xShmMap: Some(native_shm_map),
+    xShmLock: Some(native_shm_lock),
     xShmBarrier: Some(native_shm_barrier),
+    xShmUnmap: Some(native_shm_unmap),
     ..NATIVE_IO
 };
 
@@ -1382,3 +1409,175 @@ static NATIVE_IO: sqlite3_io_methods = sqlite3_io_methods {
     xFetch: None,
     xUnfetch: None,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::{sqlite3_close, sqlite3_db_name, sqlite3_file_control, sqlite3_open_v2};
+    use crate::exec::sqlite3_exec;
+    use crate::sqlite3::{
+        sqlite3, SQLITE_OK, SQLITE_OPEN_CREATE, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB,
+        SQLITE_OPEN_READWRITE,
+    };
+    use std::ffi::{CStr, CString};
+    use std::sync::mpsc;
+
+    const READ_SCHEMA_NAMES: c_int = 9999;
+    type SchemaNames = (*mut sqlite3, [*const c_char; 3]);
+
+    thread_local! {
+        static MAP_CALLS: Cell<usize> = const { Cell::new(0) };
+        static FINAL_METHODS: Cell<&'static sqlite3_io_methods> = const { Cell::new(&WRAPPED) };
+    }
+
+    unsafe extern "C" fn map(
+        file: *mut sqlite3_file,
+        page: c_int,
+        len: c_int,
+        extend: c_int,
+        out: *mut *mut c_void,
+    ) -> c_int {
+        MAP_CALLS.set(MAP_CALLS.get() + 1);
+        unsafe { native_shm_map(file, page, len, extend, out) }
+    }
+
+    unsafe extern "C" fn control(file: *mut sqlite3_file, op: c_int, arg: *mut c_void) -> c_int {
+        if op == READ_SCHEMA_NAMES {
+            let (db, names) = unsafe { &mut *arg.cast::<SchemaNames>() };
+            for (index, name) in [0, 2, -1].into_iter().zip(names) {
+                *name = unsafe { sqlite3_db_name(*db, index) };
+            }
+            SQLITE_OK
+        } else {
+            unsafe { native_control(file, op, arg) }
+        }
+    }
+
+    static WRAPPED: sqlite3_io_methods = sqlite3_io_methods {
+        xFileControl: Some(control),
+        xShmMap: Some(map),
+        ..NATIVE_SHM_IO
+    };
+    static NO_SHM_MAP: sqlite3_io_methods = sqlite3_io_methods {
+        xShmMap: None,
+        ..WRAPPED
+    };
+    static VERSION_ONE: sqlite3_io_methods = sqlite3_io_methods {
+        iVersion: 1,
+        ..WRAPPED
+    };
+
+    unsafe extern "C" fn open(
+        vfs: *mut sqlite3_vfs,
+        name: sqlite3_filename,
+        file: *mut sqlite3_file,
+        flags: c_int,
+        out_flags: *mut c_int,
+    ) -> c_int {
+        let rc = unsafe { native_open(vfs, name, file, flags, out_flags) };
+        if rc == SQLITE_OK && flags & SQLITE_OPEN_MAIN_DB != 0 {
+            unsafe { (*file).pMethods = FINAL_METHODS.get() };
+        }
+        rc
+    }
+
+    struct RegisteredVfs(Box<sqlite3_vfs>);
+
+    impl Drop for RegisteredVfs {
+        fn drop(&mut self) {
+            assert_eq!(unsafe { sqlite3_vfs_unregister(&mut *self.0) }, SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn forwarding_vfs_preserves_wal_and_allows_schema_name_queries() {
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || unsafe {
+            let base = sqlite3_vfs_find(ptr::null());
+            assert!(!base.is_null());
+            let name = c"capi-test-forwarding";
+            let mut vfs = RegisteredVfs(Box::new(sqlite3_vfs {
+                zName: name.as_ptr(),
+                xOpen: Some(open),
+                ..base.read()
+            }));
+            assert_eq!(sqlite3_vfs_register(&mut *vfs.0, 0), SQLITE_OK);
+
+            for (case, methods, expected_mode) in [
+                (0, &WRAPPED, b"wal".as_slice()),
+                (1, &NO_SHM_MAP, b"delete".as_slice()),
+                (2, &VERSION_ONE, b"delete".as_slice()),
+            ] {
+                let path = std::env::temp_dir()
+                    .join(format!("capi-forwarding-{}-{case}.db", std::process::id()));
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .unwrap();
+                let path_c = CString::new(path.as_os_str().as_bytes()).unwrap();
+                MAP_CALLS.set(0);
+                FINAL_METHODS.set(methods);
+                let mut db = ptr::null_mut();
+                assert_eq!(
+                    sqlite3_open_v2(
+                        path_c.as_ptr(),
+                        &mut db,
+                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                        name.as_ptr(),
+                    ),
+                    SQLITE_OK
+                );
+                let exec = |sql: &CStr| {
+                    sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+                };
+
+                unsafe extern "C" fn read_mode(
+                    arg: *mut c_void,
+                    _: c_int,
+                    values: *mut *mut c_char,
+                    _: *mut *mut c_char,
+                ) -> c_int {
+                    if let Some(mode) = unsafe { c_bytes(values.read()) } {
+                        unsafe { &mut *arg.cast::<Vec<u8>>() }.extend_from_slice(mode);
+                    }
+                    0
+                }
+                let mut mode = Vec::<u8>::new();
+                assert_eq!(
+                    sqlite3_exec(
+                        db,
+                        c"PRAGMA journal_mode=WAL".as_ptr(),
+                        Some(read_mode),
+                        ptr::from_mut(&mut mode).cast(),
+                        ptr::null_mut(),
+                    ),
+                    SQLITE_OK
+                );
+                assert_eq!(mode, expected_mode);
+                assert_eq!(exec(c"CREATE TABLE t(x); INSERT INTO t VALUES(42)"), SQLITE_OK);
+                assert_eq!(MAP_CALLS.get() > 0, expected_mode == b"wal");
+
+                assert_eq!(exec(c"ATTACH ':memory:' AS aux"), SQLITE_OK);
+                let mut output: SchemaNames = (db, [ptr::null(); 3]);
+                assert_eq!(
+                    sqlite3_file_control(
+                        db, ptr::null(), READ_SCHEMA_NAMES, ptr::from_mut(&mut output).cast(),
+                    ),
+                    SQLITE_OK
+                );
+                assert_eq!(c_bytes(output.1[0]), Some(&b"main"[..]));
+                assert_eq!(c_bytes(output.1[1]), Some(&b"aux"[..]));
+                assert!(output.1[2].is_null());
+                assert_eq!(sqlite3_close(db), SQLITE_OK);
+                std::fs::remove_file(path).unwrap();
+            }
+            drop(vfs);
+            send.send(()).unwrap();
+        });
+        receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("forwarding VFS did not finish");
+        worker.join().unwrap();
+    }
+}

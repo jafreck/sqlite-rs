@@ -17,7 +17,7 @@ use crate::sqlite3::{
 use core::mutex::{MutexGuard as AdmissionGuard, MutexHandle};
 use core::sqliteint::{DbResult, FuncDestructor, InterruptFlag, ResultCode};
 use engine::main::part_01 as main;
-use engine::main::part_02::{self, FileControlRequest, TableColumnMetadata};
+use engine::main::part_02::{self, DatabaseLookup, FileControlRequest, TableColumnMetadata};
 use engine::{ConnectionRuntime, PragmaFileControl, RuntimeOpening, RuntimeOpenOutcome};
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashMap;
@@ -284,6 +284,14 @@ impl Handle {
         }
         // The pager lends its file mutably to xFileControl. Publish read-only
         // state without lending the callback the active runtime or file.
+        let databases = connection.databases();
+        {
+            let mut names = self.schema_names.lock().expect("C schema names");
+            names.retain(|&index, _| (index as usize) < databases.len());
+            for (index, slot) in databases.iter().enumerate() {
+                Self::cache_schema_name(&mut names, index as c_int, &slot.schema_name)?;
+            }
+        }
         let snapshot = FileControlSnapshot {
             owner: self,
             sqlite3_errcode: main::sqlite3_errcode(Some(connection)).0,
@@ -298,6 +306,24 @@ impl Handle {
         };
         let _restore = RestoreFileControlState(FILE_CONTROL_STATE.replace(&snapshot));
         part_02::sqlite3_file_control(connection, schema, request)
+    }
+
+    fn cache_schema_name(
+        names: &mut HashMap<c_int, Vec<u8>>,
+        index: c_int,
+        name: &[u8],
+    ) -> DbResult<*const c_char> {
+        if let Some(cached) = names
+            .get(&index)
+            .filter(|cached| cached.strip_suffix(&[0]) == Some(name))
+        {
+            return Ok(cached.as_ptr().cast());
+        }
+        names.try_reserve(1)?;
+        let name = terminated(name)?;
+        let address = name.as_ptr().cast();
+        names.insert(index, name);
+        Ok(address)
     }
 
     fn lock_proxy_path(&self, path: Option<&Path>) -> DbResult<*const c_char> {
@@ -473,23 +499,21 @@ pub unsafe extern "C" fn sqlite3_db_name(db: *mut sqlite3, index: c_int) -> *con
         misuse("db_name requires a connection");
         return ptr::null();
     };
+    if handle.file_control_snapshot().is_some() {
+        return handle
+            .schema_names
+            .lock()
+            .expect("C schema names")
+            .get(&index)
+            .map_or(ptr::null(), |name| name.as_ptr().cast());
+    }
     let state = handle.lock();
     let mut names = handle.schema_names.lock().expect("C schema names");
     let Some(name) = part_02::sqlite3_db_name(state.runtime.connection(), index) else {
         names.remove(&index);
         return ptr::null();
     };
-    if let Some(cached) = names.get(&index).filter(|cached| cached.strip_suffix(&[0]) == Some(name)) {
-        return cached.as_ptr().cast();
-    }
-    let result = (|| -> DbResult<_> {
-        names.try_reserve(1)?;
-        let name = terminated(name)?;
-        let address = name.as_ptr().cast();
-        names.insert(index, name);
-        Ok(address)
-    })();
-    result.unwrap_or_else(|error| {
+    Handle::cache_schema_name(&mut names, index, name).unwrap_or_else(|error| {
         state.runtime.connection().memory().memory().oom_fault();
         log(error.code, error.message_bytes());
         ptr::null()
