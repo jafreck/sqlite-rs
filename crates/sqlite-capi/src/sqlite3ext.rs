@@ -13,6 +13,7 @@ use super::sqlite3::{
     sqlite3_module, sqlite3_mutex, sqlite3_stmt, sqlite3_str, sqlite3_syscall_ptr, sqlite3_uint64,
     sqlite3_value, sqlite3_vfs, DestructorCallback, SqlFinal, SqlFunction, VaList,
 };
+use crate::connection::filename;
 use crate::{
     backup, blob, connection, exec, extensions, functions, hooks, image, library, mutex,
     sqlite3 as public_abi, statement, variadic,
@@ -435,6 +436,14 @@ implemented_slots! {
         free_table => sqlite3_free_table,
         get_table => sqlite3_get_table,
     }
+    filename {
+        db_filename => sqlite3_db_filename,
+        filename_database => sqlite3_filename_database,
+        filename_journal => sqlite3_filename_journal,
+        filename_wal => sqlite3_filename_wal,
+        uri_key => sqlite3_uri_key,
+        uri_parameter => sqlite3_uri_parameter,
+    }
     extensions {
         auto_extension => sqlite3_auto_extension,
         cancel_auto_extension => sqlite3_cancel_auto_extension,
@@ -447,6 +456,7 @@ implemented_slots! {
         create_function => sqlite3_create_function,
         create_function_v2 => sqlite3_create_function_v2,
         create_window_function => sqlite3_create_window_function,
+        get_auxdata => sqlite3_get_auxdata,
         result_blob => sqlite3_result_blob,
         result_blob64 => sqlite3_result_blob64,
         result_double => sqlite3_result_double,
@@ -467,6 +477,7 @@ implemented_slots! {
         result_value => sqlite3_result_value,
         result_zeroblob => sqlite3_result_zeroblob,
         result_zeroblob64 => sqlite3_result_zeroblob64,
+        set_auxdata => sqlite3_set_auxdata,
         user_data => sqlite3_user_data,
         value_blob => sqlite3_value_blob,
         value_bytes => sqlite3_value_bytes,
@@ -554,6 +565,7 @@ implemented_slots! {
         bind_text => sqlite3_bind_text,
         bind_text16 => sqlite3_bind_text16,
         bind_text64 => sqlite3_bind_text64,
+        bind_value => sqlite3_bind_value,
         bind_zeroblob => sqlite3_bind_zeroblob,
         bind_zeroblob64 => sqlite3_bind_zeroblob64,
         clear_bindings => sqlite3_clear_bindings,
@@ -720,6 +732,76 @@ mod tests {
             assert_eq!(api.step.unwrap()(stmt), crate::sqlite3::SQLITE_CONSTRAINT);
             assert_eq!(CStr::from_ptr(api.errmsg.unwrap()(db)).to_bytes(), b"rejected by extension");
             assert_eq!(api.finalize.unwrap()(stmt), crate::sqlite3::SQLITE_CONSTRAINT);
+            assert_eq!(api.close.unwrap()(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn extension_table_copies_bound_values_and_preserves_constant_auxdata() {
+        unsafe extern "C" fn destroy(arg: *mut c_void) {
+            unsafe { *arg.cast::<c_int>() += 1 };
+        }
+
+        unsafe extern "C" fn lookup(
+            ctx: *mut sqlite3_context,
+            _argc: c_int,
+            argv: *mut *mut sqlite3_value,
+        ) {
+            let api = &SQLITE3_APIS;
+            unsafe {
+                let arg = api.user_data.unwrap()(ctx);
+                let saved = api.get_auxdata.unwrap()(ctx, 0);
+                let value = api.value_int.unwrap()(argv.read());
+                if saved.is_null() {
+                    api.set_auxdata.unwrap()(ctx, 0, arg, Some(destroy));
+                    api.result_int.unwrap()(ctx, value);
+                } else {
+                    assert_eq!(saved, arg);
+                    api.result_int.unwrap()(ctx, value + 1);
+                }
+            }
+        }
+
+        let api = &SQLITE3_APIS;
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(api.open.unwrap()(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let mut drops: c_int = 0;
+            assert_eq!(
+                api.create_function.unwrap()(
+                    db,
+                    c"aux_lookup".as_ptr(),
+                    1,
+                    SQLITE_UTF8,
+                    ptr::from_mut(&mut drops).cast(),
+                    Some(lookup),
+                    None,
+                    None,
+                ),
+                SQLITE_OK
+            );
+            let prepare = |sql: &std::ffi::CStr| {
+                let mut stmt = ptr::null_mut();
+                assert_eq!(
+                    api.prepare_v2.unwrap()(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+                    SQLITE_OK
+                );
+                stmt
+            };
+            let source = prepare(c"SELECT 41");
+            let target = prepare(c"SELECT aux_lookup(?1) FROM (SELECT 1 UNION ALL SELECT 2)");
+            assert_eq!(api.step.unwrap()(source), SQLITE_ROW);
+            assert_eq!(
+                api.bind_value.unwrap()(target, 1, api.column_value.unwrap()(source, 0)),
+                SQLITE_OK
+            );
+            assert_eq!(api.finalize.unwrap()(source), SQLITE_OK);
+            assert_eq!(api.step.unwrap()(target), SQLITE_ROW);
+            assert_eq!(api.column_int.unwrap()(target, 0), 41);
+            assert_eq!(api.step.unwrap()(target), SQLITE_ROW);
+            assert_eq!(api.column_int.unwrap()(target, 0), 42);
+            assert_eq!(api.finalize.unwrap()(target), SQLITE_OK);
+            assert_eq!(drops, 1);
             assert_eq!(api.close.unwrap()(db), SQLITE_OK);
         }
     }

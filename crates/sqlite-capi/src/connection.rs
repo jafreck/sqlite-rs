@@ -31,6 +31,8 @@ use vfs::os::{FileControl, LockLevel};
 
 #[path = "fts5.rs"]
 mod fts5;
+#[path = "filename.rs"]
+pub(super) mod filename;
 #[path = "tokenizer.rs"]
 mod tokenizer;
 use tokenizer::TokenizerHost;
@@ -40,6 +42,7 @@ pub(super) struct Handle {
     opening: AtomicBool,
     pub(super) hooks: Mutex<crate::hooks::HookArgs>,
     fts5: OnceLock<fts5::Api>,
+    filenames: Mutex<filename::Cache>,
     error_message: Mutex<Vec<u8>>,
     lock_proxy_path: Mutex<Vec<u8>>,
     admission: Option<CMutex>,
@@ -120,6 +123,7 @@ impl Handle {
             opening: AtomicBool::new(opening),
             hooks: Mutex::default(),
             fts5: OnceLock::new(),
+            filenames: Mutex::default(),
             error_message: Mutex::default(),
             lock_proxy_path: Mutex::default(),
             admission: main::sqlite3_db_mutex(runtime.connection())

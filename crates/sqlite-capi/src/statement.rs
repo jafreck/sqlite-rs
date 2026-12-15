@@ -477,6 +477,26 @@ bind_value!(sqlite3_bind_zeroblob, bind_zeroblob, size: c_int);
 bind_value!(sqlite3_bind_zeroblob64, bind_zeroblob64, size: u64);
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_bind_value(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    value: *const sqlite3_value,
+) -> c_int {
+    let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+        return misuse("bind requires a prepared statement");
+    };
+    if stmt.trace_only {
+        return misuse("cannot bind to a nested trace handle");
+    }
+    let Some(value) = (unsafe { value.cast::<core::vdbemem::Mem<'_>>().as_ref() }) else {
+        return misuse("bind_value requires a value");
+    };
+    code(stmt.db.lock().runtime.with_statement(stmt.id, |statement, host| {
+        statement.bind_value(host, index, value)
+    }))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_pointer(
     stmt: *mut sqlite3_stmt,
     index: c_int,

@@ -6,7 +6,7 @@ use crate::library::{c_bytes, code, log, misuse, terminated, CallbackArg};
 use crate::sqlite3::{
     fts5_api, fts5_extension_function, fts5_tokenizer, fts5_tokenizer_v2, DestructorCallback,
     Fts5Context, Fts5ExtensionApi, Fts5PhraseIter, Fts5QueryPhrase, Fts5Token, Fts5Tokenizer,
-    Fts5TokenizerCreate, SQLITE_DIRECTONLY, SQLITE_UTF8,
+    Fts5TokenizerCreate, SQLITE_UTF8,
 };
 use core::sqliteint::{DbError, DbResult, FunctionContext, FunctionValue, ResultCode};
 use engine::{main::part_01 as main, ConnectionRuntime};
@@ -14,7 +14,6 @@ use fts5::table::callbacks::Fts5ApiSlot;
 use fts5::types::{
     Fts5Context as Cursor, Fts5LegacyTokenizer, Fts5LegacyTokenizerFactory, Fts5PhrasePosition,
     Fts5Registration, Fts5UserData, FTS5_EXTENSION_API_VERSION, FTS5_REGISTRATION_API_VERSION,
-    FTS5_TOKENIZER_V2_VERSION,
 };
 use fts5::{
     Fts5Auxiliary, Fts5Token as Token, Fts5TokenCallback, Fts5TokenizeInput as Input,
@@ -59,7 +58,7 @@ pub(super) fn install(
         runtime.connection_mut(),
         b"fts5",
         1,
-        (SQLITE_UTF8 | SQLITE_DIRECTONLY) as u32,
+        SQLITE_UTF8 as u32,
         main::FunctionCallbacks::Scalar(Arc::new(move |_, args| {
             args[0].with_pointer(Fts5ApiSlot::TAG, |out: &CallbackArg| {
                 if let Some(out) = unsafe { out.get().cast::<*mut fts5_api>().as_mut() } {
@@ -369,12 +368,16 @@ impl Api {
                 .as_ref()
                 .and_then(|data| data.downcast_ref::<TokenizerData>())
             {
-                // The native registry retains the original C record even if shadowed.
-                let methods = match &data.methods {
-                    Methods::Legacy(m) => FoundTokenizer::Legacy(*m),
-                    Methods::V2(m) => FoundTokenizer::V2(ptr::from_ref(m)),
-                };
-                return Ok((data.client.arg.get(), methods));
+                // The native registry retains same-version C records even if shadowed.
+                match (&data.methods, v2) {
+                    (Methods::Legacy(m), false) => {
+                        return Ok((data.client.arg.get(), FoundTokenizer::Legacy(*m)));
+                    }
+                    (Methods::V2(m), true) => {
+                        return Ok((data.client.arg.get(), FoundTokenizer::V2(ptr::from_ref(m))));
+                    }
+                    _ => {}
+                }
             }
             let factory = ptr::from_ref(&*v2_lookup.registration.implementation);
             let mut lookups = self.lookups.lock().expect("FTS5 tokenizer lookups");
@@ -386,7 +389,12 @@ impl Api {
                 Box::new(Lookup {
                     db: self.db,
                     factory,
-                    v2: NATIVE_V2,
+                    v2: fts5_tokenizer_v2 {
+                        iVersion: v2_lookup.version,
+                        xCreate: Some(native_create),
+                        xDelete: Some(native_delete),
+                        xTokenize: Some(native_tokenize_v2),
+                    },
                 })
             });
             let arg = ptr::from_ref(&**lookup).cast_mut().cast();
@@ -405,13 +413,6 @@ const NATIVE_LEGACY: fts5_tokenizer = fts5_tokenizer {
     xDelete: Some(native_delete),
     xTokenize: Some(native_tokenize),
 };
-const NATIVE_V2: fts5_tokenizer_v2 = fts5_tokenizer_v2 {
-    iVersion: FTS5_TOKENIZER_V2_VERSION,
-    xCreate: Some(native_create),
-    xDelete: Some(native_delete),
-    xTokenize: Some(native_tokenize_v2),
-};
-
 struct Lookup {
     db: CallbackArg,
     factory: *const (dyn Fts5TokenizerFactory + Send),
@@ -1091,10 +1092,10 @@ mod tests {
     use crate::connection::{sqlite3_close, sqlite3_open};
     use crate::exec::sqlite3_exec;
     use crate::functions::{sqlite3_context_db_handle, sqlite3_result_int, sqlite3_value_int};
-    use crate::sqlite3::{sqlite3, sqlite3_context, sqlite3_value, SQLITE_OK, SQLITE_ROW};
+    use crate::sqlite3::{sqlite3, sqlite3_context, sqlite3_value, SQLITE_NULL, SQLITE_OK, SQLITE_ROW};
     use crate::statement::{
-        sqlite3_bind_pointer, sqlite3_column_int, sqlite3_finalize, sqlite3_prepare_v2,
-        sqlite3_step,
+        sqlite3_bind_pointer, sqlite3_column_int, sqlite3_column_type, sqlite3_finalize,
+        sqlite3_prepare_v2, sqlite3_step,
     };
     use std::ffi::CStr;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1180,6 +1181,29 @@ mod tests {
     }
 
     #[test]
+    fn c_fts5_is_callable_from_a_trusted_view() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"PRAGMA trusted_schema=ON; CREATE VIEW ft AS SELECT fts5(NULL)".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            let stmt = statement(db, c"SELECT * FROM ft");
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_type(stmt, 0), SQLITE_NULL);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
     fn c_fts5_api_resolves_at_execution_and_dispatches_registered_callbacks() {
         let destroyed_count = AtomicUsize::new(0);
         let data = ptr::from_ref(&destroyed_count).cast_mut().cast();
@@ -1204,6 +1228,14 @@ mod tests {
             assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
             assert_eq!((*api).iVersion, 3);
 
+            let mut arg = ptr::null_mut();
+            let mut v2 = ptr::null_mut();
+            assert_eq!(
+                (*api).xFindTokenizer_v2.unwrap()(api, c"unicode61".as_ptr(), &mut arg, &mut v2),
+                SQLITE_OK
+            );
+            assert_eq!((*v2).iVersion, 0);
+
             let mut legacy = fts5_tokenizer {
                 xCreate: Some(open_tokenizer),
                 xDelete: Some(close_tokenizer),
@@ -1219,17 +1251,16 @@ mod tests {
                 ),
                 SQLITE_OK
             );
-            let mut arg = ptr::null_mut();
             assert_eq!(
                 (*api).xFindTokenizer.unwrap()(api, c"WHOLE".as_ptr(), &mut arg, &mut legacy),
                 SQLITE_OK
             );
             assert_eq!(arg, data);
-            let mut v2 = ptr::null_mut();
             assert_eq!(
                 (*api).xFindTokenizer_v2.unwrap()(api, c"whole".as_ptr(), &mut arg, &mut v2),
                 SQLITE_OK
             );
+            assert_eq!((*v2).iVersion, 0);
             let mut instance = ptr::null_mut();
             assert_eq!(
                 (*v2).xCreate.unwrap()(arg, ptr::null_mut(), 0, &mut instance),

@@ -210,6 +210,35 @@ impl Drop for AggregateBuffer {
     }
 }
 
+struct AuxData {
+    arg: CallbackArg,
+    _destroy: Option<FuncDestructor>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_get_auxdata(ctx: *mut sqlite3_context, index: c_int) -> *mut c_void {
+    vdbeapi::get_auxdata(unsafe { context(ctx) }.native, index)
+        .and_then(|data| data.downcast_ref::<AuxData>())
+        .map_or(ptr::null_mut(), |data| data.arg.get())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_set_auxdata(
+    ctx: *mut sqlite3_context,
+    index: c_int,
+    arg: *mut c_void,
+    destroy: Option<DestructorCallback>,
+) {
+    let arg = CallbackArg(arg);
+    let data = Box::new(AuxData {
+        arg,
+        _destroy: arg.destructor(destroy),
+    });
+    if let Err(error) = vdbeapi::set_auxdata(unsafe { context(ctx) }.native, index, data) {
+        log(error.code, error.message_bytes());
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_aggregate_context(
     ctx: *mut sqlite3_context,

@@ -11,6 +11,9 @@ use std::ffi::{c_char, c_double, c_int, c_longlong, c_uchar, c_uint, c_ulonglong
 use std::marker::{PhantomData, PhantomPinned};
 use std::ptr;
 
+#[path = "session_transform.rs"]
+mod session_transform;
+
 pub use super::sqlite3ext::{declarations::*, sqlite3_api_routines};
 pub use core::sqlite_cfg::PACKAGE_VERSION as SQLITE_VERSION;
 pub use session::sqlite3session::{
