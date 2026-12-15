@@ -1,9 +1,12 @@
 //! Process-wide C entry points backed by the native library.
 
-use crate::sqlite3::{sqlite3_data_directory, sqlite3_temp_directory, SQLITE_ABORT_ROLLBACK};
+use crate::sqlite3::{
+    sqlite3_data_directory, sqlite3_temp_directory, DestructorCallback, SQLITE_ABORT_ROLLBACK,
+};
 use core::malloc::{self, Allocation};
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
-use core::sqliteint::{DbResult, ResultCode};
+use core::random::{self, EntropySource};
+use core::sqliteint::{DbResult, FuncDestructor, ResultCode};
 use core::{status, util};
 use engine::main::{part_01 as main, part_02};
 use std::collections::HashMap;
@@ -163,6 +166,10 @@ impl CallbackArg {
     pub(super) fn get(self) -> *mut c_void {
         self.0
     }
+
+    pub(super) fn destructor(self, callback: Option<DestructorCallback>) -> Option<FuncDestructor> {
+        callback.map(|callback| FuncDestructor::new(move || unsafe { callback(self.get()) }))
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -173,6 +180,31 @@ pub extern "C" fn sqlite3_initialize() -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_threadsafe() -> c_int {
     main::sqlite3_threadsafe()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_randomness(size: c_int, output: *mut c_void) {
+    let result = initialize_platform()
+        .and_then(|()| main::sqlite3_initialize())
+        .and_then(|()| {
+            if size <= 0 || output.is_null() {
+                return random::sqlite3_randomness(None, None);
+            }
+            let vfs = vfs::os::vfs_find(None)?;
+            let entropy = vfs.as_deref().map(vfs::os::VfsEntropy);
+            let output = output.cast::<u8>();
+            let output = unsafe {
+                output.write_bytes(0, size as usize);
+                std::slice::from_raw_parts_mut(output, size as usize)
+            };
+            random::sqlite3_randomness(
+                entropy.as_ref().map(|source| source as &dyn EntropySource),
+                Some(output),
+            )
+        });
+    if let Err(error) = result {
+        log(error.code, error.message_bytes());
+    }
 }
 
 #[unsafe(no_mangle)]

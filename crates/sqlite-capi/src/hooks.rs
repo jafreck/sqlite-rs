@@ -31,6 +31,7 @@ pub(super) struct HookArgs {
     update: Option<CallbackArg>,
     preupdate: Option<CallbackArg>,
     trace: Option<CallbackArg>,
+    pub(super) statement_trace: bool,
     profile: Option<CallbackArg>,
     wal: Option<(u64, CallbackArg)>,
 }
@@ -360,7 +361,9 @@ pub unsafe extern "C" fn sqlite3_trace(
             }) as main::LegacyTraceHook
         }),
     );
-    replace_arg(&mut db.hooks.lock().expect("C hook arguments").trace, arg)
+    let mut hooks = db.hooks.lock().expect("C hook arguments");
+    hooks.statement_trace = false;
+    replace_arg(&mut hooks.trace, arg)
 }
 
 #[unsafe(no_mangle)]
@@ -388,19 +391,19 @@ pub unsafe extern "C" fn sqlite3_trace_v2(
                 };
                 match event {
                     TraceEvent::Statement { id, text } => {
-                        with_traced_statement(db.cast(), id, Some(text), false, |subject| {
+                        with_traced_statement(db.cast(), id, Some(text), SQLITE_TRACE_STMT, |subject| {
                             with_sql_string(text, |text| {
                                 call(SQLITE_TRACE_STMT, subject, text.cast_mut().cast());
                             });
                         });
                     }
                     TraceEvent::Profile { id, mut elapsed_ns } => {
-                        with_traced_statement(db.cast(), id, None, true, |subject| {
+                        with_traced_statement(db.cast(), id, None, SQLITE_TRACE_PROFILE, |subject| {
                             call(SQLITE_TRACE_PROFILE, subject, ptr::from_mut(&mut elapsed_ns).cast());
                         });
                     }
                     TraceEvent::Row(id) => {
-                        with_traced_statement(db.cast(), id, None, false, |subject| {
+                        with_traced_statement(db.cast(), id, None, SQLITE_TRACE_ROW, |subject| {
                             call(SQLITE_TRACE_ROW, subject, ptr::null_mut());
                         });
                     }
@@ -409,7 +412,10 @@ pub unsafe extern "C" fn sqlite3_trace_v2(
             }) as TraceHook
         }),
     );
-    handle.hooks.lock().expect("C hook arguments").trace = Some(arg);
+    let mut hooks = handle.hooks.lock().expect("C hook arguments");
+    hooks.trace = Some(arg);
+    hooks.statement_trace = callback.is_some()
+        && mask & (SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE | SQLITE_TRACE_ROW) as c_uint != 0;
     ResultCode::OK.0
 }
 
@@ -663,12 +669,15 @@ mod tests {
 
     #[test]
     fn trace_v2_reports_outer_metadata_and_native_nested_statements() {
-        use crate::statement::{sqlite3_column_count, sqlite3_db_handle, sqlite3_sql};
+        use crate::statement::{
+            sqlite3_column_count, sqlite3_column_name, sqlite3_db_handle, sqlite3_sql,
+        };
         use std::collections::HashMap;
 
         struct Trace {
             db: *mut sqlite3,
             select_columns: c_int,
+            select_name: Option<Vec<u8>>,
             nested: HashMap<usize, Vec<u8>>,
             nested_rows: usize,
             nested_profiles: usize,
@@ -687,8 +696,10 @@ mod tests {
             match kind as c_int {
                 SQLITE_TRACE_STMT => {
                     let sql = unsafe { c_bytes(detail.cast()) }.unwrap();
-                    if sql == b"SELECT 1" {
+                    if sql == b"SELECT 1 AS n" {
                         trace.select_columns = unsafe { sqlite3_column_count(stmt) };
+                        trace.select_name =
+                            unsafe { c_bytes(sqlite3_column_name(stmt, 0)) }.map(<[u8]>::to_vec);
                     } else if let Some(sql) = sql.strip_prefix(b"-- ") {
                         assert_eq!(unsafe { c_bytes(sqlite3_sql(stmt)) }, Some(sql));
                         trace.nested.insert(id, sql.to_vec());
@@ -717,7 +728,8 @@ mod tests {
                 ResultCode::OK.0,
             );
             let mut trace_state = Trace {
-                db, select_columns: -1, nested: HashMap::new(), nested_rows: 0, nested_profiles: 0,
+                db, select_columns: -1, select_name: None, nested: HashMap::new(), nested_rows: 0,
+                nested_profiles: 0,
             };
             let mask = (SQLITE_TRACE_STMT | SQLITE_TRACE_ROW | SQLITE_TRACE_PROFILE) as c_uint;
             assert_eq!(
@@ -725,7 +737,7 @@ mod tests {
                 ResultCode::OK.0,
             );
             for sql in [
-                c"SELECT 1",
+                c"SELECT 1 AS n",
                 c"INSERT INTO docs VALUES ('trace events')",
                 c"SELECT * FROM docs WHERE docs MATCH 'trace'",
             ] {
@@ -735,6 +747,7 @@ mod tests {
                 );
             }
             assert_eq!(trace_state.select_columns, 1);
+            assert_eq!(trace_state.select_name.as_deref(), Some(b"n".as_slice()));
             assert!(trace_state.nested_profiles > 0);
             assert!(trace_state.nested_rows > 0);
             assert_eq!(sqlite3_close(db), ResultCode::OK.0);

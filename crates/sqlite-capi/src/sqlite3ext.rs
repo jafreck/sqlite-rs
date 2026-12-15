@@ -453,6 +453,7 @@ implemented_slots! {
         result_int => sqlite3_result_int,
         result_int64 => sqlite3_result_int64,
         result_null => sqlite3_result_null,
+        result_pointer => sqlite3_result_pointer,
         result_text => sqlite3_result_text,
         result_text64 => sqlite3_result_text64,
         user_data => sqlite3_user_data,
@@ -461,6 +462,7 @@ implemented_slots! {
         value_double => sqlite3_value_double,
         value_int => sqlite3_value_int,
         value_int64 => sqlite3_value_int64,
+        value_pointer => sqlite3_value_pointer,
         value_text => sqlite3_value_text,
         value_type => sqlite3_value_type,
     }
@@ -499,6 +501,7 @@ implemented_slots! {
         memory_highwater => sqlite3_memory_highwater,
         memory_used => sqlite3_memory_used,
         msize => sqlite3_msize,
+        randomness => sqlite3_randomness,
         realloc => sqlite3_realloc,
         realloc64 => sqlite3_realloc64,
         release_memory => sqlite3_release_memory,
@@ -526,6 +529,7 @@ implemented_slots! {
         bind_parameter_count => sqlite3_bind_parameter_count,
         bind_parameter_index => sqlite3_bind_parameter_index,
         bind_parameter_name => sqlite3_bind_parameter_name,
+        bind_pointer => sqlite3_bind_pointer,
         bind_text => sqlite3_bind_text,
         bind_text64 => sqlite3_bind_text64,
         bind_zeroblob => sqlite3_bind_zeroblob,
@@ -540,6 +544,8 @@ implemented_slots! {
         column_name => sqlite3_column_name,
         column_text => sqlite3_column_text,
         column_type => sqlite3_column_type,
+        column_value => sqlite3_column_value,
+        data_count => sqlite3_data_count,
         db_handle => sqlite3_db_handle,
         finalize => sqlite3_finalize,
         prepare => sqlite3_prepare,
@@ -585,7 +591,10 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sqlite3::{sqlite3_libversion_number, SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK};
+    use crate::sqlite3::{
+        sqlite3_libversion_number, SQLITE_DONE, SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK, SQLITE_RANGE,
+        SQLITE_ROW, SQLITE_UTF8,
+    };
     use std::ptr;
 
     unsafe extern "C" fn legacy_version() -> c_int {
@@ -644,5 +653,107 @@ mod tests {
         };
         assert_eq!(invoke(Some(entry), &table), SQLITE_MISUSE);
         assert_eq!(invoke(Some(entry), &SQLITE3_APIS), SQLITE_OK);
+    }
+
+    #[test]
+    fn extension_table_passes_pointer_values_and_borrows_result_cells() {
+        struct Payload {
+            freed: *mut usize,
+            value: i64,
+        }
+
+        unsafe extern "C" fn destroy(pointer: *mut c_void) {
+            let payload = unsafe { Box::from_raw(pointer.cast::<Payload>()) };
+            unsafe { *payload.freed += 1 };
+        }
+
+        unsafe extern "C" fn relay(
+            ctx: *mut sqlite3_context,
+            _argc: c_int,
+            argv: *mut *mut sqlite3_value,
+        ) {
+            let pointer = unsafe {
+                SQLITE3_APIS.value_pointer.unwrap()(argv.read(), c"payload".as_ptr())
+            };
+            unsafe {
+                SQLITE3_APIS.result_pointer.unwrap()(ctx, pointer, c"relayed".as_ptr(), None)
+            };
+        }
+
+        unsafe extern "C" fn read(
+            ctx: *mut sqlite3_context,
+            _argc: c_int,
+            argv: *mut *mut sqlite3_value,
+        ) {
+            let pointer = unsafe {
+                SQLITE3_APIS.value_pointer.unwrap()(argv.read(), c"relayed".as_ptr())
+            };
+            if let Some(payload) = unsafe { pointer.cast::<Payload>().as_ref() } {
+                unsafe { SQLITE3_APIS.result_int64.unwrap()(ctx, payload.value) };
+            }
+        }
+
+        unsafe {
+            let api = &SQLITE3_APIS;
+            let mut db = ptr::null_mut();
+            assert_eq!(api.open.unwrap()(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            for (name, callback) in [
+                (c"relay", relay as unsafe extern "C" fn(_, _, _)),
+                (c"read_ptr", read),
+            ] {
+                assert_eq!(
+                    api.create_function.unwrap()(
+                        db,
+                        name.as_ptr(),
+                        1,
+                        SQLITE_UTF8,
+                        ptr::null_mut(),
+                        Some(callback),
+                        None,
+                        None,
+                    ),
+                    SQLITE_OK
+                );
+            }
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                api.prepare_v2.unwrap()(
+                    db,
+                    c"SELECT read_ptr(relay(?1))".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            let mut freed = 0;
+            for (index, expected) in [(2, SQLITE_RANGE), (1, SQLITE_OK)] {
+                let payload = Box::into_raw(Box::new(Payload {
+                    freed: &mut freed,
+                    value: 42,
+                }));
+                assert_eq!(
+                    api.bind_pointer.unwrap()(
+                        stmt,
+                        index,
+                        payload.cast(),
+                        c"payload".as_ptr(),
+                        Some(destroy),
+                    ),
+                    expected
+                );
+            }
+            assert_eq!(freed, 1);
+            assert_eq!(api.data_count.unwrap()(stmt), 0);
+            assert_eq!(api.step.unwrap()(stmt), SQLITE_ROW);
+            assert_eq!(api.data_count.unwrap()(stmt), 1);
+            let value = api.column_value.unwrap()(stmt, 0);
+            assert_eq!(api.value_int64.unwrap()(value), 42);
+            assert_eq!(api.step.unwrap()(stmt), SQLITE_DONE);
+            assert_eq!(api.data_count.unwrap()(stmt), 0);
+            assert_eq!(api.finalize.unwrap()(stmt), SQLITE_OK);
+            assert_eq!(freed, 2);
+            assert_eq!(api.close.unwrap()(db), SQLITE_OK);
+        }
     }
 }

@@ -3,9 +3,9 @@
 use super::connection::Handle;
 use super::library::{c_bytes, c_utf16, code, misuse, terminated, CallbackArg};
 use super::sqlite3::{
-    sqlite3, sqlite3_destructor_type, sqlite3_stmt, Destructor, SQLITE_DONE, SQLITE_NULL,
-    SQLITE_OK, SQLITE_ROW, SQLITE_UTF16, SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_UTF8,
-    SQLITE_UTF8_ZT,
+    sqlite3, sqlite3_destructor_type, sqlite3_stmt, sqlite3_value, Destructor, DestructorCallback,
+    SQLITE_DONE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW,
+    SQLITE_UTF16, SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_UTF8, SQLITE_UTF8_ZT,
 };
 use core::sqliteint::{DbError, DbResult, Encoding, FuncDestructor, ResultCode, StatementId, StepOutcome};
 use core::vdbemem::{ByteLength, ByteSource};
@@ -36,11 +36,13 @@ enum StringKey {
 
 thread_local! {
     static TRACED: Cell<*const TraceFrame> = const { Cell::new(ptr::null()) };
+    static NULL_COLUMN: RefCell<core::vdbemem::Mem<'static>> = RefCell::default();
 }
 
 struct TraceFrame {
     outer: *const HandleStmt,
     columns: c_int,
+    event: Cell<c_int>,
     nested: RefCell<HashMap<u32, Box<HandleStmt>>>,
     previous: *const Self,
 }
@@ -49,7 +51,7 @@ pub(super) fn with_traced_statement(
     db: *mut sqlite3,
     id: StatementId,
     sql: Option<&[u8]>,
-    finished: bool,
+    event: c_int,
     callback: impl FnOnce(*mut c_void),
 ) {
     let mut current = TRACED.get();
@@ -69,6 +71,13 @@ pub(super) fn with_traced_statement(
         let outer = unsafe { &*frame.outer };
         if Arc::as_ptr(&outer.db).cast_mut().cast() == db {
             if outer.id == id {
+                struct RestoreEvent<'a>(&'a Cell<c_int>, c_int);
+                impl Drop for RestoreEvent<'_> {
+                    fn drop(&mut self) {
+                        self.0.set(self.1);
+                    }
+                }
+                let _restore = RestoreEvent(&frame.event, frame.event.replace(event));
                 callback(frame.outer.cast_mut().cast());
                 return;
             }
@@ -81,7 +90,7 @@ pub(super) fn with_traced_statement(
             let stmt = ptr::from_ref(&**nested.entry(id.0).or_insert_with(|| Box::new(new_handle())));
             drop(nested);
             callback(stmt.cast_mut().cast());
-            if finished {
+            if event == SQLITE_TRACE_PROFILE {
                 frame.nested.borrow_mut().remove(&id.0);
             }
             return;
@@ -96,6 +105,54 @@ pub(super) fn with_traced_statement(
 struct StatementStrings {
     reprepare: u32,
     buffers: HashMap<StringKey, Vec<u8>>,
+    trace_columns_cached: bool,
+}
+
+impl StatementStrings {
+    fn sync_reprepare(&mut self, statement: &Statement) {
+        let reprepare = statement.code.reprepare_count();
+        if self.reprepare != reprepare {
+            self.buffers
+                .retain(|key, _| !matches!(key, StringKey::Column(_)));
+            self.reprepare = reprepare;
+            self.trace_columns_cached = false;
+        }
+    }
+
+    fn get(&self, key: StringKey) -> *const c_char {
+        self.buffers
+            .get(&key)
+            .map_or(ptr::null(), |buffer| buffer.as_ptr().cast())
+    }
+
+    fn load(&mut self, statement: &Statement, key: StringKey) -> DbResult<*const c_char> {
+        if let Some(buffer) = self.buffers.get(&key) {
+            return Ok(buffer.as_ptr().cast());
+        }
+        let bytes = match key {
+            StringKey::Column(index) => statement.column_name(index, ColumnNameSlot::Name),
+            StringKey::Parameter(index) => statement.parameter_name(index),
+        };
+        let Some(bytes) = bytes else {
+            return Ok(ptr::null());
+        };
+        let buffer = terminated(bytes)?;
+        let text = buffer.as_ptr().cast();
+        self.buffers.try_reserve(1)?;
+        self.buffers.insert(key, buffer);
+        Ok(text)
+    }
+
+    fn cache_trace_columns(&mut self, statement: &Statement, columns: c_int) -> DbResult<()> {
+        self.sync_reprepare(statement);
+        if !self.trace_columns_cached {
+            for index in 0..columns {
+                self.load(statement, StringKey::Column(index))?;
+            }
+            self.trace_columns_cached = true;
+        }
+        Ok(())
+    }
 }
 
 impl HandleStmt {
@@ -113,12 +170,23 @@ impl HandleStmt {
             }
         }
         // The engine takes the running statement out of its slot before tracing.
+        let columns = state.runtime.statement(self.id).map_or(0, |stmt| {
+            let columns = stmt.column_count() as c_int;
+            if self.db.hooks.lock().expect("C hook arguments").statement_trace {
+                let result = self.strings
+                    .lock()
+                    .expect("C statement metadata")
+                    .cache_trace_columns(stmt, columns);
+                if let Err(error) = result {
+                    super::library::log(error.code, error.message_bytes());
+                }
+            }
+            columns
+        });
         let frame = TraceFrame {
             outer: self,
-            columns: state
-                .runtime
-                .statement(self.id)
-                .map_or(0, |stmt| stmt.column_count() as c_int),
+            columns,
+            event: Cell::new(0),
             nested: RefCell::default(),
             previous: TRACED.get(),
         };
@@ -156,44 +224,37 @@ impl HandleStmt {
         unsafe { stmt.cast::<Self>().as_ref() }
     }
 
+    fn traced_metadata(&self) -> Option<(c_int, c_int)> {
+        let mut current = TRACED.get();
+        while let Some(frame) = unsafe { current.as_ref() } {
+            if ptr::eq(frame.outer, self) {
+                return Some((frame.columns, frame.event.get()));
+            }
+            current = frame.previous;
+        }
+        None
+    }
+
     fn string(&self, key: StringKey) -> *const c_char {
         if self.trace_only {
             return ptr::null();
+        }
+        if matches!(key, StringKey::Column(_)) && self.traced_metadata().is_some() {
+            return self.strings.lock().expect("C statement metadata").get(key);
         }
         let mut state = self.db.lock();
         let Ok(statement) = state.runtime.statement(self.id) else {
             return ptr::null();
         };
         let mut strings = self.strings.lock().expect("C statement metadata");
-        let reprepare = statement.code.reprepare_count();
-        if strings.reprepare != reprepare {
-            strings
-                .buffers
-                .retain(|key, _| !matches!(key, StringKey::Column(_)));
-            strings.reprepare = reprepare;
+        strings.sync_reprepare(statement);
+        match strings.load(statement, key) {
+            Ok(text) => text,
+            Err(error) => {
+                sqlite3_set_errmsg(state.runtime.connection_mut(), error.code, None);
+                ptr::null()
+            }
         }
-        if let Some(buffer) = strings.buffers.get(&key) {
-            return buffer.as_ptr().cast();
-        }
-        let data = match key {
-            StringKey::Column(index) => statement.column_name(index, ColumnNameSlot::Name),
-            StringKey::Parameter(index) => statement.parameter_name(index),
-        };
-        let Some(data) = data else {
-            return ptr::null();
-        };
-        let mut buffer = Vec::new();
-        if strings.buffers.try_reserve(1).is_err()
-            || buffer.try_reserve_exact(data.len() + 1).is_err()
-        {
-            sqlite3_set_errmsg(state.runtime.connection_mut(), ResultCode::NOMEM, None);
-            return ptr::null();
-        }
-        buffer.extend_from_slice(data);
-        buffer.push(0);
-        let text = buffer.as_ptr().cast();
-        strings.buffers.insert(key, buffer);
-        text
     }
 }
 
@@ -408,6 +469,32 @@ bind_value!(sqlite3_bind_zeroblob, bind_zeroblob, size: c_int);
 bind_value!(sqlite3_bind_zeroblob64, bind_zeroblob64, size: u64);
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_bind_pointer(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    value: *mut c_void,
+    tag: *const c_char,
+    destroy: Option<DestructorCallback>,
+) -> c_int {
+    let value = CallbackArg(value);
+    let destructor = value.destructor(destroy);
+    let (Some(stmt), Some(tag)) = (unsafe { HandleStmt::get(stmt) }, unsafe { c_bytes(tag) }) else {
+        return misuse("bind_pointer requires a statement and a type tag");
+    };
+    if stmt.trace_only || stmt.traced_metadata().is_some() {
+        return misuse("cannot bind to a running trace handle");
+    }
+    code(
+        stmt.db
+            .lock()
+            .runtime
+            .with_statement(stmt.id, |statement, host| {
+                statement.bind_pointer(host, index, value, tag, destructor)
+            }),
+    )
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_int {
     let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
         return misuse("clear_bindings requires a prepared statement");
@@ -619,14 +706,10 @@ pub unsafe extern "C" fn sqlite3_sql(stmt: *mut sqlite3_stmt) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int {
     unsafe { HandleStmt::get(stmt) }.map_or(0, |stmt| {
-        let mut current = TRACED.get();
-        while let Some(frame) = unsafe { current.as_ref() } {
-            if ptr::eq(frame.outer, stmt) {
-                return frame.columns;
-            }
-            current = frame.previous;
-        }
-        inspect(stmt, |native| native.column_count() as c_int)
+        stmt.traced_metadata().map_or_else(
+            || inspect(stmt, |native| native.column_count() as c_int),
+            |(columns, _)| columns,
+        )
     })
 }
 
@@ -721,6 +804,49 @@ column_result!(
     |data: Option<&[u8]>| data.map_or(ptr::null(), <[u8]>::as_ptr),
     Encoding::Utf8
 );
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_value(
+    stmt: *mut sqlite3_stmt,
+    column: c_int,
+) -> *mut sqlite3_value {
+    if unsafe { HandleStmt::get(stmt) }.is_some_and(|stmt| stmt.traced_metadata().is_some()) {
+        misuse("column_value cannot borrow the running row from a trace callback");
+        return NULL_COLUMN.with(|value| value.as_ptr().cast());
+    }
+    let value: *mut sqlite3_value = unsafe {
+        with_stmt(stmt, ptr::null_mut(), |runtime, id| {
+            runtime
+                .with_statement(id, |statement, host| {
+                    statement
+                        .column_value(host, column)
+                        .map(|value| ptr::from_mut(value).cast())
+                })
+                .ok()
+        })
+    };
+    if value.is_null() {
+        NULL_COLUMN.with(|value| value.as_ptr().cast())
+    } else {
+        value
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_data_count(stmt: *mut sqlite3_stmt) -> c_int {
+    if let Some((columns, event)) =
+        unsafe { HandleStmt::get(stmt) }.and_then(HandleStmt::traced_metadata)
+    {
+        return if event == SQLITE_TRACE_ROW { columns } else { 0 };
+    }
+    unsafe {
+        with_stmt(stmt, 0, |runtime, id| {
+            runtime
+                .with_statement(id, |statement, _| Ok(statement.data_count() as c_int))
+                .ok()
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_stmt_status(

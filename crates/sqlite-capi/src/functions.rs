@@ -260,6 +260,20 @@ value_api!(
     }
 );
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_pointer(
+    value: *mut sqlite3_value,
+    tag: *const c_char,
+) -> *mut c_void {
+    let (Some(value), Some(tag)) = (
+        unsafe { value.cast::<Mem<'_>>().as_ref() },
+        unsafe { c_bytes(tag) },
+    ) else {
+        return ptr::null_mut();
+    };
+    vdbeapi::value_pointer(value, tag, |value: &CallbackArg| value.get()).unwrap_or(ptr::null_mut())
+}
+
 macro_rules! result_value {
     ($api:ident, $value:expr $(, $arg:ident: $ty:ty)?) => {
         #[unsafe(no_mangle)]
@@ -273,6 +287,25 @@ result_value!(sqlite3_result_null, Value::Null);
 result_value!(sqlite3_result_int, Value::Integer(i64::from(value)), value: c_int);
 result_value!(sqlite3_result_int64, Value::Integer(value), value: i64);
 result_value!(sqlite3_result_double, Value::Real(value), value: c_double);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_pointer(
+    ctx: *mut sqlite3_context,
+    value: *mut c_void,
+    tag: *const c_char,
+    destroy: Option<DestructorCallback>,
+) {
+    let value = CallbackArg(value);
+    let destructor = value.destructor(destroy);
+    let ctx = &mut *unsafe { context(ctx) }.native;
+    let Some(tag) = (unsafe { c_bytes(tag) }) else {
+        let message = "result_pointer requires a type tag";
+        misuse(message);
+        ctx.set_error(DbError::new(ResultCode::MISUSE, message));
+        return;
+    };
+    ctx.set_result_pointer(Box::new(value), tag, destructor);
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_error(
@@ -290,6 +323,11 @@ pub unsafe extern "C" fn sqlite3_result_error(
         .set_error(DbError::from_bytes(ResultCode::ERROR, text));
 }
 
+fn result_too_big(ctx: &mut dyn FunctionContext) {
+    ctx.set_result(Value::Null);
+    ctx.set_error(DbError::new(ResultCode::TOOBIG, "string or blob too big"));
+}
+
 unsafe fn result_bytes(
     ctx: *mut sqlite3_context,
     data: *const c_void,
@@ -298,21 +336,22 @@ unsafe fn result_bytes(
     destroy: sqlite3_destructor_type,
 ) {
     let ctx = &mut *unsafe { context(ctx) }.native;
+    let destroy = unsafe { destroy.decode() };
+    if size > c_int::MAX as u64 || (!data.is_null() && size > ctx.result_length_limit() as u64) {
+        if let Destructor::Callback(destroy) = destroy {
+            unsafe { destroy(data.cast_mut()) };
+        }
+        result_too_big(ctx);
+        return;
+    }
     if data.is_null() {
         ctx.set_result(Value::Null);
         return;
     }
-    let destructor = match unsafe { destroy.decode() } {
-        Destructor::Callback(destroy) => {
-            let data = CallbackArg(data.cast_mut());
-            Some(FuncDestructor::new(move || unsafe { destroy(data.get()) }))
-        }
+    let destructor = match destroy {
+        Destructor::Callback(destroy) => CallbackArg(data.cast_mut()).destructor(Some(destroy)),
         _ => None,
     };
-    if size > ctx.result_length_limit() as u64 {
-        ctx.set_error(DbError::new(ResultCode::TOOBIG, "string or blob too big"));
-        return;
-    }
     let bytes = unsafe { slice::from_raw_parts(data.cast::<u8>(), size as usize) };
     if let Some(destructor) = destructor {
         let mut owned = Vec::new();
@@ -343,7 +382,7 @@ pub unsafe extern "C" fn sqlite3_result_blob(
         ));
         return;
     }
-    unsafe { result_bytes(ctx, data, size as u64, None, destroy) };
+    unsafe { result_bytes(ctx, data, size.max(0) as u64, None, destroy) };
 }
 
 #[unsafe(no_mangle)]
@@ -398,4 +437,109 @@ pub unsafe extern "C" fn sqlite3_result_text64(
         size & !1
     };
     unsafe { result_bytes(ctx, text.cast(), size, Some(encoding), destroy) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::{sqlite3_close, sqlite3_limit, sqlite3_open};
+    use crate::sqlite3::{SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_STATIC, SQLITE_TOOBIG};
+    use crate::statement::{sqlite3_finalize, sqlite3_prepare_v2, sqlite3_step};
+
+    #[derive(Default)]
+    struct Probe {
+        released: Vec<u8>,
+        count_after_first: usize,
+        count_after_rejection: usize,
+    }
+
+    #[repr(C)]
+    struct Input {
+        bytes: [u8; 129],
+        id: u8,
+        probe: *mut Probe,
+    }
+
+    unsafe extern "C" fn release(data: *mut c_void) {
+        let input = unsafe { Box::from_raw(data.cast::<Input>()) };
+        unsafe { &mut *input.probe }.released.push(input.id);
+    }
+
+    unsafe extern "C" fn oversized_blob(
+        ctx: *mut sqlite3_context,
+        _argc: c_int,
+        _argv: *mut *mut sqlite3_value,
+    ) {
+        let probe = unsafe { sqlite3_user_data(ctx) }.cast::<Probe>();
+        let input = |id| {
+            Box::into_raw(Box::new(Input {
+                bytes: [0; 129],
+                id,
+                probe,
+            }))
+            .cast()
+        };
+        let first = input(1);
+        let rejected = input(2);
+        let destructor = sqlite3_destructor_type::from_callback(release);
+        unsafe {
+            sqlite3_result_blob(ctx, first, 1, destructor);
+            (*probe).count_after_first = (*probe).released.len();
+            sqlite3_result_blob(ctx, rejected, 129, destructor);
+            (*probe).count_after_rejection = (*probe).released.len();
+        }
+    }
+
+    unsafe extern "C" fn oversized_null_blob(
+        ctx: *mut sqlite3_context,
+        _argc: c_int,
+        _argv: *mut *mut sqlite3_value,
+    ) {
+        unsafe { sqlite3_result_blob64(ctx, ptr::null(), u64::MAX, SQLITE_STATIC) };
+    }
+
+    #[test]
+    fn oversized_blob_releases_both_inputs_and_checks_the_abi_width_for_null() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 128);
+            let mut probe = Probe::default();
+            for callback in [
+                oversized_blob as unsafe extern "C" fn(_, _, _),
+                oversized_null_blob,
+            ] {
+                assert_eq!(
+                    sqlite3_create_function(
+                        db,
+                        c"make_blob".as_ptr(),
+                        0,
+                        SQLITE_UTF8,
+                        ptr::from_mut(&mut probe).cast(),
+                        Some(callback),
+                        None,
+                        None,
+                    ),
+                    SQLITE_OK
+                );
+                let mut stmt = ptr::null_mut();
+                assert_eq!(
+                    sqlite3_prepare_v2(
+                        db,
+                        c"SELECT make_blob()".as_ptr(),
+                        -1,
+                        &mut stmt,
+                        ptr::null_mut(),
+                    ),
+                    SQLITE_OK
+                );
+                assert_eq!(sqlite3_step(stmt), SQLITE_TOOBIG);
+                assert_eq!(sqlite3_finalize(stmt), SQLITE_TOOBIG);
+            }
+            assert_eq!(probe.count_after_first, 0);
+            assert_eq!(probe.count_after_rejection, 2);
+            assert_eq!(probe.released, [2, 1]);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
 }
