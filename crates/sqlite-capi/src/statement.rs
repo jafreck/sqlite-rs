@@ -21,8 +21,11 @@ use engine::ConnectionRuntime;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void, CStr};
-use std::ptr;
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
+use std::ptr::{self, NonNull};
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use vm::vdbeapi::{InputBytes, Statement, TextEncoding};
 use vm::vdbeint::ColumnNameSlot;
@@ -32,8 +35,59 @@ pub(super) struct HandleStmt {
     pub(super) id: StatementId,
     sql: Option<Vec<u8>>,
     parameters: c_int,
+    readonly: AtomicBool,
     strings: Mutex<StatementStrings>,
     trace_only: bool,
+}
+
+pub(super) struct OwnedStmt(NonNull<HandleStmt>);
+
+impl OwnedStmt {
+    pub(super) fn new(db: Arc<Handle>, id: StatementId, runtime: &ConnectionRuntime) -> DbResult<Self> {
+        let statement = runtime.statement(id)?;
+        let sql = statement.sql().map(terminated).transpose()?;
+        // Reprepare recompiles the same SQL, so the parameter count is invariant.
+        let parameters = statement.parameter_count() as c_int;
+        let mut statements = db.statements.lock().expect("C statement list");
+        statements.try_reserve(1)?;
+        let handle = Box::new(HandleStmt {
+            db: Arc::clone(&db),
+            id,
+            sql,
+            parameters,
+            readonly: AtomicBool::new(statement.readonly()),
+            strings: Mutex::default(),
+            trace_only: false,
+        });
+        let pointer = NonNull::from(Box::leak(handle));
+        statements.push(CallbackArg(pointer.as_ptr().cast()));
+        Ok(Self(pointer))
+    }
+
+    fn into_raw(self) -> *mut sqlite3_stmt {
+        ManuallyDrop::new(self).0.as_ptr().cast()
+    }
+}
+
+impl Deref for OwnedStmt {
+    type Target = HandleStmt;
+
+    fn deref(&self) -> &HandleStmt {
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Drop for OwnedStmt {
+    fn drop(&mut self) {
+        let mut statements = self.db.statements.lock().expect("C statement list");
+        let index = statements
+            .iter()
+            .position(|entry| entry.get() == self.0.as_ptr().cast())
+            .expect("registered C statement");
+        statements.remove(index);
+        drop(statements);
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -94,6 +148,7 @@ pub(super) fn with_traced_statement(
                 .ok()
         }),
         parameters: 0,
+        readonly: AtomicBool::new(false),
         strings: Mutex::default(),
         trace_only: true,
     };
@@ -186,14 +241,6 @@ impl StatementStrings {
 }
 
 impl HandleStmt {
-    pub(super) fn new(db: Arc<Handle>, id: StatementId, runtime: &ConnectionRuntime) -> DbResult<Self> {
-        let statement = runtime.statement(id)?;
-        let sql = statement.sql().map(terminated).transpose()?;
-        // Reprepare recompiles the same SQL, so the parameter count is invariant.
-        let parameters = statement.parameter_count() as c_int;
-        Ok(Self { db, id, sql, parameters, strings: Mutex::default(), trace_only: false })
-    }
-
     pub(super) fn with_trace<T>(&self, run: impl FnOnce(&mut ConnectionRuntime) -> T) -> T {
         let mut state = self.db.lock();
         struct Restore(*const TraceFrame);
@@ -236,6 +283,9 @@ impl HandleStmt {
             let _restore = Restore(TRACED.replace(&frame));
             run(&mut state.runtime)
         };
+        if let Ok(stmt) = state.runtime.statement(self.id) {
+            self.readonly.store(stmt.readonly(), Ordering::Relaxed);
+        }
         // ResultRow immediately yields to this caller. The live row, including
         // any replacement program, is now back in the statement slot.
         drop(state);
@@ -252,9 +302,7 @@ impl HandleStmt {
         let result = self.with_trace(|runtime| {
             let previous = import_temp_directory();
             let result = runtime.step_before_wal(self.id);
-            publish_temp_directory(previous.as_deref()).inspect_err(|error| {
-                sqlite3_set_errmsg(runtime.connection_mut(), error.code, Some(error.message_bytes()));
-            })?;
+            publish_temp_directory(previous.as_deref());
             result
         })?;
         if let Some(outcome) = result {
@@ -376,27 +424,19 @@ unsafe fn prepare_encoded(
             unsafe { tail.write(sql.cast::<u8>().add(offset).cast()) };
         }
     }
-    if let Err(error) = publish_temp_directory(previous.as_deref()) {
-        if let Ok(prepared) = &result {
-            if let Some(id) = prepared.statement {
-                let _ = state.runtime.finalize(id);
-            }
-        }
-        sqlite3_set_errmsg(state.runtime.connection_mut(), error.code, Some(error.message_bytes()));
-        return error.code.0;
-    }
+    publish_temp_directory(previous.as_deref());
     match result {
         Ok(prepared) => {
             if let Some(id) = prepared.statement {
-                let handle = match HandleStmt::new(unsafe { Handle::retain(db) }, id, &state.runtime) {
-                    Ok(handle) => Box::new(handle),
+                let handle = match OwnedStmt::new(unsafe { Handle::retain(db) }, id, &state.runtime) {
+                    Ok(handle) => handle,
                     Err(error) => {
                         let _ = state.runtime.finalize(id);
                         sqlite3_set_errmsg(state.runtime.connection_mut(), error.code, Some(error.message_bytes()));
                         return error.code.0;
                     }
                 };
-                unsafe { stmt.write(Box::into_raw(handle).cast()) };
+                unsafe { stmt.write(handle.into_raw()) };
             }
             SQLITE_OK
         }
@@ -480,6 +520,36 @@ pub unsafe extern "C" fn sqlite3_db_handle(stmt: *mut sqlite3_stmt) -> *mut sqli
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_next_stmt(
+    db: *mut sqlite3,
+    stmt: *mut sqlite3_stmt,
+) -> *mut sqlite3_stmt {
+    let Some(db) = (unsafe { Handle::get(db) }) else {
+        misuse("next_stmt requires a connection");
+        return ptr::null_mut();
+    };
+    let _admission = db.admit();
+    let statements = db.statements.lock().expect("C statement list");
+    let mut newest_first = statements.iter().rev();
+    if !stmt.is_null() && !newest_first.any(|entry| entry.get() == stmt.cast()) {
+        return ptr::null_mut();
+    }
+    newest_first.next().map_or(ptr::null_mut(), |entry| entry.get().cast())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_readonly(stmt: *mut sqlite3_stmt) -> c_int {
+    let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+        return 1;
+    };
+    if stmt.trace_only {
+        misuse("read-only metadata is unavailable for a nested trace handle");
+        return 0;
+    }
+    stmt.readonly.load(Ordering::Relaxed).into()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
     let Some(handle) = (unsafe { HandleStmt::get(stmt) }) else {
         return misuse("step requires a prepared statement");
@@ -513,8 +583,11 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
         return misuse("cannot finalize a nested trace handle");
     }
     // Finalization consumes this C handle, regardless of the statement result.
-    let stmt = unsafe { Box::from_raw(stmt.cast::<HandleStmt>()) };
+    let stmt = OwnedStmt(NonNull::new(stmt.cast::<HandleStmt>()).expect("non-null C statement"));
+    let db = Arc::clone(&stmt.db);
+    let _admission = db.admit();
     let result = stmt.with_trace(|runtime| runtime.finalize(stmt.id));
+    drop(stmt);
     code(result)
 }
 

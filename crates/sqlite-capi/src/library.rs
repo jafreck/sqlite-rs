@@ -6,7 +6,7 @@ use crate::sqlite3::{
 use core::malloc::{self, Allocation};
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
 use core::random::{self, EntropySource};
-use core::sqliteint::{DbError, DbResult, FuncDestructor, ResultCode};
+use core::sqliteint::{DbResult, FuncDestructor, ResultCode};
 use core::{status, util};
 use engine::main::{part_01 as main, part_02};
 use std::collections::HashMap;
@@ -56,30 +56,30 @@ pub(super) fn import_temp_directory() -> Option<PathBuf> {
     native
 }
 
-pub(super) fn publish_temp_directory(previous: Option<&Path>) -> DbResult<()> {
+pub(super) fn publish_temp_directory(previous: Option<&Path>) {
     let current = main::sqlite3_temp_directory();
     if current.as_deref() == previous {
-        return Ok(());
+        return;
     }
     let bytes = current.as_deref().map(|path| path.as_os_str().as_bytes());
-    {
-        let _lock = C_TEMP_OVERRIDE.lock().expect("C temporary directory setting");
-        if unsafe { c_bytes(sqlite3_temp_directory) } == bytes {
-            return Ok(());
-        }
-    }
-    let replacement = bytes.map_or(ptr::null_mut(), alloc_string);
     let old = {
         let mut overridden = C_TEMP_OVERRIDE.lock().expect("C temporary directory setting");
-        *overridden = !replacement.is_null();
-        unsafe { ptr::replace(&raw mut sqlite3_temp_directory, replacement) }
+        if unsafe { c_bytes(sqlite3_temp_directory) } == bytes {
+            return;
+        }
+        *overridden = false;
+        unsafe { ptr::replace(&raw mut sqlite3_temp_directory, ptr::null_mut()) }
     };
     unsafe { sqlite3_free(old.cast()) };
-    if bytes.is_some() && replacement.is_null() {
+
+    let replacement = bytes.map_or(ptr::null_mut(), alloc_string);
+    let mut overridden = C_TEMP_OVERRIDE.lock().expect("C temporary directory setting");
+    *overridden = !replacement.is_null();
+    unsafe { sqlite3_temp_directory = replacement };
+    if replacement.is_null() && bytes.is_some() {
+        // This is a global allocation, not part of the PRAGMA's result.
         main::set_sqlite3_temp_directory(None);
-        return Err(DbError::new(ResultCode::NOMEM, "out of memory publishing temporary directory"));
     }
-    Ok(())
 }
 
 pub(super) fn initialize_platform() -> DbResult<()> {
@@ -570,6 +570,8 @@ mod tests {
     use crate::exec::sqlite3_exec;
     use crate::sqlite3::SQLITE_OK;
     use crate::statement::{sqlite3_finalize, sqlite3_prepare_v2};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn temp_directory_pragma_publishes_and_clears_the_c_override() {
@@ -608,7 +610,8 @@ mod tests {
                 sql.push(byte);
             }
             sql.push(b'\'');
-            prepare(&CString::new(sql).unwrap());
+            let sql = CString::new(sql).unwrap();
+            prepare(&sql);
             let published = sqlite3_temp_directory;
             assert_eq!(c_bytes(published), Some(path));
             assert!(sqlite3_msize(published.cast()) > 0);
@@ -623,6 +626,36 @@ mod tests {
                 SQLITE_OK,
             );
             assert!(sqlite3_temp_directory.is_null());
+
+            for use_exec in [false, true] {
+                sqlite3_temp_directory = alloc_string(b".");
+                let old = sqlite3_temp_directory.addr();
+                let expected_size = path.len() + 1;
+                let failures = Arc::new(AtomicUsize::new(0));
+                let hits = Arc::clone(&failures);
+                let previous_fault = malloc::global_heap().set_allocation_fault(Some(Arc::new(move |size| {
+                    if size == expected_size
+                        && sqlite3_temp_directory.is_null()
+                        && !ALLOCATIONS.lock().unwrap().blocks.contains_key(&old)
+                    {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
+                    false
+                })));
+                if use_exec {
+                    assert_eq!(
+                        sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()),
+                        SQLITE_OK,
+                    );
+                } else {
+                    prepare(&sql);
+                }
+                malloc::global_heap().set_allocation_fault(previous_fault);
+                assert_eq!(failures.load(Ordering::Relaxed), 1);
+                assert!(sqlite3_temp_directory.is_null());
+                assert!(main::sqlite3_temp_directory().is_none());
+            }
             assert_eq!(sqlite3_close(db), SQLITE_OK);
             assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
             assert!(main::sqlite3_temp_directory().is_none());

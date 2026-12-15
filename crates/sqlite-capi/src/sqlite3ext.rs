@@ -429,6 +429,7 @@ implemented_slots! {
         open => sqlite3_open,
         open16 => sqlite3_open16,
         open_v2 => sqlite3_open_v2,
+        set_last_insert_rowid => sqlite3_set_last_insert_rowid,
         table_column_metadata => sqlite3_table_column_metadata,
         total_changes => sqlite3_total_changes,
         total_changes64 => sqlite3_total_changes64,
@@ -592,6 +593,7 @@ implemented_slots! {
         db_handle => sqlite3_db_handle,
         expanded_sql => sqlite3_expanded_sql,
         finalize => sqlite3_finalize,
+        next_stmt => sqlite3_next_stmt,
         prepare => sqlite3_prepare,
         prepare16 => sqlite3_prepare16,
         prepare16_v2 => sqlite3_prepare16_v2,
@@ -601,6 +603,7 @@ implemented_slots! {
         reset => sqlite3_reset,
         sql => sqlite3_sql,
         step => sqlite3_step,
+        stmt_readonly => sqlite3_stmt_readonly,
         stmt_status => sqlite3_stmt_status,
     }
     variadic {
@@ -750,6 +753,94 @@ mod tests {
             assert_eq!(check(keyword, len), 1);
             assert_eq!(check(c"selective".as_ptr(), 6), 1);
             assert_eq!(check(c"selective".as_ptr(), 9), 0);
+        }
+    }
+
+    #[test]
+    fn extension_table_enumerates_live_statements_and_updates_rowid() {
+        unsafe extern "C" fn trace(
+            _: c_uint,
+            db: *mut c_void,
+            stmt: *mut c_void,
+            _: *mut c_void,
+        ) -> c_int {
+            let api = &SQLITE3_APIS;
+            unsafe {
+                let reader = api.next_stmt.unwrap()(db.cast(), stmt.cast());
+                assert!(!reader.is_null());
+                assert_eq!(api.stmt_readonly.unwrap()(reader), 1);
+                assert_eq!(api.stmt_readonly.unwrap()(stmt.cast()), 0);
+            }
+            0
+        }
+
+        unsafe extern "C" fn inspect(
+            db: *mut c_void,
+            _: c_int,
+            _: *mut *mut c_char,
+            _: *mut *mut c_char,
+        ) -> c_int {
+            let api = &SQLITE3_APIS;
+            unsafe {
+                let stmt = api.next_stmt.unwrap()(db.cast(), ptr::null_mut());
+                assert!(!stmt.is_null());
+                assert_eq!(api.data_count.unwrap()(stmt), 1);
+                assert_eq!(api.column_int.unwrap()(stmt, 0), 41);
+            }
+            0
+        }
+
+        unsafe {
+            let api = &SQLITE3_APIS;
+            let mut db = ptr::null_mut();
+            assert_eq!(api.open.unwrap()(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let exec = api.exec.unwrap();
+            assert_eq!(
+                exec(db, c"CREATE TABLE t(x)".as_ptr(), None, ptr::null_mut(), ptr::null_mut()),
+                SQLITE_OK,
+            );
+            api.set_last_insert_rowid.unwrap()(db, 41);
+            assert_eq!(crate::sqlite3::sqlite3_last_insert_rowid(db), 41);
+            assert_eq!(
+                exec(
+                    db,
+                    c"SELECT last_insert_rowid()".as_ptr(),
+                    Some(inspect),
+                    db.cast(),
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK,
+            );
+            let prepare = |sql: &std::ffi::CStr| {
+                let mut stmt = ptr::null_mut();
+                assert_eq!(
+                    api.prepare_v2.unwrap()(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+                    SQLITE_OK,
+                );
+                stmt
+            };
+            let reader = prepare(c"SELECT * FROM t");
+            let writer = prepare(c"INSERT INTO t VALUES (1)");
+            let next = api.next_stmt.unwrap();
+            let readonly = api.stmt_readonly.unwrap();
+            assert_eq!(next(db, ptr::null_mut()), writer);
+            assert_eq!(next(db, writer), reader);
+            assert!(next(db, reader).is_null());
+            assert_eq!(readonly(reader), 1);
+            assert_eq!(readonly(writer), 0);
+            assert_eq!(readonly(ptr::null_mut()), 1);
+            assert_eq!(
+                api.trace_v2.unwrap()(
+                    db, crate::sqlite3::SQLITE_TRACE_STMT as c_uint, Some(trace), db.cast(),
+                ),
+                SQLITE_OK,
+            );
+            assert_eq!(api.step.unwrap()(writer), SQLITE_DONE);
+            assert_eq!(api.finalize.unwrap()(writer), SQLITE_OK);
+            assert_eq!(crate::sqlite3::sqlite3_next_stmt(db, ptr::null_mut()), reader);
+            assert_eq!(api.finalize.unwrap()(reader), SQLITE_OK);
+            assert!(next(db, ptr::null_mut()).is_null());
+            assert_eq!(api.close.unwrap()(db), SQLITE_OK);
         }
     }
 

@@ -4,7 +4,7 @@ use crate::library::{
     sqlite3_malloc64, terminated,
 };
 use crate::sqlite3::{sqlite3, sqlite3_callback};
-use crate::statement::HandleStmt;
+use crate::statement::OwnedStmt;
 use core::sqliteint::{DbError, DbResult, ResultCode, StatementId, StepOutcome};
 use engine::legacy::{sqlite3_exec_fallible, ExecHost, ExecValues};
 use engine::main::part_01::sqlite3_set_errmsg;
@@ -16,7 +16,7 @@ use std::sync::Arc;
 struct Exec<'a> {
     db: &'a Arc<Handle>,
     column: Vec<u8>,
-    statement: Option<Box<HandleStmt>>,
+    statement: Option<OwnedStmt>,
 }
 
 impl Exec<'_> {
@@ -56,16 +56,11 @@ impl ExecHost for Exec<'_> {
         let mut state = self.db.lock();
         let previous = import_temp_directory();
         let prepared = state.runtime.prepare_exec(sql);
-        if let Err(error) = publish_temp_directory(previous.as_deref()) {
-            if let Ok((Some(id), _)) = prepared {
-                let _ = state.runtime.finish_exec(id);
-            }
-            return Err(error);
-        }
+        publish_temp_directory(previous.as_deref());
         let (id, tail) = prepared?;
         if let Some(id) = id {
-            match HandleStmt::new(Arc::clone(self.db), id, &state.runtime) {
-                Ok(handle) => self.statement = Some(Box::new(handle)),
+            match OwnedStmt::new(Arc::clone(self.db), id, &state.runtime) {
+                Ok(handle) => self.statement = Some(handle),
                 Err(error) => {
                     let _ = state.runtime.finish_exec(id);
                     return Err(error);

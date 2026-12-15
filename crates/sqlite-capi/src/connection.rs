@@ -41,6 +41,7 @@ pub(super) struct Handle {
     runtime: Mutex<Option<ConnectionRuntime>>,
     opening: AtomicBool,
     pub(super) hooks: Mutex<crate::hooks::HookArgs>,
+    pub(super) statements: Mutex<Vec<CallbackArg>>,
     fts5: OnceLock<fts5::Api>,
     filenames: Mutex<filename::Cache>,
     error_message: Mutex<Vec<u8>>,
@@ -123,6 +124,7 @@ impl Handle {
             runtime: Mutex::new(None),
             opening: AtomicBool::new(opening),
             hooks: Mutex::default(),
+            statements: Mutex::default(),
             fts5: OnceLock::new(),
             filenames: Mutex::default(),
             error_message: Mutex::default(),
@@ -454,6 +456,15 @@ pub unsafe extern "C" fn sqlite3_changes(db: *mut sqlite3) -> c_int {
 counter_api!(sqlite3_total_changes, c_int);
 counter_api!(sqlite3_total_changes64, i64);
 counter_api!(sqlite3_last_insert_rowid, i64);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_set_last_insert_rowid(db: *mut sqlite3, rowid: i64) {
+    let Some(db) = (unsafe { Handle::get(db) }) else {
+        misuse("set_last_insert_rowid requires a connection");
+        return;
+    };
+    main::sqlite3_set_last_insert_rowid(db.lock().runtime.connection_mut(), rowid);
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
