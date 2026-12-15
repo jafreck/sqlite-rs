@@ -29,6 +29,7 @@ const ACCEPT: Action = 1280;
 const FIRST_REDUCE: Action = 1282;
 const WILDCARD: Symbol = Symbol(TokenKind::Any.code() as u16);
 const TERMINALS: usize = 187;
+const RULES_WITH_ACTION: u16 = 348;
 
 /// A Lemon terminal or nonterminal. Symbol 0 is end of input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,7 +82,7 @@ impl Rule {
     }
 
     pub const fn has_source_action(self) -> bool {
-        self.0 < 348
+        self.0 < RULES_WITH_ACTION
     }
 }
 
@@ -1058,6 +1059,7 @@ pub fn parser_add_expr_id_list_term<'sql>(
 }
 
 // Lemon tables transcribed from generated/parse.c. RHS lengths are unsigned.
+// See tests/grammar-provenance.md for offline verification.
 
 const ACTION: [Action; 2379] = [
     134, 131, 238, 290, 290, 1353, 593, 1332, 478, 1606, 593, 1315, 593, 7, 593, 1353, 590, 593,
@@ -1577,6 +1579,31 @@ mod tests {
         assert!(!recorder
             .reductions
             .contains(&Rule::FINISH_STATEMENT.number()));
+    }
+
+    #[test]
+    fn dispatches_lemon_rule_numbers_for_a_transaction() {
+        use TokenKind::*;
+        let mut parser = Parser::default();
+        let mut recorder = Recorder::default();
+        for (kind, bytes) in [
+            (Begin, &b"BEGIN"[..]),
+            (Immediate, b"IMMEDIATE"),
+            (Transaction, b"TRANSACTION"),
+            (Semi, b";"),
+        ] {
+            assert_eq!(
+                parser.step(input(kind, bytes), &mut recorder).unwrap(),
+                ParseStep::Shifted
+            );
+        }
+        assert_eq!(recorder.reductions, [6, 355, 3, 2]);
+        assert_eq!(
+            parser.step(EOF, &mut recorder).unwrap(),
+            ParseStep::Accepted
+        );
+        // Lemon folds `cmdlist ::= ecmd` away between ecmd and input.
+        assert_eq!(&recorder.reductions[4..], [352, 348]);
     }
 
     #[test]
