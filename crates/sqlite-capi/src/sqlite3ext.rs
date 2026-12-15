@@ -522,6 +522,7 @@ implemented_slots! {
         collation_needed => sqlite3_collation_needed,
         commit_hook => sqlite3_commit_hook,
         create_collation => sqlite3_create_collation,
+        create_collation_v2 => sqlite3_create_collation_v2,
         profile => sqlite3_profile,
         progress_handler => sqlite3_progress_handler,
         rollback_hook => sqlite3_rollback_hook,

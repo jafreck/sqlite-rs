@@ -93,8 +93,28 @@ struct CallbackScope {
     previous: *const Self,
 }
 
+#[derive(Clone, Copy)]
+struct FileControlErrors {
+    owner: *const Handle,
+    sqlite3_errcode: c_int,
+    sqlite3_extended_errcode: c_int,
+    sqlite3_error_offset: c_int,
+    sqlite3_system_errno: c_int,
+    message: *const c_char,
+    previous: *const Self,
+}
+
 thread_local! {
     static CALLBACK_SCOPE: Cell<*const CallbackScope> = const { Cell::new(ptr::null()) };
+    static FILE_CONTROL_ERRORS: Cell<*const FileControlErrors> = const { Cell::new(ptr::null()) };
+}
+
+struct RestoreFileControlErrors(*const FileControlErrors);
+
+impl Drop for RestoreFileControlErrors {
+    fn drop(&mut self) {
+        FILE_CONTROL_ERRORS.set(self.0);
+    }
 }
 
 /// Loan the live runtime to synchronous C API calls without releasing the
@@ -185,6 +205,58 @@ impl Handle {
             Arc::increment_strong_count(ptr);
             Arc::from_raw(ptr)
         }
+    }
+
+    fn cached_errmsg(&self, connection: &main::Connection) -> DbResult<*const c_char> {
+        let rc = main::sqlite3_extended_errcode(Some(connection));
+        let message = main::sqlite3_errmsg(Some(connection));
+        if message == main::sqlite3_errstr(rc).as_bytes() {
+            return Ok(sqlite3_errstr(rc.0));
+        }
+        let mut buffer = self.error_message.lock().expect("C error message");
+        if buffer.strip_suffix(&[0]) != Some(message) {
+            let additional = (message.len() + 1).saturating_sub(buffer.len());
+            buffer.try_reserve_exact(additional)?;
+            buffer.clear();
+            buffer.extend_from_slice(message);
+            buffer.push(0);
+        }
+        Ok(buffer.as_ptr().cast())
+    }
+
+    fn file_control_errors(&self) -> Option<FileControlErrors> {
+        let mut current = FILE_CONTROL_ERRORS.get();
+        while let Some(scope) = unsafe { current.as_ref() } {
+            if ptr::eq(scope.owner, self) {
+                return Some(*scope);
+            }
+            current = scope.previous;
+        }
+        None
+    }
+
+    fn file_control(
+        &self,
+        connection: &mut main::Connection,
+        schema: Option<&[u8]>,
+        request: FileControlRequest<'_>,
+    ) -> DbResult<()> {
+        if !matches!(request, FileControlRequest::Vfs(_)) {
+            return part_02::sqlite3_file_control(connection, schema, request);
+        }
+        // The pager lends its file mutably to xFileControl. Publish error
+        // reads without lending the C callback the active runtime or file.
+        let errors = FileControlErrors {
+            owner: self,
+            sqlite3_errcode: main::sqlite3_errcode(Some(connection)).0,
+            sqlite3_extended_errcode: main::sqlite3_extended_errcode(Some(connection)).0,
+            sqlite3_error_offset: main::sqlite3_error_offset(Some(connection)),
+            sqlite3_system_errno: main::sqlite3_system_errno(Some(connection)),
+            message: self.cached_errmsg(connection)?,
+            previous: FILE_CONTROL_ERRORS.get(),
+        };
+        let _restore = RestoreFileControlErrors(FILE_CONTROL_ERRORS.replace(&errors));
+        part_02::sqlite3_file_control(connection, schema, request)
     }
 
     fn lock_proxy_path(&self, path: Option<&Path>) -> DbResult<*const c_char> {
@@ -326,7 +398,10 @@ macro_rules! error_api {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name(db: *mut sqlite3) -> c_int {
             match unsafe { Handle::get(db) } {
-                Some(handle) => main::$name(Some(handle.lock().runtime.connection()))$($field)*,
+                Some(handle) => match handle.file_control_errors() {
+                    Some(errors) => errors.$name,
+                    None => main::$name(Some(handle.lock().runtime.connection()))$($field)*,
+                },
                 None => main::$name(None)$($field)*,
             }
         }
@@ -336,6 +411,7 @@ macro_rules! error_api {
 error_api!(sqlite3_errcode.0);
 error_api!(sqlite3_extended_errcode.0);
 error_api!(sqlite3_error_offset);
+error_api!(sqlite3_system_errno);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, schema: *const c_char) -> c_int {
@@ -438,25 +514,17 @@ pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
     let Some(handle) = (unsafe { Handle::get(db) }) else {
         return sqlite3_errstr(ResultCode::NOMEM.0);
     };
+    if let Some(errors) = handle.file_control_errors() {
+        return errors.message;
+    }
     let mut state = handle.lock();
-    let runtime = &mut state.runtime;
-    let mut error_message = handle.error_message.lock().expect("C error message");
-    let connection = runtime.connection();
-    let rc = main::sqlite3_extended_errcode(Some(connection));
-    let message = main::sqlite3_errmsg(Some(connection));
-    if message == main::sqlite3_errstr(rc).as_bytes() {
-        return sqlite3_errstr(rc.0);
-    }
-    if error_message.strip_suffix(&[0]) != Some(message) {
-        error_message.clear();
-        if error_message.try_reserve_exact(message.len() + 1).is_err() {
-            main::sqlite3_set_errmsg(runtime.connection_mut(), ResultCode::NOMEM, None);
-            return sqlite3_errstr(ResultCode::NOMEM.0);
+    match handle.cached_errmsg(state.runtime.connection()) {
+        Ok(message) => message,
+        Err(error) => {
+            main::sqlite3_set_errmsg(state.runtime.connection_mut(), error.code, None);
+            sqlite3_errstr(error.code.0)
         }
-        error_message.extend_from_slice(message);
-        error_message.push(0);
     }
-    error_message.as_ptr().cast()
 }
 
 macro_rules! counter_api {
@@ -572,13 +640,6 @@ pub unsafe extern "C" fn sqlite3_db_release_memory(db: *mut sqlite3) -> c_int {
         return misuse("db_release_memory requires a connection");
     };
     code(main::sqlite3_db_release_memory(handle.lock().runtime.connection()))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_system_errno(db: *mut sqlite3) -> c_int {
-    unsafe { Handle::get(db) }.map_or(0, |handle| {
-        main::sqlite3_system_errno(Some(handle.lock().runtime.connection()))
-    })
 }
 
 #[unsafe(no_mangle)]
@@ -718,7 +779,7 @@ pub unsafe extern "C" fn sqlite3_file_control(
                 argument,
                 result: None,
             };
-            let result = part_02::sqlite3_file_control(
+            let result = db.file_control(
                 connection,
                 schema,
                 FileControlRequest::Vfs(FileControl::Custom {
@@ -745,7 +806,7 @@ pub unsafe extern "C" fn sqlite3_file_control(
             argument: &mut raw_arg,
         }),
     };
-    let result = part_02::sqlite3_file_control(connection, schema, request);
+    let result = db.file_control(connection, schema, request);
     if result.is_ok() {
         unsafe {
             match op {

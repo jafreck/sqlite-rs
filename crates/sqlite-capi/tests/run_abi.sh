@@ -19,7 +19,16 @@ case $(uname -s) in
     Linux) extension="$scratch/libabiprobe.so"; set -- -ldl ;;
     *) extension="$scratch/libabiprobe.so"; set -- ;;
 esac
-trap 'rm -f -- "$consumer" "$extension" "$scratch/libabiprobe-db"; rmdir -- "$scratch"' EXIT
+cleanup() {
+    rm -f -- "$consumer" "$extension" "$scratch/libabiprobe-db"
+    for slot in "$scratch"/.sqlite-rs-*; do
+        [ -d "$slot" ] || continue
+        rm -f -- "$slot/gate"
+        rmdir -- "$slot"
+    done
+    rmdir -- "$scratch"
+}
+trap cleanup EXIT
 "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -shared -fPIC -I"$header_root" -I"$header_root/generated" \
     "$tests_dir/extension_abi.c" -o "$extension"
 # A relocated Cargo cache can carry a dylib install name from another worktree.

@@ -15,7 +15,7 @@ use engine::main::{
 };
 use engine::PragmaFileControl;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::ffi::{c_char, c_int, c_void, OsStr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -185,6 +185,9 @@ pub unsafe extern "C" fn sqlite3_vfs_register(vfs: *mut sqlite3_vfs, default: c_
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_vfs_unregister(vfs: *mut sqlite3_vfs) -> c_int {
+    if let Err(error) = initialize_platform().and_then(|()| part_01::sqlite3_initialize()) {
+        return code(Err(error));
+    }
     let records = RECORDS.lock().expect("C VFS records");
     let record = records
         .native
@@ -208,6 +211,33 @@ struct ForeignVfs {
     max_pathname: usize,
 }
 
+thread_local! {
+    static FORWARD_OPEN: Cell<*const ForwardOpen> = const { Cell::new(ptr::null()) };
+}
+
+struct ForwardOpen {
+    output: *mut sqlite3_file,
+    native: Cell<bool>,
+    previous: *const Self,
+}
+
+impl Drop for ForwardOpen {
+    fn drop(&mut self) {
+        FORWARD_OPEN.set(self.previous);
+    }
+}
+
+fn mark_native_open(output: *mut sqlite3_file, open: bool) {
+    let mut current = FORWARD_OPEN.get();
+    while let Some(scope) = unsafe { current.as_ref() } {
+        if scope.output == output {
+            scope.native.set(open);
+            return;
+        }
+        current = scope.previous;
+    }
+}
+
 impl ForeignVfs {
     fn pointer(&self) -> *mut sqlite3_vfs {
         self.address.get().cast()
@@ -223,10 +253,11 @@ impl ForeignVfs {
             .map_err(|_| error(ResultCode::NOMEM.0))?;
         let pointer = NonNull::new(unsafe { alloc_zeroed(layout) }.cast::<sqlite3_file>())
             .ok_or_else(|| error(ResultCode::NOMEM.0))?;
-        let file = ForeignFile {
+        let mut file = ForeignFile {
             address: CallbackArg(pointer.as_ptr().cast()),
             layout,
             name,
+            native_origin: false,
             region: None,
             busy: None,
             fetched: None,
@@ -243,15 +274,24 @@ impl ForeignVfs {
                 }
             });
         let mut out = flags.bits() as c_int;
-        result(unsafe {
-            open(
-                self.pointer(),
-                name,
-                pointer.as_ptr(),
-                flags.bits() as c_int,
-                &mut out,
-            )
-        })?;
+        {
+            let scope = ForwardOpen {
+                output: pointer.as_ptr(),
+                native: Cell::new(false),
+                previous: FORWARD_OPEN.get(),
+            };
+            FORWARD_OPEN.set(&scope);
+            result(unsafe {
+                open(
+                    self.pointer(),
+                    name,
+                    pointer.as_ptr(),
+                    flags.bits() as c_int,
+                    &mut out,
+                )
+            })?;
+            file.native_origin = scope.native.get();
+        }
         if file.methods().is_null() {
             return Err(DbError::new(
                 ResultCode::IOERR,
@@ -482,6 +522,7 @@ struct ForeignFile {
     address: CallbackArg,
     layout: Layout,
     name: Option<(CreatedFilename, PagerFileKind)>,
+    native_origin: bool,
     region: Option<ForeignRegion>,
     busy: Option<Box<VfsBusyHandler>>,
     fetched: Option<(i64, CallbackArg)>,
@@ -515,8 +556,17 @@ impl ForeignFile {
     fn native(&self) -> bool {
         ptr::eq(self.methods(), &NATIVE_IO)
     }
+    fn native_shm(&self) -> bool {
+        // A forwarding xOpen may copy the native method table and override
+        // ordinary I/O. Use the typed SHM port only for the native allocation
+        // with no foreign SHM table; ordinary I/O still uses the copied table.
+        self.native()
+            || (self.native_origin
+                && unsafe { (*self.methods()).iVersion == NATIVE_IO.iVersion })
+    }
     fn native_file(&mut self) -> &mut dyn VfsFile {
-        // Only our xOpen installs NATIVE_IO and initializes NativeFile.
+        // The original method table or the forwarding-open scope identifies
+        // the record initialized by native xOpen.
         unsafe { &mut **(*self.pointer().cast::<NativeFile>()).file }
     }
 
@@ -699,19 +749,31 @@ impl VfsFile for ForeignFile {
         }
         let methods = self.methods();
         let version = unsafe { (*methods).iVersion }.clamp(1, 3) as u8;
-        let shared_memory = version >= 2
-            && unsafe {
-                (*methods).xShmMap.is_some()
-                    && (*methods).xShmLock.is_some()
-                    && (*methods).xShmUnmap.is_some()
-            };
+        let shared_memory = if self.native_shm() {
+            unsafe {
+                (**(*self.pointer().cast::<NativeFile>()).file)
+                    .io_methods()
+                    .shared_memory
+            }
+        } else {
+            version >= 2
+                && unsafe {
+                    (*methods).xShmMap.is_some()
+                        && (*methods).xShmLock.is_some()
+                        && (*methods).xShmUnmap.is_some()
+                }
+        };
         IoMethods {
-            version,
+            version: if shared_memory {
+                version.max(2)
+            } else {
+                version
+            },
             shared_memory,
         }
     }
     fn shm_map(&mut self, page: u32, len: usize, extend: bool) -> DbResult<ShmMapping<'_>> {
-        if self.native() {
+        if self.native_shm() {
             return self.native_file().shm_map(page, len, extend);
         }
         if !self.io_methods().shared_memory {
@@ -753,7 +815,7 @@ impl VfsFile for ForeignFile {
         })
     }
     fn shm_lock(&mut self, slot: usize, count: usize, lock: ShmLock) -> DbResult<()> {
-        if self.native() {
+        if self.native_shm() {
             return self.native_file().shm_lock(slot, count, lock);
         }
         if !self.io_methods().shared_memory {
@@ -769,7 +831,7 @@ impl VfsFile for ForeignFile {
         result(unsafe { call(self.pointer(), amount(slot)?, amount(count)?, flags) })
     }
     fn shm_barrier(&self) {
-        if self.native() {
+        if self.native_shm() {
             unsafe { (**(*self.pointer().cast::<NativeFile>()).file).shm_barrier() };
         } else if self.io_methods().shared_memory {
             if let Some(call) = unsafe { (*self.methods()).xShmBarrier } {
@@ -780,7 +842,7 @@ impl VfsFile for ForeignFile {
         }
     }
     fn shm_unmap(&mut self, delete: bool) -> DbResult<()> {
-        if self.native() {
+        if self.native_shm() {
             return self.native_file().shm_unmap(delete);
         }
         self.region = None;
@@ -976,6 +1038,7 @@ unsafe extern "C" fn native_open(
                 out_flags.write(flags.bits() as c_int);
             }
         }
+        mark_native_open(output, true);
         Ok(())
     })())
 }
@@ -1089,6 +1152,7 @@ unsafe extern "C" fn native_last_error(
 }
 
 unsafe extern "C" fn native_close(file: *mut sqlite3_file) -> c_int {
+    mark_native_open(file, false);
     let file = unsafe { &mut *file.cast::<NativeFile>() };
     file.base.pMethods = ptr::null();
     code(unsafe { std::mem::ManuallyDrop::take(&mut file.file) }.close())
@@ -1248,9 +1312,8 @@ unsafe extern "C" fn native_device(file: *mut sqlite3_file) -> c_int {
     unsafe { native_file(file) }.device_characteristics() as c_int
 }
 
-// Native shared memory is a scoped file-backed view, not a raw mapped address.
-// A forwarding C VFS can return this table unchanged; the native adapter then
-// recognizes it and uses the actual file's typed shared-memory methods.
+// Native shared memory is file-backed, not a raw mapped address. The adapter
+// uses the typed SHM port when this table is forwarded, including by copy.
 static NATIVE_IO: sqlite3_io_methods = sqlite3_io_methods {
     iVersion: 1,
     xClose: Some(native_close),

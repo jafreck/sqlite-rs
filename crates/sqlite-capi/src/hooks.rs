@@ -584,10 +584,25 @@ pub unsafe extern "C" fn sqlite3_create_collation(
     arg: *mut c_void,
     compare: Compare,
 ) -> c_int {
+    unsafe { sqlite3_create_collation_v2(db, name, encoding, arg, compare, None) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_create_collation_v2(
+    db: *mut sqlite3,
+    name: *const c_char,
+    encoding: c_int,
+    arg: *mut c_void,
+    compare: Compare,
+    destroy: Option<DestructorCallback>,
+) -> c_int {
     let (Some(handle), Some(name)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(name) }) else {
         return misuse("create_collation requires a connection and name");
     };
     let arg = CallbackArg(arg);
+    let destroy = destroy.map(|call| {
+        Box::new(move || unsafe { call(arg.get()) }) as Box<dyn FnOnce() + Send + Sync>
+    });
     let compare = compare.map(|compare| {
         Box::new(move |a: &[u8], b: &[u8]| unsafe {
             compare(
@@ -604,14 +619,21 @@ pub unsafe extern "C" fn sqlite3_create_collation(
         // The callback runs synchronously while the engine lends this port.
         // No connection-state mutex may be reacquired through this path.
         return code(
-            main::collation_sequence(name, encoding as u8, compare, None).and_then(|sequence| {
+            main::collation_sequence(name, encoding as u8, compare, destroy).and_then(|sequence| {
                 let _scope = CollationScope(COLLATION_SCOPE.replace(None));
                 let registration = unsafe { &mut *port.cast::<&mut dyn CollationRegistration>() };
                 registration.register(sequence)
             }),
         );
     }
-    main::sqlite3_create_collation(handle.lock().runtime.connection_mut(), name, encoding, compare).0
+    main::sqlite3_create_collation_v2(
+        handle.lock().runtime.connection_mut(),
+        name,
+        encoding,
+        compare,
+        destroy,
+    )
+    .0
 }
 
 type CollationScopeState = Option<(*mut sqlite3, *mut c_void)>;

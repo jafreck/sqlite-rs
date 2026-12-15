@@ -463,6 +463,10 @@ static int equal_collation(void *arg, int na, const void *a, int nb, const void 
     return 0;
 }
 
+static void count_collation_release(void *arg) {
+    ++*(int *)arg;
+}
+
 static void supply_collation(void *arg, sqlite3 *db, int encoding, const char *name) {
     ++*(int *)arg;
     assert(encoding == SQLITE_UTF8 && strcmp(name, "equal_text") == 0);
@@ -504,7 +508,16 @@ static int wal_callback(void *arg, sqlite3 *db, const char *schema, int frames) 
 static void check_connection_hooks(void) {
     struct TraceCheck trace = {0};
     int collation_calls = 0;
+    int releases[3] = {0};
     assert(sqlite3_open(":memory:", &trace.db) == SQLITE_OK);
+    assert(sqlite3_create_collation_v2(trace.db, "owned", SQLITE_UTF8, &releases[0],
+                                       equal_collation, count_collation_release) == SQLITE_OK);
+    assert(sqlite3_create_collation_v2(trace.db, "owned", 0, &releases[1],
+                                       equal_collation, count_collation_release) == SQLITE_MISUSE);
+    assert(releases[0] == 0 && releases[1] == 0);
+    assert(sqlite3_create_collation_v2(trace.db, "owned", SQLITE_UTF8, &releases[2],
+                                       equal_collation, count_collation_release) == SQLITE_OK);
+    assert(releases[0] == 1 && releases[2] == 0);
     assert(sqlite3_collation_needed(trace.db, &collation_calls, supply_collation) == SQLITE_OK);
     sqlite3_wal_hook(trace.db, wal_callback, trace.db);
     assert(sqlite3_wal_hook(trace.db, NULL, NULL) == trace.db);
@@ -518,6 +531,7 @@ static void check_connection_hooks(void) {
     assert(sqlite3_exec(trace.db, "SELECT 2;", NULL, NULL, NULL) == SQLITE_OK);
     assert(sqlite3_close(trace.db) == SQLITE_OK);
     assert(trace.seen == mask && collation_calls == 1);
+    assert(releases[0] == 1 && releases[1] == 0 && releases[2] == 1);
 }
 
 static int deny_page_count(void *arg, int action, const char *name, const char *value,
@@ -728,9 +742,19 @@ static int vfs_main_opens;
 static const sqlite3_io_methods *base_file_methods;
 static sqlite3_io_methods forwarding_file_methods;
 
+struct FileControlCheck {
+    sqlite3 *db;
+    const char *errmsg;
+    int errcode;
+    int result;
+};
+
 static int forwarding_control(sqlite3_file *file, int op, void *arg) {
     if (op == 9999) {
-        *(int *)arg = 0x514;
+        struct FileControlCheck *check = arg;
+        assert(sqlite3_errcode(check->db) == check->errcode);
+        assert(strcmp(sqlite3_errmsg(check->db), check->errmsg) == 0);
+        check->result = 0x514;
         return SQLITE_OK;
     }
     return base_file_methods->xFileControl(file, op, arg);
@@ -767,14 +791,20 @@ static void check_vfs_registry(const char *prefix) {
     char *uri = sqlite3_mprintf("file:%s?probe=kept", filename);
     assert(filename != NULL && uri != NULL);
     sqlite3 *db = NULL;
-    assert(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
-                           forwarding.zName) == SQLITE_OK);
+    assert(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI |
+                           SQLITE_OPEN_FULLMUTEX, forwarding.zName) == SQLITE_OK);
     assert(vfs_main_opens == 1);
     sqlite3_vfs *active = NULL;
     assert(sqlite3_file_control(db, NULL, SQLITE_FCNTL_VFS_POINTER, &active) == SQLITE_OK);
     assert(active == &forwarding);
-    int custom = 0;
-    assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom == 0x514);
+    assert(sqlite3_exec(db, "SELECT * FROM missing_vfs_table", NULL, NULL, NULL) == SQLITE_ERROR);
+    struct FileControlCheck custom = {db, "no such table: missing_vfs_table", SQLITE_ERROR, 0};
+    assert(sqlite3_file_control(db, NULL, 9999, &custom) == SQLITE_OK && custom.result == 0x514);
+    sqlite3_stmt *mode = NULL;
+    assert(sqlite3_prepare_v2(db, "PRAGMA journal_mode=WAL", -1, &mode, NULL) == SQLITE_OK);
+    assert(sqlite3_step(mode) == SQLITE_ROW);
+    assert(strcmp((const char *)sqlite3_column_text(mode, 0), "wal") == 0);
+    assert(sqlite3_finalize(mode) == SQLITE_OK);
     assert(sqlite3_exec(db, "CREATE TABLE v(x); INSERT INTO v VALUES (42)", NULL, NULL, NULL) == SQLITE_OK);
     assert(read_int(db, "SELECT x FROM v") == 42);
     assert(sqlite3_close(db) == SQLITE_OK);
@@ -832,6 +862,7 @@ static void check_extensions(const char *path) {
     sqlite3_free(error);
     assert(sqlite3_load_extension(db, path, NULL, &error) == SQLITE_OK);
     assert(error == NULL && read_int(db, "SELECT abi_add_one(41)") == 42);
+    assert(read_int(db, "SELECT 'left' COLLATE abi_equal_text = 'right'") == 1);
     const char *main_name = sqlite3_db_name(db, 0);
     assert(main_name != NULL && strcmp(main_name, "main") == 0);
     assert(sqlite3_db_name(db, -1) == NULL && sqlite3_db_name(db, 2) == NULL);
@@ -997,6 +1028,10 @@ int main(int argc, char **argv) {
     check_preupdate();
     check_rtree_queries();
     assert(sqlite3_temp_directory == NULL && sqlite3_data_directory == NULL);
+    assert(sqlite3_shutdown() == SQLITE_OK);
+    sqlite3_vfs unregistered = {0};
+    assert(sqlite3_vfs_unregister(&unregistered) == SQLITE_OK);
+    assert(sqlite3_config(SQLITE_CONFIG_SERIALIZED) == SQLITE_MISUSE);
     assert(sqlite3_shutdown() == SQLITE_OK);
     return 0;
 }

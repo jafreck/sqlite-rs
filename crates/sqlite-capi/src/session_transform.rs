@@ -1,15 +1,16 @@
 //! Connection-independent session changeset operations.
 
-use crate::library::{code, misuse, sqlite3_malloc64, terminated};
+use crate::library::{alloc_string, c_bytes, code, misuse, sqlite3_malloc64, terminated};
 use crate::sqlite3::{
     sqlite3_changegroup, sqlite3_changeset_iter, sqlite3_rebaser, sqlite3_value, ChangesetInput,
-    ChangesetOutput, SQLITE_DELETE, SQLITE_DONE, SQLITE_INSERT, SQLITE_OK, SQLITE_ROW,
+    ChangesetOutput, SQLITE_DELETE, SQLITE_DONE, SQLITE_ERROR, SQLITE_INSERT, SQLITE_OK, SQLITE_ROW,
     SQLITE_SESSION_CONFIG_STRMSIZE, SQLITE_UPDATE,
 };
 use core::sqliteint::{ChangeOp, DbError, DbResult, ResultCode};
 use core::vdbemem::Mem;
 use session::sqlite3session::part_01::{self as iter, ChangesetIterator};
 use session::sqlite3session::part_02::{self as native, Changegroup, Rebaser};
+use session::sqlite3session::part_03 as builder;
 use session::sqlite3session::{ChangesetStartFlags, ChangesetStep};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uchar, c_void};
@@ -405,6 +406,124 @@ pub unsafe extern "C" fn sqlite3changegroup_config(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changegroup_change_begin(
+    group: *mut sqlite3_changegroup,
+    op: c_int,
+    table: *const c_char,
+    indirect: c_int,
+    out: *mut *mut c_char,
+) -> c_int {
+    let op = match op {
+        SQLITE_INSERT => ChangeOp::Insert,
+        SQLITE_UPDATE => ChangeOp::Update,
+        SQLITE_DELETE => ChangeOp::Delete,
+        _ => return SQLITE_ERROR,
+    };
+    let Some(table) = (unsafe { c_bytes(table) }) else {
+        return misuse("changegroup change requires a table name");
+    };
+    code((|| {
+        let group = unsafe { changegroup(group) }?;
+        if out.is_null() {
+            return native::sqlite3changegroup_change_begin(group, op, table, indirect);
+        }
+        // A nonempty diagnostic or None means lookup failed; an unchanged
+        // empty vector means SQLite leaves the caller's pointer alone.
+        let mut diagnostic = Some(Vec::new());
+        let result = native::sqlite3changegroup_change_begin_with_diagnostic(
+            group,
+            op,
+            table,
+            indirect,
+            Some(&mut diagnostic),
+        );
+        match diagnostic {
+            Some(message) if message.is_empty() => {}
+            Some(message) => unsafe { out.write(alloc_string(&message)) },
+            None => unsafe { out.write(ptr::null_mut()) },
+        }
+        result
+    })())
+}
+
+macro_rules! changegroup_field {
+    ($name:ident $(, $value:ident: $ty:ty)?) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(
+            group: *mut sqlite3_changegroup,
+            new: c_int,
+            column: c_int,
+            $($value: $ty,)?
+        ) -> c_int {
+            code(unsafe { changegroup(group) }
+                .and_then(|group| native::$name(group, new != 0, column $(, $value)?)))
+        }
+    };
+}
+
+changegroup_field!(sqlite3changegroup_change_int64, value: i64);
+changegroup_field!(sqlite3changegroup_change_double, value: f64);
+changegroup_field!(sqlite3changegroup_change_null);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changegroup_change_text(
+    group: *mut sqlite3_changegroup,
+    new: c_int,
+    column: c_int,
+    text: *const c_char,
+    size: c_int,
+) -> c_int {
+    code((|| unsafe {
+        let text = if size < 0 {
+            c_bytes(text).ok_or_else(|| invalid("missing changegroup text"))?
+        } else {
+            input_bytes(size, text.cast())?
+        };
+        native::sqlite3changegroup_change_text(changegroup(group)?, new != 0, column, text)
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changegroup_change_blob(
+    group: *mut sqlite3_changegroup,
+    new: c_int,
+    column: c_int,
+    data: *const c_void,
+    size: c_int,
+) -> c_int {
+    if size < 0 {
+        return ResultCode::RANGE.0;
+    }
+    code((|| unsafe {
+        builder::sqlite3changegroup_change_blob(
+            changegroup(group)?,
+            new != 0,
+            column,
+            input_bytes(size, data)?,
+        )
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changegroup_change_finish(
+    group: *mut sqlite3_changegroup,
+    discard: c_int,
+    out: *mut *mut c_char,
+) -> c_int {
+    let result = unsafe { changegroup(group) }
+        .and_then(|group| builder::sqlite3changegroup_change_finish(group, discard != 0));
+    if !out.is_null() {
+        let message = result
+            .as_ref()
+            .err()
+            .filter(|error| error.code == ResultCode::ERROR && !error.message_bytes().is_empty())
+            .map_or(ptr::null_mut(), |error| alloc_string(error.message_bytes()));
+        unsafe { out.write(message) };
+    }
+    code(result)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3changegroup_delete(group: *mut sqlite3_changegroup) {
     if !group.is_null() {
         native::sqlite3changegroup_delete(*unsafe { Box::from_raw(group.cast::<Changegroup>()) });
@@ -670,6 +789,80 @@ mod tests {
             assert_eq!(abi::sqlite3changeset_next(iter), SQLITE_DONE);
             assert_eq!(abi::sqlite3changeset_finalize(iter), SQLITE_OK);
             sqlite3_free(out);
+        }
+    }
+
+    #[test]
+    fn exported_changegroup_builder_preserves_binary_fields_and_diagnostics() {
+        unsafe {
+            let mut group = ptr::null_mut();
+            assert_eq!(abi::sqlite3changegroup_new(&mut group), SQLITE_OK);
+            let mut input = INSERT.to_vec();
+            assert_eq!(
+                abi::sqlite3changegroup_add(group, input.len() as c_int, input.as_mut_ptr().cast()),
+                SQLITE_OK,
+            );
+            let mut error = ptr::null_mut();
+            assert_eq!(
+                abi::sqlite3changegroup_change_begin(
+                    group, SQLITE_INSERT, c"missing".as_ptr(), 0, &mut error,
+                ),
+                SQLITE_ERROR,
+            );
+            assert_eq!(c_bytes(error), Some(b"no such table: missing".as_slice()));
+            let missing = error;
+            assert_eq!(
+                abi::sqlite3changegroup_change_begin(
+                    group, SQLITE_INSERT, c"t".as_ptr(), 0, &mut error,
+                ),
+                SQLITE_OK,
+            );
+            assert_eq!(error, missing);
+            sqlite3_free(missing.cast());
+            assert_eq!(
+                abi::sqlite3changegroup_change_finish(group, 0, &mut error),
+                SQLITE_ERROR,
+            );
+            assert_eq!(
+                c_bytes(error),
+                Some(b"invalid change: column 0 is undefined".as_slice()),
+            );
+            sqlite3_free(error.cast());
+
+            assert_eq!(
+                abi::sqlite3changegroup_change_begin(
+                    group, SQLITE_INSERT, c"t".as_ptr(), 0, ptr::null_mut(),
+                ),
+                SQLITE_OK,
+            );
+            let value = b"A\0B";
+            let data = value.as_ptr().cast();
+            assert_eq!(abi::sqlite3changegroup_change_blob(group, 1, 0, data, -1), abi::SQLITE_RANGE);
+            assert_eq!(
+                abi::sqlite3changegroup_change_blob(group, 1, 0, data, value.len() as c_int),
+                SQLITE_OK,
+            );
+            assert_eq!(abi::sqlite3changegroup_change_finish(group, 0, &mut error), SQLITE_OK);
+            assert!(error.is_null());
+
+            let (mut size, mut output) = (0, ptr::null_mut());
+            assert_eq!(abi::sqlite3changegroup_output(group, &mut size, &mut output), SQLITE_OK);
+            abi::sqlite3changegroup_delete(group);
+            let mut iter = ptr::null_mut();
+            assert_eq!(abi::sqlite3changeset_start(&mut iter, size, output), SQLITE_OK);
+            let mut changes = 0;
+            while abi::sqlite3changeset_next(iter) == SQLITE_ROW {
+                let mut cell = ptr::null_mut();
+                assert_eq!(abi::sqlite3changeset_new(iter, 0, &mut cell), SQLITE_OK);
+                if abi::sqlite3_value_type(cell) == abi::SQLITE_BLOB {
+                    let blob = abi::sqlite3_value_blob(cell);
+                    assert_eq!(input_bytes(abi::sqlite3_value_bytes(cell), blob).unwrap(), value);
+                    changes += 1;
+                }
+            }
+            assert_eq!(changes, 1);
+            assert_eq!(abi::sqlite3changeset_finalize(iter), SQLITE_OK);
+            sqlite3_free(output);
         }
     }
 
