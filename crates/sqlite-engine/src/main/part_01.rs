@@ -50,7 +50,7 @@ use core::sqlitelimit::{
 };
 use core::utf::utf16_to_utf8;
 use core::util::{self, ConnectionError};
-use core::vdbemem::{ByteLength, ByteSource, Mem, ValueSettings};
+use core::vdbemem::{ByteLength, ByteSource, Mem, ValueLengthLimit, ValueSettings};
 use fts3_fts4::fts3::part_02::{fts3_init, Fts3ModuleRegistry};
 use fts3_fts4::fts3_tokenizer::TokenizerSqlHost;
 use fts5::table::callbacks::{sqlite3_fts5_init, Fts5InitHost, Fts5Registry};
@@ -713,6 +713,7 @@ pub struct Connection {
     pub db_flags: DbFlags,
     pub schema_load: SchemaInitInfo,
     pub limits: [i32; SQLITE_N_LIMIT],
+    pub(crate) value_length_limit: ValueLengthLimit,
     analysis_limit: u32,
     next_page_size: i32,
     next_auto_vacuum: Option<u8>,
@@ -818,6 +819,7 @@ impl Connection {
             db_flags: DbFlags::default(),
             schema_load: SchemaInitInfo::default(),
             limits,
+            value_length_limit: ValueLengthLimit::new(limits[0] as usize),
             analysis_limit: 0,
             next_page_size: 0,
             next_auto_vacuum: None,
@@ -1502,6 +1504,9 @@ pub fn sqlite3_limit(db: &mut Connection, limit: i32, value: i32) -> i32 {
             if index == 0 { SQLITE_MIN_LENGTH } else { 0 },
             HARD_LIMITS[index],
         );
+        if index == 0 {
+            db.value_length_limit.set(*current as usize);
+        }
     }
     old
 }

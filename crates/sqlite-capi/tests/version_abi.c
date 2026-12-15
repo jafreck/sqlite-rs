@@ -93,6 +93,28 @@ static void check_compound_select_limit(void) {
     assert(sqlite3_close(db) == SQLITE_OK);
 }
 
+static void check_json_render_respects_late_length_limit(void) {
+    const char *queries[] = {"SELECT json_extract(?1, '$', NULL)", "SELECT json_group_array(?1)"};
+    unsigned char label_only[36] = {0xcc, 0x22, 0xc9, 0x20};
+    for (size_t i = 4; i < sizeof(label_only); i += 2) {
+        label_only[i] = '\\';
+        label_only[i + 1] = 'v';
+    }
+
+    sqlite3 *db = NULL;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    for (size_t i = 0; i < sizeof(queries) / sizeof(*queries); ++i) {
+        sqlite3_stmt *stmt = NULL;
+        assert(sqlite3_prepare_v2(db, queries[i], -1, &stmt, NULL) == SQLITE_OK);
+        assert(sqlite3_bind_blob(stmt, 1, label_only, sizeof(label_only), SQLITE_STATIC) == SQLITE_OK);
+        int previous = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 99);
+        assert(sqlite3_step(stmt) == SQLITE_TOOBIG);
+        assert(sqlite3_finalize(stmt) == SQLITE_TOOBIG);
+        assert(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, previous) == 99);
+    }
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
 static void *finish_sort(void *arg) {
     sqlite3_stmt *stmt = arg;
     for (int expected = 2; expected <= 3; expected++) {
@@ -503,6 +525,7 @@ int main(void) {
     check_memory_api();
     check_statement_api();
     check_compound_select_limit();
+    check_json_render_respects_late_length_limit();
     check_sorter_handoff();
     check_byte_bindings();
     check_drop_column_spans_multiple_btree_pages();

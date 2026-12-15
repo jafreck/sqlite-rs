@@ -1,6 +1,6 @@
 //! C connection ownership and connection-level entry points.
 
-use crate::library::{c_bytes, code, misuse, sqlite3_errstr};
+use crate::library::{c_bytes, code, initialize_platform, log, misuse, sqlite3_errstr};
 use crate::sqlite3::{
     sqlite3, SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE,
     SQLITE_FCNTL_MMAP_SIZE, SQLITE_FCNTL_RESERVE_BYTES, SQLITE_FCNTL_RESET_CACHE,
@@ -77,7 +77,12 @@ impl Handle {
     }
 }
 
-fn opened(out: RuntimeOpenOutcome) -> (c_int, *mut sqlite3) {
+fn opened(open: impl FnOnce() -> RuntimeOpenOutcome) -> (c_int, *mut sqlite3) {
+    if let Err(error) = initialize_platform() {
+        log(error.code, error.message_bytes());
+        return (error.code.0, ptr::null_mut());
+    }
+    let out = open();
     let db = out.connection.map_or(ptr::null_mut(), |runtime| {
         let interrupt = Arc::clone(&runtime.connection().interrupt);
         let admission = main::sqlite3_db_mutex(runtime.connection()).cloned();
@@ -101,7 +106,7 @@ pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, db: *mut *mut sql
     if db.is_null() {
         return misuse("open requires a connection output pointer");
     }
-    let (rc, handle) = opened(ConnectionRuntime::open(unsafe { c_bytes(filename) }));
+    let (rc, handle) = opened(|| ConnectionRuntime::open(unsafe { c_bytes(filename) }));
     unsafe { db.write(handle) };
     rc
 }
@@ -116,11 +121,11 @@ pub unsafe extern "C" fn sqlite3_open_v2(
     if db.is_null() {
         return misuse("open requires a connection output pointer");
     }
-    let (rc, handle) = opened(ConnectionRuntime::open_v2(
-        unsafe { c_bytes(filename) },
-        flags as u32,
-        unsafe { c_bytes(vfs) },
-    ));
+    let (rc, handle) = opened(|| {
+        ConnectionRuntime::open_v2(unsafe { c_bytes(filename) }, flags as u32, unsafe {
+            c_bytes(vfs)
+        })
+    });
     unsafe { db.write(handle) };
     rc
 }

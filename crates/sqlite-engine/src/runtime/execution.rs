@@ -356,8 +356,12 @@ impl VmHost for NativeVm<'_, '_> {
         self.runtime.system_error(code);
     }
     fn make_cell(&self) -> Mem<'static> {
-        Mem::with_connection_encoding(self.runtime.value_settings(), self.register_encoding())
-            .with_memory(self.runtime.db.memory.memory())
+        Mem::with_connection_length_limit(
+            self.runtime.value_settings(),
+            self.register_encoding(),
+            self.runtime.db.value_length_limit.clone(),
+        )
+        .with_memory(self.runtime.db.memory.memory())
     }
     fn register_encoding(&self) -> Encoding {
         self.runtime.db.collations.encoding()

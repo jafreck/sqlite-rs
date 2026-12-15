@@ -21,6 +21,8 @@ use std::os::unix::fs::{
     fchown, DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::time::SystemTime;
 
@@ -55,6 +57,43 @@ pub const UNIX_SHM_DMS: u64 = UNIX_SHM_BASE + WAL_LOCK_COUNT as u64;
 const IOERR_CORRUPTFS: ResultCode = ResultCode(ResultCode::IOERR.0 | (33 << 8));
 pub(super) const FIRST_WAL_READER_SLOT: usize = 3;
 const DEFAULT_FILE_MODE: u32 = 0o644;
+
+#[cfg(target_os = "macos")]
+type FileSync = fn(&File, bool) -> io::Result<()>;
+#[cfg(target_os = "macos")]
+static BUILTIN_FILE_SYNC: OnceLock<FileSync> = OnceLock::new();
+
+/// Install a Darwin sync adapter that distinguishes fsync from F_FULLFSYNC.
+#[cfg(target_os = "macos")]
+pub fn install_builtin_unix_file_sync(sync: FileSync) -> DbResult<()> {
+    BUILTIN_FILE_SYNC.set(sync).map_err(|_| {
+        DbError::new(
+            ResultCode::MISUSE,
+            "built-in Unix file sync already installed",
+        )
+    })
+}
+
+fn sync_file(file: &File, _full: bool) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(sync) = BUILTIN_FILE_SYNC.get() {
+            return sync(file, _full);
+        }
+        file.sync_all()
+    }
+    #[cfg(not(target_os = "macos"))]
+    file.sync_data()
+}
+
+pub(super) fn sync_directory(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        sync_file(file, false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    file.sync_all()
+}
 
 /// Typed counterparts to the overridable system calls used by the Unix VFS.
 /// Raw descriptor operations, mmap, and fcntl are not exposed as callbacks.
@@ -926,20 +965,14 @@ impl VfsFile for UnixIoFile {
         let full = flags.bits() & 0x0f == SyncFlags::FULL.bits();
         let file = self.file.descriptor();
         let synced = retry(|| {
-            if full
-                && self
-                    .file
-                    .platform
-                    .full_sync(file)
-                    .is_some_and(|sync| sync.is_ok())
-            {
-                return Ok(());
+            if full {
+                match self.file.platform.full_sync(file) {
+                    Some(Ok(())) => return Ok(()),
+                    Some(Err(_)) => {}
+                    None => return sync_file(file, true),
+                }
             }
-            if cfg!(target_os = "macos") {
-                file.sync_all()
-            } else {
-                file.sync_data()
-            }
+            sync_file(file, false)
         });
         let injected = self.file.fault(IOERR_FSYNC);
         synced
@@ -948,7 +981,7 @@ impl VfsFile for UnixIoFile {
         if std::mem::take(&mut self.file.dirsync) {
             // SQLite treats the journal's directory sync as best effort.
             if let Ok(Some(directory)) = system_open_directory(&self.file.path) {
-                let _ = retry(|| directory.sync_all());
+                let _ = retry(|| sync_directory(&directory));
             }
         }
         Ok(())

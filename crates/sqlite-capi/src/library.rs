@@ -30,6 +30,41 @@ pub(super) fn log(code: ResultCode, message: &[u8]) {
     .expect("fixed log format");
 }
 
+pub(super) fn initialize_platform() -> DbResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::fs::File;
+        use std::io;
+        use std::os::fd::{AsFd, AsRawFd};
+        use std::sync::OnceLock;
+        use vfs::os_unix::part_01::install_builtin_unix_file_sync;
+
+        unsafe extern "C" {
+            fn fsync(fd: c_int) -> c_int;
+        }
+
+        fn sync(file: &File, full: bool) -> io::Result<()> {
+            // Both Rust std sync methods use F_FULLFSYNC on Darwin.
+            if full && file.sync_all().is_ok() {
+                return Ok(());
+            }
+            // The borrowed descriptor remains valid for the synchronous call.
+            if unsafe { fsync(file.as_fd().as_raw_fd()) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        static INSTALLED: OnceLock<DbResult<()>> = OnceLock::new();
+        INSTALLED
+            .get_or_init(|| install_builtin_unix_file_sync(sync))
+            .clone()
+    }
+    #[cfg(not(target_os = "macos"))]
+    Ok(())
+}
+
 /// The caller supplies a C string that is valid for the duration of the borrow.
 pub(super) unsafe fn c_bytes<'a>(text: *const c_char) -> Option<&'a [u8]> {
     if text.is_null() {
@@ -75,7 +110,7 @@ impl CallbackArg {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_initialize() -> c_int {
-    code(main::sqlite3_initialize())
+    code(initialize_platform().and_then(|()| main::sqlite3_initialize()))
 }
 
 #[unsafe(no_mangle)]

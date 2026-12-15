@@ -6,7 +6,7 @@ pub use super::part_01;
 
 use part_01::{
     record_lock_errno, retry, retry_fstat, robust_fchown, robust_flock, robust_ftruncate,
-    robust_open, sqlite_error_from_posix_error, system_access, system_current_dir,
+    robust_open, sqlite_error_from_posix_error, sync_directory, system_access, system_current_dir,
     system_effective_uid, system_fchown, system_lstat, system_open, system_open_directory,
     system_pwrite, system_read, system_readlink, system_stat, system_unlink, FIRST_WAL_READER_SLOT,
 };
@@ -1127,7 +1127,7 @@ pub(super) fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
 fn sync_parent(path: &Path) -> DbResult<()> {
     // Like unixDelete(), a directory that cannot be opened is not synced.
     if let Ok(Some(directory)) = system_open_directory(path) {
-        retry(|| directory.sync_all())
+        retry(|| sync_directory(&directory))
             .map_err(|error| report(IOERR_DIR_FSYNC, "fsync directory", Some(path), &error))?;
     }
     Ok(())
@@ -3985,6 +3985,51 @@ mod tests {
             output.status.success() && stdout.contains("1 passed"),
             "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sync_only_requests_full_sync_for_the_full_flag() {
+        const CHILD: &str = "SQLITE_VFS_TEST_MACOS_FILE_SYNC";
+        if env::var_os(CHILD).is_none() {
+            run_test_child(
+                test_child("macos_sync_only_requests_full_sync_for_the_full_flag").env(CHILD, "1"),
+            );
+            return;
+        }
+
+        static CALLS: Mutex<Vec<(bool, bool)>> = Mutex::new(Vec::new());
+        part_01::install_builtin_unix_file_sync(|file, full| {
+            CALLS
+                .lock()
+                .unwrap()
+                .push((file.metadata()?.is_dir(), full));
+            Ok(())
+        })
+        .unwrap();
+        let dir = Scratch::new();
+        let db = dir.0.join("db");
+        fs::write(&db, []).unwrap();
+        let path = path_with_suffix(&db, "-journal");
+        let vfs = UnixVfs::default();
+        let mut journal = os_open(
+            &vfs,
+            Some(&filename(&path)),
+            OpenFlags::MAIN_JOURNAL | OpenFlags::READ_WRITE | OpenFlags::CREATE,
+        )
+        .unwrap()
+        .0;
+        journal.write(0, b"journal").unwrap();
+        journal.sync(SyncFlags::NORMAL).unwrap();
+        journal
+            .sync(SyncFlags::FULL | SyncFlags::DATA_ONLY)
+            .unwrap();
+        journal.close();
+        vfs.delete(&path, true).unwrap();
+        assert_eq!(
+            *CALLS.lock().unwrap(),
+            [(false, false), (true, false), (false, true), (true, false)]
         );
     }
 
