@@ -13,7 +13,7 @@ cargo build --offline --manifest-path "$workspace/Cargo.toml" --target-dir "$tar
 
 consumer=$(mktemp "${TMPDIR:-/tmp}/sqlite-capi-abi.XXXXXX")
 trap 'rm -f -- "$consumer"' EXIT
+# A relocated Cargo cache can carry a dylib install name from another worktree.
 "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$1" \
-    "$tests_dir/version_abi.c" -L"$target_dir/debug" -Wl,-rpath,"$target_dir/debug" \
-    -lsqlite3_capi -o "$consumer"
+    "$tests_dir/version_abi.c" "$target_dir/debug/libsqlite3_capi.a" -o "$consumer"
 "$consumer"

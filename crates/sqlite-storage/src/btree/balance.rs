@@ -552,14 +552,26 @@ pub fn fill_in_cell(
     page: &MemPage,
     payload: &BtreePayload<'_>,
 ) -> DbResult<Vec<u8>> {
-    with_page_diagnostics(|| fill_in_cell_inner(shared, page, payload))
+    let mut cell = Vec::new();
+    fill_in_cell_into(shared, page, payload, &mut cell)?;
+    Ok(cell)
+}
+
+pub(super) fn fill_in_cell_into(
+    shared: &mut BtSharedState,
+    page: &MemPage,
+    payload: &BtreePayload<'_>,
+    cell: &mut Vec<u8>,
+) -> DbResult<()> {
+    with_page_diagnostics(|| fill_in_cell_inner(shared, page, payload, cell))
 }
 
 fn fill_in_cell_inner(
     shared: &mut BtSharedState,
     page: &MemPage,
     payload: &BtreePayload<'_>,
-) -> DbResult<Vec<u8>> {
+    cell: &mut Vec<u8>,
+) -> DbResult<()> {
     let (data, length, rowid) = match *payload {
         BtreePayload::Table {
             rowid,
@@ -587,7 +599,7 @@ fn fill_in_cell_inner(
     }
     let local = usize::from(btree_payload_to_local(page, usable(shared), length as u64)?);
     let cell_size = (size + local + if local < length { 4 } else { 0 }).max(4);
-    let mut cell = Vec::new();
+    cell.clear();
     cell.try_reserve_exact(cell_size).map_err(|_| no_memory())?;
     cell.extend_from_slice(&header[..size]);
     cell.resize(cell_size, 0);
@@ -635,7 +647,7 @@ fn fill_in_cell_inner(
             release_page(shared, old);
             init?;
         }
-        Ok(cell)
+        Ok(())
     })();
     release_page(shared, previous);
     result

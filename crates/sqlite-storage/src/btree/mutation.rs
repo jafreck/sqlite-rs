@@ -2,7 +2,7 @@
 
 use super::balance::{
     allocate_btree_page, balance, btree_overwrite_content, btree_overwrite_overflow_cell,
-    clear_cell_overflow, drop_cell, fill_in_cell, free_page, insert_cell, insert_cell_fast,
+    clear_cell_overflow, drop_cell, fill_in_cell_into, free_page, insert_cell, insert_cell_fast,
 };
 use super::cursor;
 use super::page::{
@@ -66,14 +66,13 @@ fn read_bytes<T>(
     pin: &DbPage,
     read: impl FnOnce(&[u8]) -> DbResult<T>,
 ) -> DbResult<T> {
-    shared.pager.with_page_data(pin, &mut |_| ())?;
-    pin.try_with_bytes(|bytes, _| {
+    page::with_page_bytes(shared, pin, |bytes| {
         read(
             bytes
                 .get(..shared.geometry.usable_size() as usize)
                 .ok_or_else(|| corrupt("truncated B-tree page"))?,
         )
-    })?
+    })
 }
 
 fn page_one(shared: &BtSharedState) -> DbResult<&DbPage> {
@@ -1014,7 +1013,10 @@ fn insert_positioned(
                 return btree_overwrite_cell(shared, data, bytes, zero_tail, info);
             }
         }
-        Some(cell_snapshot(shared, &at.page, at.index, &mut old)?)
+        if !at.page.leaf || info.payload_size != u32::from(info.local_size) {
+            cell_snapshot(shared, &at.page, at.index, &mut old)?;
+        }
+        Some(info)
     } else if replace {
         return Err(corrupt_page(
             data.root,
@@ -1034,13 +1036,14 @@ fn insert_positioned(
     if at.page.free_bytes.is_none() {
         btree_compute_free_space(shared, &mut at.page)?;
     }
-    let mut scratch = if preformatted {
+    // A transfer can leave a preformatted cell waiting for another cursor.
+    let reuse_scratch = preformatted || shared.preformat_size.is_none();
+    let mut scratch = if reuse_scratch {
         std::mem::take(&mut shared.temp_space)
     } else {
         Vec::new()
     };
     let result = (|| {
-        let mut built;
         let cell = if preformatted {
             let size = shared
                 .preformat_size
@@ -1051,8 +1054,8 @@ fn insert_positioned(
                 .get_mut(..size.max(4))
                 .ok_or_else(|| corrupt("invalid preformatted cell size"))?
         } else {
-            built = fill_in_cell(shared, &at.page, payload)?;
-            &mut built
+            fill_in_cell_into(shared, &at.page, payload, &mut scratch)?;
+            &mut scratch[..]
         };
         let size = (at.page.cell_size)(&at.page, cell)?;
         if usize::from(size) != cell.len() {
@@ -1107,7 +1110,7 @@ fn insert_positioned(
         }
         insert_cell_fast(shared, &mut at.page, at.index, cell)
     })();
-    if preformatted {
+    if reuse_scratch {
         shared.temp_space = scratch;
     }
     invalidate_cell(data);
@@ -2758,10 +2761,13 @@ mod tests {
         let dst_guard = dest.enter(&dst_locks).unwrap();
         let src_root = create_table(&source, &src_guard, BTREE_INTKEY).unwrap();
         let dst_root = create_table(&dest, &dst_guard, BTREE_INTKEY).unwrap();
+        let other_root = create_table(&dest, &dst_guard, BTREE_INTKEY).unwrap();
         let mut from =
             cursor::open_cursor_locked(&source, &src_guard, src_root, BTREE_WRCSR, None).unwrap();
         let mut to =
             cursor::open_cursor_locked(&dest, &dst_guard, dst_root, BTREE_WRCSR, None).unwrap();
+        let mut other =
+            cursor::open_cursor_locked(&dest, &dst_guard, other_root, BTREE_WRCSR, None).unwrap();
         let rowid = -123456789;
         let mut bytes: Vec<u8> = (0..3600).map(|value| (value % 251) as u8).collect();
         bytes[0] = 2;
@@ -2770,6 +2776,7 @@ mod tests {
         let order = seek(&dest, &to, rowid);
         assert_eq!(order, Ordering::Less);
         transfer_row(&dest, &dst_guard, &to, &source, &src_guard, &from, rowid).unwrap();
+        insert_table(&mut dest, &dst_guard, &mut other, 1, &[2, 1, 0x7f], 0);
         let data = BtreePayload::Table {
             rowid,
             data: &[],
@@ -2789,12 +2796,12 @@ mod tests {
         .unwrap();
         assert_eq!(seek(&dest, &to, rowid), Ordering::Equal);
         assert_eq!(payload(&dest, &to), bytes);
-        let (mut counts, mut message) = ([Value::Null, Value::Null], Vec::new());
+        let (mut counts, mut message) = ([Value::Null, Value::Null, Value::Null], Vec::new());
         assert_eq!(
             integrity_check(
                 &dest,
                 &dst_guard,
-                &[1, dst_root],
+                &[1, dst_root, other_root],
                 &mut counts,
                 IntegrityOptions::new(10, &InterruptFlag::default()),
                 &mut message
@@ -2805,6 +2812,7 @@ mod tests {
             String::from_utf8_lossy(&message)
         );
         assert!(matches!(counts[1], Value::Integer(1)));
+        assert!(matches!(counts[2], Value::Integer(1)));
     }
 
     #[test]

@@ -630,7 +630,7 @@ fn ptrmap_offset(shared: &BtSharedState, map: Pgno, key: Pgno) -> DbResult<usize
     Ok(offset)
 }
 
-fn with_page_bytes<T>(
+pub(super) fn with_page_bytes<T>(
     shared: &BtSharedState,
     page: &DbPage,
     read: impl FnOnce(&[u8]) -> DbResult<T>,

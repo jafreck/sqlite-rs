@@ -175,6 +175,32 @@ static void check_byte_bindings(void) {
     assert(sqlite3_close(db) == SQLITE_OK);
 }
 
+static void check_drop_column_spans_multiple_btree_pages(void) {
+    sqlite3 *db = NULL;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    for (int without_rowid = 0; without_rowid < 2; without_rowid++) {
+        const char *ddl = without_rowid
+            ? "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c) WITHOUT ROWID"
+            : "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)";
+        assert(sqlite3_exec(db, ddl, NULL, NULL, NULL) == SQLITE_OK);
+        assert(sqlite3_exec(db, "WITH s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<2048) "
+                               "INSERT INTO t SELECT i, zeroblob(32), i*3 FROM s;"
+                               "ALTER TABLE t DROP COLUMN b;", NULL, NULL, NULL) == SQLITE_OK);
+        sqlite3_stmt *stmt = NULL;
+        assert(sqlite3_prepare_v2(db, "SELECT * FROM t ORDER BY a", -1, &stmt, NULL) == SQLITE_OK);
+        assert(sqlite3_column_count(stmt) == 2);
+        for (int i = 1; i <= 2048; i++) {
+            assert(sqlite3_step(stmt) == SQLITE_ROW);
+            assert(sqlite3_column_int(stmt, 0) == i);
+            assert(sqlite3_column_int(stmt, 1) == i * 3);
+        }
+        assert(sqlite3_step(stmt) == SQLITE_DONE);
+        assert(sqlite3_finalize(stmt) == SQLITE_OK);
+        assert(sqlite3_exec(db, "DROP TABLE t", NULL, NULL, NULL) == SQLITE_OK);
+    }
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
 static int abort_row(void *arg, int count, char **values, char **names) {
     sqlite3 *db = arg;
     assert(count == 2);
@@ -479,6 +505,7 @@ int main(void) {
     check_compound_select_limit();
     check_sorter_handoff();
     check_byte_bindings();
+    check_drop_column_spans_multiple_btree_pages();
     check_exec_and_callbacks();
     check_backup_api();
     check_variadic_api();

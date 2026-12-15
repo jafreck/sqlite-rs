@@ -890,22 +890,19 @@ pub fn previous(
     Ok(CursorPosition::Row)
 }
 
-fn rowid_at(shared: &BtSharedState, page: &MemPage, index: u16) -> DbResult<i64> {
-    with_page_bytes(shared, &page.page, |bytes| {
-        let bytes = usable_page(bytes, shared.geometry.usable_size() as usize)?;
-        let offset = cell_offset(page, index, bytes)? + usize::from(page.child_pointer_size);
-        let mut body = bytes
-            .get(offset..)
-            .ok_or_else(|| corrupt("truncated table cell"))?;
-        if page.integer_key_leaf {
-            let end = body
-                .iter()
-                .position(|b| *b < 0x80)
-                .ok_or_else(|| corrupt("truncated table payload length"))?;
-            body = &body[end + 1..];
-        }
-        varint_value(body)
-    })
+fn rowid_at(page: &MemPage, bytes: &[u8], index: u16) -> DbResult<i64> {
+    let offset = cell_offset(page, index, bytes)? + usize::from(page.child_pointer_size);
+    let mut body = bytes
+        .get(offset..)
+        .ok_or_else(|| corrupt("truncated table cell"))?;
+    if page.integer_key_leaf {
+        let end = body
+            .iter()
+            .position(|b| *b < 0x80)
+            .ok_or_else(|| corrupt("truncated table payload length"))?;
+        body = &body[end + 1..];
+    }
+    varint_value(body)
 }
 
 // SQLite keeps the last cell it compared on a leaf miss, not necessarily
@@ -967,8 +964,11 @@ pub fn seek_table(
     }
     loop {
         let page = &current(cursor)?.page;
-        let (index, child, result) = search_page(page.cell_count, bias_right, |index| {
-            Ok(rowid_at(shared, page, index)?.cmp(&rowid))
+        let (index, child, result) = with_page_bytes(shared, &page.page, |bytes| {
+            let bytes = usable_page(bytes, shared.geometry.usable_size() as usize)?;
+            search_page(page.cell_count, bias_right, |index| {
+                Ok(rowid_at(page, bytes, index)?.cmp(&rowid))
+            })
         })?;
         if page.leaf {
             set_index(cursor, index)?;
