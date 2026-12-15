@@ -317,7 +317,7 @@ impl Handle {
         }
         // The pager lends its file mutably to xFileControl. Publish read-only
         // state without lending the callback the active runtime or file.
-        crate::statement::cache_file_control_columns(self, runtime)?;
+        crate::statement::snapshot_file_control_statements(self, runtime)?;
         let connection = runtime.connection_mut();
         let databases = connection.databases();
         {

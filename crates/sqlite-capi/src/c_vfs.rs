@@ -1421,10 +1421,11 @@ mod tests {
     use crate::sqlite3::{
         sqlite3, sqlite3_stmt, SQLITE_LIMIT_COLUMN, SQLITE_LIMIT_LENGTH, SQLITE_OK,
         SQLITE_OPEN_CREATE, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_READWRITE,
+        SQLITE_ROW,
     };
     use crate::statement::{
-        sqlite3_column_count, sqlite3_column_decltype16, sqlite3_column_name, sqlite3_finalize,
-        sqlite3_prepare_v2, sqlite3_stmt_explain,
+        sqlite3_column_count, sqlite3_column_decltype16, sqlite3_column_name, sqlite3_data_count,
+        sqlite3_finalize, sqlite3_prepare_v2, sqlite3_reset, sqlite3_step, sqlite3_stmt_explain,
     };
     use std::ffi::{CStr, CString};
     use std::sync::mpsc;
@@ -1434,6 +1435,7 @@ mod tests {
         db: *mut sqlite3,
         stmt: *mut sqlite3_stmt,
         columns: c_int,
+        data_count: c_int,
         column_name: *const c_char,
         decltype: *const u16,
         names: [*const c_char; 3],
@@ -1462,6 +1464,7 @@ mod tests {
         if op == READ_SCHEMA_NAMES {
             let queries = unsafe { &mut *arg.cast::<ConnectionQueries>() };
             queries.columns = unsafe { sqlite3_column_count(queries.stmt) };
+            queries.data_count = unsafe { sqlite3_data_count(queries.stmt) };
             queries.column_name = unsafe { sqlite3_column_name(queries.stmt, 0) };
             queries.decltype = unsafe { sqlite3_column_decltype16(queries.stmt, 0) }.cast();
             for (index, name) in [0, 2, -1].into_iter().zip(&mut queries.names) {
@@ -1523,7 +1526,7 @@ mod tests {
     }
 
     #[test]
-    fn forwarding_vfs_preserves_wal_and_allows_schema_name_queries() {
+    fn forwarding_vfs_preserves_wal_and_allows_readonly_queries() {
         let (send, receive) = mpsc::channel();
         let worker = std::thread::spawn(move || unsafe {
             let base = sqlite3_vfs_find(ptr::null());
@@ -1615,6 +1618,7 @@ mod tests {
                     db,
                     stmt,
                     columns: -1,
+                    data_count: -1,
                     column_name: ptr::null(),
                     decltype: ptr::null(),
                     names: [ptr::null(); 3],
@@ -1622,6 +1626,7 @@ mod tests {
                     txn: [0; 3],
                     filenames: [ptr::null(); 3],
                 };
+                assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
                 assert_eq!(
                     sqlite3_file_control(
                         db, ptr::null(), READ_SCHEMA_NAMES, ptr::from_mut(&mut output).cast(),
@@ -1635,6 +1640,7 @@ mod tests {
                 assert_eq!(output.txn, [2, 2, -1]);
                 assert_eq!(output.filenames, [filename, filename, ptr::null()]);
                 assert_eq!(output.columns, 2);
+                assert_eq!(output.data_count, 2);
                 assert_eq!(c_bytes(output.column_name), Some(&b"first"[..]));
                 assert!(!output.decltype.is_null());
                 assert!(output.decltype.is_aligned());
@@ -1642,6 +1648,7 @@ mod tests {
                     .iter()
                     .copied()
                     .eq("INTEGER".encode_utf16().chain([0])));
+                assert_eq!(sqlite3_reset(stmt), SQLITE_OK);
                 assert_eq!(sqlite3_stmt_explain(stmt, 1), SQLITE_OK);
                 assert_eq!(
                     sqlite3_file_control(
@@ -1650,6 +1657,7 @@ mod tests {
                     SQLITE_OK
                 );
                 assert_eq!(output.columns, 8);
+                assert_eq!(output.data_count, 0);
                 assert_eq!(c_bytes(output.column_name), Some(&b"addr"[..]));
                 assert!(output.decltype.is_null());
                 assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);

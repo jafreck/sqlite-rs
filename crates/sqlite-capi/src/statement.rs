@@ -273,6 +273,7 @@ struct StatementStrings {
     reprepare: u32,
     buffers: HashMap<StringKey, StatementString>,
     columns_cached: bool,
+    file_control_data_count: c_int,
 }
 
 enum StatementString {
@@ -363,16 +364,24 @@ impl StatementStrings {
     }
 }
 
-pub(super) fn cache_file_control_columns(db: &Handle, runtime: &ConnectionRuntime) -> DbResult<()> {
+pub(super) fn snapshot_file_control_statements(
+    db: &Handle,
+    runtime: &ConnectionRuntime,
+) -> DbResult<()> {
     let handles = db.statements.lock().expect("C statement list");
     for handle in handles.iter() {
         // The list guard keeps these handles alive through the snapshot.
         let stmt = unsafe { &*handle.get().cast::<HandleStmt>() };
+        let mut strings = stmt.strings.lock().expect("C statement metadata");
+        strings.file_control_data_count = 0;
         if let Ok(native) = runtime.statement(stmt.id) {
-            stmt.strings
-                .lock()
-                .expect("C statement metadata")
-                .cache_columns(native, native.column_count() as c_int)?;
+            let columns = native.column_count() as c_int;
+            strings.cache_columns(native, columns)?;
+            // A yielded row has the statement's width. Borrow its first cell
+            // to check for a row without converting values or mutating the VM.
+            if native.borrow_column_value(0).is_ok() {
+                strings.file_control_data_count = columns;
+            }
         }
     }
     Ok(())
@@ -1296,18 +1305,27 @@ pub unsafe extern "C" fn sqlite3_column_value(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_data_count(stmt: *mut sqlite3_stmt) -> c_int {
-    if let Some((columns, event)) =
-        unsafe { HandleStmt::get(stmt) }.and_then(HandleStmt::traced_metadata)
-    {
+    let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+        return 0;
+    };
+    if let Some((columns, event)) = stmt.traced_metadata() {
         return if event == SQLITE_TRACE_ROW { columns } else { 0 };
     }
-    unsafe {
-        with_stmt(stmt, 0, |runtime, id| {
-            runtime
-                .with_statement(id, |statement, _| Ok(statement.data_count() as c_int))
-                .ok()
-        })
+    if stmt.trace_only {
+        return 0;
     }
+    if stmt.db.in_file_control_callback() {
+        return stmt
+            .strings
+            .lock()
+            .expect("C statement metadata")
+            .file_control_data_count;
+    }
+    stmt.db
+        .lock()
+        .runtime
+        .with_statement(stmt.id, |statement, _| Ok(statement.data_count() as c_int))
+        .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
