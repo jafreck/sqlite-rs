@@ -1,3 +1,4 @@
+use super::virtual_tables::RuntimeVtabFilterHost;
 use super::{copy_bytes, unsupported, ConnectionRuntime};
 use crate::attach::is_attachment_scalar;
 use crate::callback::{ConnectionCollations, OwnedCollation};
@@ -29,7 +30,7 @@ use vm::exec::transaction_cursor::{
 use vm::vdbe::VmFinalizationHost;
 use vm::vdbe::{
     BtreeSource, FinalizationRun, FunctionServices, HaltContext, HaltOutcome, LockedRun,
-    Trace, TransactionCursorHost, TriggerCounters, VirtualCursorId,
+    Trace, TransactionCursorHost, TriggerCounters, VirtualCursorId, VirtualInRun,
     VirtualTransaction, VmHost, VmSite, VmState,
 };
 use vm::vdbeapi::StatementHost;
@@ -53,6 +54,26 @@ pub(super) struct NativeVm<'a, 'guard> {
     transaction: Option<TransactionState>,
     auto_commit: Option<AutocommitChange>,
     clock: Option<Box<dyn FnMut() -> Option<i64>>>,
+}
+
+struct VtabFilterScope<'a, 'run, 'runtime, 'guard> {
+    host: &'a mut NativeVm<'runtime, 'guard>,
+    read: &'a mut VirtualInRun<'run>,
+}
+
+impl RuntimeVtabFilterHost for VtabFilterScope<'_, '_, '_, '_> {
+    fn runtime(&mut self) -> &mut ConnectionRuntime {
+        self.host.runtime
+    }
+
+    fn in_value(
+        &mut self,
+        argument: &Mem<'static>,
+        first: bool,
+        output: &mut Mem<'static>,
+    ) -> DbResult<bool> {
+        (self.read)(self.host, argument, first, output)
+    }
 }
 
 pub(super) struct TreeScope<'a> {
@@ -781,11 +802,26 @@ impl VmHost for NativeVm<'_, '_> {
 
     fn open_virtual_cursor(&mut self, table: VirtualTableId) -> DbResult<VirtualCursorId> {
         self.sync_transaction();
-        self.runtime.open_vtab_cursor(table)
+        self.runtime.open_vtab_cursor(table, self.id)
     }
 
     fn virtual_filter(&mut self, id: VirtualCursorId, index: i32, plan: Option<&[u8]>, args: &mut [Mem<'static>]) -> DbResult<()> {
         self.runtime.with_vtab_cursor(id, |cursor, host| cursor.filter(host, index, plan, args))
+    }
+
+    fn virtual_filter_with_in(
+        &mut self,
+        id: VirtualCursorId,
+        index: i32,
+        plan: Option<&[u8]>,
+        args: &mut [Mem<'static>],
+        read: &mut VirtualInRun<'_>,
+    ) -> DbResult<()> {
+        let mut cursor = self.runtime.take_vtab_cursor(id)?;
+        let result =
+            cursor.filter_with_in(&mut VtabFilterScope { host: self, read }, index, plan, args);
+        self.runtime.restore_vtab_cursor(id, cursor)?;
+        result
     }
 
     fn virtual_next(&mut self, id: VirtualCursorId) -> DbResult<()> {

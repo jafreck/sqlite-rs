@@ -3,6 +3,7 @@ use crate::vtab::{Constructor, VtabCall, VtabConfig, VtabMethods, VtabRegistrati
 use compiler::{VtabConstraintUse, VtabPlan, VtabPlanRequest};
 use core::sqliteint::*;
 use core::vdbemem::Mem;
+use fts5::index::format::Fts5Index;
 use fts5::table::callbacks::{
     shadow_name, Fts5CallbackTable, Fts5RuntimeRegistry, FTS5_MODULE_VERSION,
 };
@@ -10,7 +11,9 @@ use fts5::table::cursor::{
     fts5_best_index, fts5_update, Fts5ConnectHost, Fts5Constraint, Fts5ConstraintOp, Fts5Cursor,
     Fts5FullTable, Fts5OrderBy, Fts5Query, FTS5_BI_ORDER_RANK,
 };
-use fts5::Fts5TransactionOp;
+use fts5::vocab::Fts5VocabHost;
+use fts5::{Fts5Config, Fts5TransactionOp};
+use std::any::Any;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use vm::exec::exit::AbortError;
@@ -51,6 +54,64 @@ impl Fts5ConnectHost for ConnectionRuntime {
     fn mark_fts5_innocuous(&mut self) -> DbResult<()> {
         self.configure_virtual_table(VtabConfig::Innocuous)
     }
+}
+
+impl Fts5VocabHost for ConnectionRuntime {
+    fn declare_vocab(&mut self, schema: &[u8]) -> DbResult<()> {
+        self.declare_virtual_table(schema)
+    }
+
+    fn fts5_table_from_cursor(
+        &self,
+        statement: StatementId,
+        cursor_id: i64,
+    ) -> Option<VirtualTableId> {
+        self.vtabs.cursors.iter().find_map(|slot| {
+            if slot.statement != statement {
+                return None;
+            }
+            let cursor = (slot.cursor.as_deref()? as &dyn Any).downcast_ref::<Cursor>()?;
+            (cursor.id == cursor_id).then_some(slot.table)
+        })
+    }
+
+    fn flush_fts5_table(&mut self, table: VirtualTableId) -> DbResult<()> {
+        with_vocab_source(self, table, |table, cursors| {
+            table.flush(cursors.iter_mut().map(|cursor| &mut cursor.state))
+        })
+    }
+
+    fn with_fts5_index<T>(
+        &mut self,
+        table: VirtualTableId,
+        operation: impl FnOnce(
+            &mut Fts5Index,
+            &mut Fts5Config,
+            Encoding,
+            &mut dyn SqlHost,
+        ) -> DbResult<T>,
+    ) -> DbResult<T> {
+        with_vocab_source(self, table, |table, _| {
+            operation(
+                &mut table.table.index,
+                &mut table.table.config,
+                table.encoding,
+                table.host,
+            )
+        })
+    }
+}
+
+fn with_vocab_source<T>(
+    host: &mut ConnectionRuntime,
+    id: VirtualTableId,
+    run: impl FnOnce(&mut Fts5CallbackTable<'_>, &mut Vec<Fts5Cursor>) -> DbResult<T>,
+) -> DbResult<T> {
+    let instance = host.vtab_instance(id)?;
+    let table = (instance.as_ref() as &dyn Any)
+        .downcast_ref::<Table>()
+        .ok_or_else(disconnected)?;
+    table.0.callbacks(host, run)
 }
 
 impl RuntimeVtabModule for Module {
@@ -287,7 +348,7 @@ struct Cursor {
     eof: bool,
 }
 
-fn callback_values<'a>(args: &'a [Mem<'static>]) -> DbResult<Vec<FunctionValue<'a>>> {
+pub(super) fn callback_values<'a>(args: &'a [Mem<'static>]) -> DbResult<Vec<FunctionValue<'a>>> {
     let mut values = Vec::new();
     values.try_reserve_exact(args.len())?;
     values.extend(args.iter().map(Mem::callback_value));

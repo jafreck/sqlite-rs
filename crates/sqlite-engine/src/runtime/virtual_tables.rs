@@ -4,6 +4,7 @@ mod fts3;
 mod fts3_aux;
 mod fts3_tokenize;
 mod fts5;
+mod fts5_vocab;
 mod json;
 pub(super) mod pragma;
 mod rtree;
@@ -125,6 +126,20 @@ pub trait RuntimeVtabCursor: Send + std::any::Any {
         plan: Option<&[u8]>,
         args: &mut [Mem<'static>],
     ) -> DbResult<()>;
+
+    /// xFilter when at least one argument was selected for all-at-once IN.
+    fn filter_with_in(
+        &mut self,
+        _host: &mut dyn RuntimeVtabFilterHost,
+        _index: i32,
+        _plan: Option<&[u8]>,
+        _args: &mut [Mem<'static>],
+    ) -> DbResult<()> {
+        Err(unsupported(
+            "virtual cursor does not support all-at-once IN filtering",
+        ))
+    }
+
     fn next(&mut self, runtime: &mut ConnectionRuntime) -> DbResult<()>;
     fn eof(&self) -> bool;
     fn column(
@@ -138,9 +153,24 @@ pub trait RuntimeVtabCursor: Send + std::any::Any {
     fn close(self: Box<Self>, runtime: &mut ConnectionRuntime) -> DbResult<()>;
 }
 
+/// Services available only during an xFilter with all-at-once IN arguments.
+pub trait RuntimeVtabFilterHost {
+    fn runtime(&mut self) -> &mut ConnectionRuntime;
+
+    /// Rewind (`first = true`) or advance a list argument into `output`.
+    /// `false` means end of list; a SQL NULL is a value, not exhaustion.
+    fn in_value(
+        &mut self,
+        argument: &Mem<'static>,
+        first: bool,
+        output: &mut Mem<'static>,
+    ) -> DbResult<bool>;
+}
+
 struct CursorSlot {
     id: VirtualCursorId,
     table: VirtualTableId,
+    statement: StatementId,
     cursor: Option<Box<dyn RuntimeVtabCursor>>,
 }
 
@@ -255,6 +285,11 @@ impl ConnectionRuntime {
                 b"fts5",
                 Some(fts5::registration(registry.runtime_registry())),
             )?;
+            vtab::sqlite3_vtab_create_module(
+                self,
+                fts5_vocab::NAME,
+                Some(fts5_vocab::registration()),
+            )?;
         }
         for name in [b"rtree".as_slice(), b"rtree_i32"] {
             if let Some(module) = self.lifecycle.rtree_module(name) {
@@ -297,7 +332,11 @@ impl ConnectionRuntime {
             .ok_or_else(missing_instance)
     }
 
-    pub(super) fn open_vtab_cursor(&mut self, table: VirtualTableId) -> DbResult<VirtualCursorId> {
+    pub(super) fn open_vtab_cursor(
+        &mut self,
+        table: VirtualTableId,
+        statement: StatementId,
+    ) -> DbResult<VirtualCursorId> {
         let id = VirtualCursorId(self.vtabs.next_cursor);
         self.vtabs.next_cursor = id.0.checked_add(1).ok_or_else(|| {
             DbError::new(ResultCode::FULL, "virtual cursor identifiers exhausted")
@@ -308,6 +347,7 @@ impl ConnectionRuntime {
         self.vtabs.cursors.push(CursorSlot {
             id,
             table,
+            statement,
             cursor: None,
         });
         let result = self.with_vtab_callback(|runtime| instance.open(runtime));
@@ -341,15 +381,35 @@ impl ConnectionRuntime {
         id: VirtualCursorId,
         run: impl FnOnce(&mut dyn RuntimeVtabCursor, &mut Self) -> DbResult<T>,
     ) -> DbResult<T> {
+        let mut cursor = self.take_vtab_cursor(id)?;
+        let result = run(cursor.as_mut(), self);
+        self.restore_vtab_cursor(id, cursor)?;
+        result
+    }
+
+    /// Enter the callback scope and check out the cursor until it is restored.
+    pub(super) fn take_vtab_cursor(
+        &mut self,
+        id: VirtualCursorId,
+    ) -> DbResult<Box<dyn RuntimeVtabCursor>> {
         let i = self.vtab_cursor_slot(id)?;
-        let mut cursor = self.vtabs.cursors[i]
+        let cursor = self.vtabs.cursors[i]
             .cursor
             .take()
             .ok_or_else(missing_cursor)?;
-        let result = self.with_vtab_callback(|runtime| run(cursor.as_mut(), runtime));
+        self.vtabs.callback_depth += 1;
+        Ok(cursor)
+    }
+
+    pub(super) fn restore_vtab_cursor(
+        &mut self,
+        id: VirtualCursorId,
+        cursor: Box<dyn RuntimeVtabCursor>,
+    ) -> DbResult<()> {
+        self.vtabs.callback_depth -= 1;
         let i = self.vtab_cursor_slot(id)?;
         self.vtabs.cursors[i].cursor = Some(cursor);
-        result
+        Ok(())
     }
 
     pub(super) fn close_vtab_cursor(&mut self, id: VirtualCursorId) -> DbResult<ResultCode> {

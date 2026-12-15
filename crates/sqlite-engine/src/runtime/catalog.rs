@@ -57,13 +57,6 @@ fn stale() -> DbError {
     )
 }
 
-fn check_vtab_plan(plan: compiler::VtabPlan) -> DbResult<compiler::VtabPlan> {
-    if plan.usage.iter().any(|usage| usage.all_in) {
-        return Err(unsupported("virtual table dispatch does not support all-at-once IN lists"));
-    }
-    Ok(plan)
-}
-
 fn append<T>(entries: &mut Vec<Option<T>>, entry: T) -> DbResult<u32> {
     let id = u32::try_from(entries.len())
         .map_err(|_| DbError::new(ResultCode::FULL, "catalog ID space exhausted"))?;
@@ -994,14 +987,14 @@ impl CompileHost for ConnectionRuntime {
         request: compiler::VtabPlanRequest<'_>,
     ) -> DbResult<compiler::VtabPlan> {
         let table = self.vtab_instance(id)?;
-        self.with_vtab_callback(|runtime| table.best_index(runtime, &request)).and_then(check_vtab_plan)
+        self.with_vtab_callback(|runtime| table.best_index(runtime, &request))
     }
 
     fn best_index_scoped(
         &mut self, id: VirtualTableId, attempt: &VtabPlanAttempt<'_>,
     ) -> DbResult<compiler::VtabPlan> {
         let table = self.vtab_instance(id)?;
-        self.with_vtab_callback(|runtime| table.best_index_scoped(runtime, attempt)).and_then(check_vtab_plan)
+        self.with_vtab_callback(|runtime| table.best_index_scoped(runtime, attempt))
     }
 
     fn vtab_risk(&self, id: VirtualTableId) -> DbResult<VtabRisk> {

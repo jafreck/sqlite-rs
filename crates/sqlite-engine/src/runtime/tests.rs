@@ -3385,6 +3385,51 @@ fn fts5_indexes_and_reconnects_native_sql_documents() {
 }
 
 #[test]
+fn fts5vocab_reads_pending_index_writes_and_releases_the_source_cursor() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE VIRTUAL TABLE docs USING fts5(body);
+                   CREATE VIRTUAL TABLE vocab USING fts5vocab(docs, 'row');
+                   BEGIN;
+                   INSERT INTO docs VALUES ('apple apple banana'), ('apple cherry');"),
+            None,
+        )
+        .unwrap();
+    let mut rows = Vec::new();
+    runtime
+        .exec(
+            Some(b"SELECT term, doc, cnt FROM vocab WHERE term < 'cherry' ORDER BY term"),
+            Some(&mut |_, _, row| {
+                let [term, doc, count] = row.unwrap() else {
+                    panic!("expected term, document count and occurrence count")
+                };
+                rows.push([term, doc, count].map(|value| value.clone().unwrap()));
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            [b"apple".as_slice(), b"2", b"3"],
+            [b"banana".as_slice(), b"1", b"1"],
+        ],
+    );
+    runtime
+        .exec(Some(b"COMMIT; DROP TABLE docs;"), None)
+        .unwrap();
+    let error = runtime
+        .exec(Some(b"SELECT * FROM vocab"), None)
+        .unwrap_err();
+    assert_eq!(error.code, ResultCode::ERROR);
+    assert_eq!(error.message_bytes(), b"no such fts5 table: main.docs");
+    runtime.exec(Some(b"DROP TABLE vocab"), None).unwrap();
+    assert_eq!(runtime.close(), ResultCode::OK);
+    assert!(runtime.is_closed());
+}
+
+#[test]
 fn renaming_a_populated_fts5_table_does_not_leave_shadow_statements_open() {
     let mut runtime = memory();
     runtime
@@ -3465,8 +3510,11 @@ fn rtree_reconnects_from_the_catalog_and_drops_its_shadows() {
 
 #[test]
 fn adapter_module_resolves_a_hidden_argument_and_runs_reentrant_sql() {
-    use crate::virtual_tables::{RuntimeVtabCursor, RuntimeVtabModule, RuntimeVtabTable};
+    use crate::virtual_tables::{
+        RuntimeVtabCursor, RuntimeVtabFilterHost, RuntimeVtabModule, RuntimeVtabTable,
+    };
     use crate::vtab::{Constructor, VtabCall, VtabMethods, VtabRegistration};
+    use compiler::whereint::VtabPlanAttempt;
     use compiler::{VtabConstraintUse, VtabPlan, VtabPlanRequest};
     use core::sqliteint::VirtualTableId;
     use std::num::NonZeroU32;
@@ -3475,6 +3523,18 @@ fn adapter_module_resolves_a_hidden_argument_and_runs_reentrant_sql() {
     struct Cursor {
         events: Arc<Mutex<Vec<&'static str>>>,
         row: Option<i64>,
+    }
+
+    fn double_input(host: &mut ConnectionRuntime, input: &Mem<'static>) -> DbResult<i64> {
+        let value = input.as_integer().expect("expected scalar integer");
+        let stmt = SqlHost::prepare(host, b"SELECT ?1 * 2", PrepareFlags::default())?.unwrap();
+        SqlHost::bind(host, stmt, 1, &Value::Integer(value))?;
+        assert_eq!(SqlHost::step(host, stmt)?, StepOutcome::Row);
+        let Value::Integer(row) = *SqlHost::column(host, stmt, 0)? else {
+            panic!("expected integer")
+        };
+        SqlHost::finalize(host, stmt)?;
+        Ok(row)
     }
 
     impl RuntimeVtabModule for Adapter {
@@ -3487,7 +3547,7 @@ fn adapter_module_resolves_a_hidden_argument_and_runs_reentrant_sql() {
         ) -> DbResult<Arc<dyn RuntimeVtabTable>> {
             assert!(!create);
             assert_eq!(args, [b"adapter".as_slice(), b"main", b"adapter"]);
-            host.declare_virtual_table(b"CREATE TABLE x(result, input HIDDEN)")?;
+            host.declare_virtual_table(b"CREATE TABLE x(result, input HIDDEN, items HIDDEN)")?;
             self.0.lock().unwrap().push("connect");
             Ok(Arc::new(Adapter(Arc::clone(&self.0))))
         }
@@ -3517,6 +3577,31 @@ fn adapter_module_resolves_a_hidden_argument_and_runs_reentrant_sql() {
             })
         }
 
+        fn best_index_scoped(
+            &self,
+            host: &mut ConnectionRuntime,
+            attempt: &VtabPlanAttempt<'_>,
+        ) -> DbResult<VtabPlan> {
+            let request = attempt.request();
+            let mut plan = self.best_index(host, request)?;
+            let items = request.constraints.iter().enumerate().position(|(i, term)| {
+                term.column == 2 && term.usable && attempt.in_constraint(i, Some(true))
+            });
+            if let Some(items) = items {
+                for usage in plan.usage.iter_mut().filter(|usage| usage.argument.is_some()) {
+                    usage.argument = NonZeroU32::new(2);
+                }
+                plan.usage[items] = VtabConstraintUse {
+                    argument: NonZeroU32::new(1),
+                    omit: true,
+                    all_in: true,
+                };
+                plan.index_number = 2;
+                plan.index_string = Some(Box::from(b"items first".as_slice()));
+            }
+            Ok(plan)
+        }
+
         fn open(&self, _: &mut ConnectionRuntime) -> DbResult<Box<dyn RuntimeVtabCursor>> {
             self.0.lock().unwrap().push("open");
             Ok(Box::new(Cursor { events: Arc::clone(&self.0), row: None }))
@@ -3539,14 +3624,34 @@ fn adapter_module_resolves_a_hidden_argument_and_runs_reentrant_sql() {
         ) -> DbResult<()> {
             assert_eq!(index, 1);
             let [input] = args else { panic!("expected one argument") };
-            let stmt = SqlHost::prepare(host, b"SELECT ?1 * 2", PrepareFlags::default())?.unwrap();
-            SqlHost::bind(host, stmt, 1, &Value::Integer(input.int_value()))?;
-            assert_eq!(SqlHost::step(host, stmt)?, StepOutcome::Row);
-            let Value::Integer(row) = *SqlHost::column(host, stmt, 0)? else { panic!("expected integer") };
-            SqlHost::finalize(host, stmt)?;
+            self.row = Some(double_input(host, input)?);
+            Ok(())
+        }
+
+        fn filter_with_in(
+            &mut self,
+            host: &mut dyn RuntimeVtabFilterHost,
+            index: i32,
+            plan: Option<&[u8]>,
+            args: &mut [Mem<'static>],
+        ) -> DbResult<()> {
+            assert_eq!((index, plan), (2, Some(b"items first".as_slice())));
+            let [items, input] = args else {
+                panic!("expected IN list followed by scalar")
+            };
+            let mut value = Mem::default();
+            let mut present = host.in_value(items, true, &mut value)?;
+            let mut row = double_input(host.runtime(), input)?;
+            while present {
+                // Include NULL in the result to distinguish it from list exhaustion.
+                row += value.as_integer().unwrap_or(100);
+                present = host.in_value(items, false, &mut value)?;
+            }
+            self.events.lock().unwrap().push("list filter");
             self.row = Some(row);
             Ok(())
         }
+
         fn next(&mut self, _: &mut ConnectionRuntime) -> DbResult<()> {
             self.row = None;
             Ok(())
@@ -3590,9 +3695,30 @@ fn adapter_module_resolves_a_hidden_argument_and_runs_reentrant_sql() {
     assert_eq!(SqlHost::step(&mut runtime, stmt).unwrap(), StepOutcome::Row);
     assert_eq!(SqlHost::column(&runtime, stmt, 0).unwrap(), &Value::Integer(12));
     runtime.finalize(stmt).unwrap();
+    for (sql, expected) in [
+        (
+            b"SELECT result FROM adapter WHERE input IN (8, NULL, 3, 8) ORDER BY result".as_slice(),
+            &[6, 16][..],
+        ),
+        (
+            b"SELECT result FROM adapter WHERE input = 6 AND items IN (9, NULL, 4, 9)",
+            &[125],
+        ),
+    ] {
+        let stmt = SqlHost::prepare(&mut runtime, sql, PrepareFlags::default()).unwrap().unwrap();
+        for &value in expected {
+            assert_eq!(SqlHost::step(&mut runtime, stmt).unwrap(), StepOutcome::Row);
+            assert_eq!(SqlHost::column(&runtime, stmt, 0).unwrap(), &Value::Integer(value));
+        }
+        assert_eq!(SqlHost::step(&mut runtime, stmt).unwrap(), StepOutcome::Done);
+        runtime.finalize(stmt).unwrap();
+    }
     runtime.register_virtual_table_module(b"ADAPTER", None).unwrap();
     assert!(SqlHost::prepare(&mut runtime, sql, PrepareFlags::default()).is_err());
-    assert_eq!(*events.lock().unwrap(), ["connect", "open", "close", "disconnect"]);
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["connect", "open", "close", "open", "close", "open", "list filter", "close", "disconnect"],
+    );
 }
 
 #[test]
