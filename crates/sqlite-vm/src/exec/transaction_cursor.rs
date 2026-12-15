@@ -412,9 +412,12 @@ fn halt_after_fk_check(host: &mut dyn TransactionCursorServices, change: Autocom
         },
         Ok(()) => {
             host.stage_autocommit(change);
-            Flow::Halt {
-                error: None,
-                action: ConflictAction::None,
+            match change {
+                AutocommitChange::Set(_) => Flow::Halt {
+                    error: None,
+                    action: ConflictAction::None,
+                },
+                AutocommitChange::ReleaseTransactionSavepoint => Flow::HaltForSavepointRelease,
             }
         }
     }

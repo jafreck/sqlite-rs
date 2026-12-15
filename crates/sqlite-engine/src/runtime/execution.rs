@@ -261,21 +261,21 @@ impl<'a, 'guard> NativeVm<'a, 'guard> {
     }
 
     fn commit(&mut self, keep_read: bool, message: &mut Option<Cow<'static, [u8]>>) -> DbResult<()> {
-        let db = &self.runtime.db;
-        vdbeaux::check_fk_deferred((db.deferred_constraints, db.deferred_immediate_constraints))?;
         if self.runtime.db.flags.contains(ConnectionFlags::CORRUPT_READONLY) {
             return Err(DbError::new(ResultCode::CORRUPT, "database disk image is malformed"));
         }
-        vdbeaux::commit(&mut LiveCommit {
-            runtime: self.runtime,
-            admission: self.scope.admission,
-            guard: None,
-            statement: self.id,
-            keep_read,
-            databases: std::array::from_fn(|_| None),
+        vdbeaux::commit_with_statement_message(
+            &mut LiveCommit {
+                runtime: self.runtime,
+                admission: self.scope.admission,
+                guard: None,
+                statement: self.id,
+                keep_read,
+                databases: std::array::from_fn(|_| None),
+                random_error: None,
+            },
             message,
-            random_error: None,
-        })?;
+        )?;
         let db = &mut self.runtime.db;
         db.deferred_constraints = 0;
         db.deferred_immediate_constraints = 0;
@@ -317,7 +317,6 @@ struct LiveCommit<'a, 'guard> {
     statement: StatementId,
     keep_read: bool,
     databases: [Option<(CommitDatabase, Arc<PagerFilenames>)>; SQLITE_MAX_DB],
-    message: &'a mut Option<Cow<'static, [u8]>>,
     random_error: Option<DbError>,
 }
 
@@ -355,14 +354,7 @@ impl CommitServices for LiveCommit<'_, '_> {
     type Journal = LiveSuperJournal;
 
     fn virtual_sync(&mut self, message: &mut Option<Cow<'static, [u8]>>) -> DbResult<()> {
-        let result = vtab::sqlite3_vtab_sync_with_message(self.runtime, self.statement, self.message);
-        if let Some(diagnostic) = self.message.as_ref() {
-            *message = Some(match diagnostic {
-                Cow::Borrowed(bytes) => Cow::Borrowed(bytes),
-                Cow::Owned(bytes) => Cow::Owned(copy_bytes(bytes)?),
-            });
-        }
-        result?;
+        vtab::sqlite3_vtab_sync_with_message(self.runtime, self.statement, message)?;
         // xSync may attach a database that was not in the VM's original admission.
         let guard = self.admission.enter_all()?;
         let db = &self.runtime.db;
@@ -525,6 +517,9 @@ impl VmHost for NativeVm<'_, '_> {
     }
     fn capture_system_error(&mut self, code: ResultCode) {
         self.runtime.system_error(code);
+    }
+    fn report_corrupt_filesystem(&mut self) {
+        crate::main::part_02::corrupt_error(line!() as i32);
     }
     fn protect_corrupt_transaction(&mut self) {
         self.sync_transaction();
@@ -798,10 +793,18 @@ impl VmHost for NativeVm<'_, '_> {
             if can_commit {
                 if try_commit {
                     let mut message = None;
-                    match self.commit(self.other_reader(), &mut message) {
+                    let db = &self.runtime.db;
+                    let deferred_fk = vdbeaux::check_fk_deferred((
+                        db.deferred_constraints,
+                        db.deferred_immediate_constraints,
+                    ));
+                    let preserve_message = deferred_fk.is_ok();
+                    match deferred_fk.and_then(|()| self.commit(self.other_reader(), &mut message)) {
                         Err(error) if error.code == ResultCode::BUSY && read_only => {
-                            let retry = if message.is_some() {
-                                HaltOutcome::RetryWithMessage(error)
+                            let retry = if let Some(message) = message {
+                                HaltOutcome::RetryWithMessage(DbError::from_bytes(
+                                    error.code, message,
+                                ))
                             } else {
                                 HaltOutcome::Retry(error)
                             };
@@ -815,7 +818,13 @@ impl VmHost for NativeVm<'_, '_> {
                             DiagnosticHost::system_error(self.runtime, error.code);
                             self.rollback(ResultCode::OK);
                             rolled_back = true;
-                            outcome = HaltOutcome::ReplaceError(error);
+                            outcome = if let Some(message) = message {
+                                HaltOutcome::ReplaceError(DbError::from_bytes(error.code, message))
+                            } else if preserve_message {
+                                HaltOutcome::ReplaceErrorPreservingMessage(error)
+                            } else {
+                                HaltOutcome::ReplaceError(error)
+                            };
                         }
                         Ok(()) => {
                             self.runtime.db.db_flags.remove(DbFlags::SCHEMA_CHANGE);
@@ -1556,14 +1565,23 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
         })
     }
     fn index_access(&mut self, source: BtreeSource) -> DbResult<IndexAccess<'_>> {
+        self.index_insert_access(source).map(|(access, _)| access)
+    }
+    fn index_insert_access(
+        &mut self,
+        source: BtreeSource,
+    ) -> DbResult<(IndexAccess<'_>, Option<&mut BusyHandler>)> {
         if let BtreeSource::Transient(id) = source {
             let tree = self.runtime.transient_trees.iter_mut().find(|tree| tree.id() == id)
                 .ok_or_else(missing_transient)?;
-            return Ok(IndexAccess {
-                tree,
-                guard: self.scope.transient_guard()?,
-                records: &self.runtime.db.collations,
-            });
+            return Ok((
+                IndexAccess {
+                    tree,
+                    guard: self.scope.transient_guard()?,
+                    records: &self.runtime.db.collations,
+                },
+                None,
+            ));
         }
         let BtreeSource::Database(db) = source else {
             return Err(missing_transient());
@@ -1574,11 +1592,14 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
             .get_mut(db.index())
             .and_then(Option::as_mut)
             .ok_or_else(|| unsupported("database has no B-tree"))?;
-        Ok(IndexAccess {
-            tree,
-            guard: self.scope.guard(),
-            records: &conn.collations,
-        })
+        Ok((
+            IndexAccess {
+                tree,
+                guard: self.scope.guard(),
+                records: &conn.collations,
+            },
+            Some(&mut conn.busy),
+        ))
     }
     fn integrity_access(&mut self, db: DbId, max_errors: i32) -> DbResult<IntegrityAccess<'_>> {
         Ok(IntegrityAccess {
@@ -1589,9 +1610,10 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
     }
     fn index_fallback(&self, id: IndexId) -> DbResult<IndexFallback> {
         let index = self.runtime.index(id)?;
+        let table = self.runtime.table(index.table)?;
         Ok(IndexFallback {
             columns: index.columns.len(),
-            approximate: 0,
+            approximate: vm::vdbeaux::part_02::index_expression_mask(index, table)?,
         })
     }
     fn ddl_activity(&self) -> DdlActivity {

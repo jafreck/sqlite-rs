@@ -1,6 +1,7 @@
 //! Cursor operations used by the B-tree facade and the mutation code.
 
 use super::page::{self, corrupt, get_and_init_page, IndexRecordOps};
+use super::transaction::with_pager_busy;
 use super::{BtCursor, Btree, CursorPosition, BTREE_FORDELETE, BTREE_SINGLE, BTREE_WRCSR};
 use crate::btmutex::{BtreeGuard, BtreeLocks};
 use crate::btreeint::{
@@ -10,7 +11,7 @@ use crate::btreeint::{
     BTS_READ_ONLY, PTRMAP_BTREE, PTRMAP_OVERFLOW2, PTRMAP_ROOTPAGE,
 };
 use crate::pager::{lock_database_file, DbPage, Pgno, PAGER_GET_READONLY};
-use core::sqliteint::{DbError, DbResult, KeyInfo, ResultCode, UnpackedRecord};
+use core::sqliteint::{BusyHandler, DbError, DbResult, KeyInfo, ResultCode, UnpackedRecord};
 use core::util::{get_varint, varint_value};
 use core::vdbemem::PayloadReader;
 use std::cell::RefCell;
@@ -1435,16 +1436,37 @@ fn local_index_cell_fits(page: &MemPage, index: u16, bytes: &[u8]) -> bool {
 
 // The last-page probe is only defined for small local records. The full
 // search also parses and loads records that cross an overflow boundary.
+struct IndexSeek<'a, 'guard> {
+    tree: &'a Btree,
+    guard: &'a BtreeGuard<'guard>,
+    cursor: &'a BtCursor,
+    busy: Option<&'a mut BusyHandler>,
+}
+
+impl IndexSeek<'_, '_> {
+    fn access<T>(
+        &mut self,
+        operation: impl FnOnce(&mut BtSharedState, &mut CursorData) -> DbResult<T>,
+    ) -> DbResult<T> {
+        if self.busy.is_none() {
+            return with_cursor_state(self.tree, self.cursor, operation);
+        }
+        with_pager_busy(self.tree, self.guard, self.busy.as_deref_mut(), |shared| {
+            let mut data = self.cursor.data.lock().expect("B-tree cursor lock");
+            operation(shared, &mut data)
+        })
+    }
+}
+
 fn index_cell_compare(
-    tree: &Btree,
-    cursor: &BtCursor,
+    seek: &mut IndexSeek<'_, '_>,
     index: u16,
     key: &mut UnpackedRecord<'_>,
     compare: &mut RecordCompare<'_>,
     record: &mut Vec<u8>,
     local_only: bool,
 ) -> DbResult<Option<Ordering>> {
-    let page = with_cursor_state(tree, cursor, |shared, data| {
+    let page = seek.access(|shared, data| {
         set_index(data, index)?;
         if !is_valid(data) {
             return Err(corrupt("cursor is not positioned on a row"));
@@ -1494,7 +1516,7 @@ fn index_cell_compare(
             None => Ok(order),
             Some(code) => Err(DbError::new(code, "B-tree index key comparison failed")),
         });
-    with_cursor_state(tree, cursor, |shared, data| {
+    seek.access(|shared, data| {
         if let CursorState::Fault(error) = &data.state {
             return Err(error.clone());
         }
@@ -1541,6 +1563,18 @@ pub(super) fn seek_index(
     load: LoadPage,
     compare: &mut RecordCompare<'_>,
 ) -> DbResult<Ordering> {
+    seek_index_with_busy(tree, guard, cursor, key, load, compare, None)
+}
+
+pub(super) fn seek_index_with_busy(
+    tree: &Btree,
+    guard: &BtreeGuard<'_>,
+    cursor: &mut BtCursor,
+    key: &mut UnpackedRecord<'_>,
+    load: LoadPage,
+    compare: &mut RecordCompare<'_>,
+    busy: Option<&mut BusyHandler>,
+) -> DbResult<Ordering> {
     check_cursor(tree, guard, cursor)?;
     let (last_cell, probe_first) = with_cursor_state(tree, cursor, |_, data| {
         if data.key_info.is_none() {
@@ -1557,21 +1591,27 @@ pub(super) fn seek_index(
             (page.index.checked_add(1) == Some(page.page.cell_count)).then_some(page.index);
         Ok((last_cell, data.path.pages().len() > 1))
     })?;
+    let mut seek = IndexSeek {
+        tree,
+        guard,
+        cursor,
+        busy,
+    };
     key.error = None;
     let mut record = Vec::new();
     if let Some(index) = last_cell {
         if let Some(order @ (Ordering::Less | Ordering::Equal)) =
-            index_cell_compare(tree, cursor, index, key, compare, &mut record, true)?
+            index_cell_compare(&mut seek, index, key, compare, &mut record, true)?
         {
             return Ok(order);
         }
     }
     let at_last_page = probe_first
         && matches!(
-            index_cell_compare(tree, cursor, 0, key, compare, &mut record, true)?,
+            index_cell_compare(&mut seek, 0, key, compare, &mut record, true)?,
             Some(Ordering::Less | Ordering::Equal)
         );
-    if with_cursor_state(tree, cursor, |shared, data| {
+    if seek.access(|shared, data| {
         if at_last_page {
             data.flags &= !BTCF_AT_LAST;
             Ok(CursorPosition::Row)
@@ -1588,14 +1628,14 @@ pub(super) fn seek_index(
             Ok::<_, DbError>((page.cell_count, page.leaf))
         })?;
         let (index, child, result) = search_page(count, false, |index| {
-            index_cell_compare(tree, cursor, index, key, compare, &mut record, false)?
+            index_cell_compare(&mut seek, index, key, compare, &mut record, false)?
                 .ok_or_else(|| corrupt("missing B-tree index comparison"))
         })?;
         if leaf || result == Ordering::Equal {
             with_cursor_state(tree, cursor, |_, data| set_index(data, index))?;
             break Ok(result);
         }
-        with_cursor_state(tree, cursor, |shared, data| {
+        seek.access(|shared, data| {
             move_to_child(shared, data, child, load)
         })?;
     })();
@@ -2279,8 +2319,18 @@ mod tests {
             key.equality_seen = true;
             Ok(Ordering::Equal)
         };
+        let mut busy = BusyHandler::new(Some(Box::new(|_| panic!("unexpected lock contention"))));
         assert_eq!(
-            seek_index(&tree, &guard, &mut cursor, &mut key, load, &mut compare).unwrap(),
+            seek_index_with_busy(
+                &tree,
+                &guard,
+                &mut cursor,
+                &mut key,
+                load,
+                &mut compare,
+                Some(&mut busy),
+            )
+            .unwrap(),
             Ordering::Equal
         );
         assert!(key.equality_seen);

@@ -927,6 +927,7 @@ fn seek_index_key(
     encoded: &[u8],
     unpacked: &[Value],
     ops: Option<IndexRecordOps<'_>>,
+    busy: Option<&mut BusyHandler>,
 ) -> DbResult<Ordering> {
     let ops = ops.ok_or_else(|| misuse("index insert requires record operations"))?;
     let info = cursor
@@ -965,13 +966,14 @@ fn seek_index_key(
         error: None,
         equality_seen: false,
     };
-    cursor::seek_index(
+    cursor::seek_index_with_busy(
         tree,
         guard,
         cursor,
         &mut key,
         get_and_init_page,
         ops.compare,
+        busy,
     )
 }
 
@@ -1159,7 +1161,7 @@ pub fn insert_with_busy(
     payload: &BtreePayload<'_>,
     hint: InsertHint,
     index_ops: Option<IndexRecordOps<'_>>,
-    busy: Option<&mut BusyHandler>,
+    mut busy: Option<&mut BusyHandler>,
 ) -> DbResult<()> {
     let InsertHint {
         flags,
@@ -1170,19 +1172,22 @@ pub fn insert_with_busy(
         return Err(misuse("invalid B-tree insert flags"));
     }
     with_page_diagnostics(|| {
-        let (search_index, overwrite_table) = {
-            let mut shared = tree.shared.state.lock().expect("B-tree data lock");
-            let (root, multiple) = {
-                let data = handle.data.lock().expect("B-tree cursor lock");
-                require_write_cursor(tree, &shared, &data)?;
-                if data.key_info.is_none() != matches!(payload, BtreePayload::Table { .. }) {
-                    return Err(misuse("payload does not match B-tree cursor type"));
-                }
-                (data.root, data.flags & BTCF_MULTIPLE != 0)
-            };
-            if multiple {
-                save_all_cursors(&mut shared, root, Some(&handle.data))?;
+        let (root, multiple) = {
+            let shared = tree.shared.state.lock()?;
+            let data = handle.data.lock().expect("B-tree cursor lock");
+            require_write_cursor(tree, &shared, &data)?;
+            if data.key_info.is_none() != matches!(payload, BtreePayload::Table { .. }) {
+                return Err(misuse("payload does not match B-tree cursor type"));
             }
+            (data.root, data.flags & BTCF_MULTIPLE != 0)
+        };
+        if multiple {
+            with_pager_busy(tree, guard, busy.as_deref_mut(), |shared| {
+                save_all_cursors(shared, root, Some(&handle.data))
+            })?;
+        }
+        let (search_index, overwrite_table) = {
+            let mut shared = tree.shared.state.lock()?;
             if let BtreePayload::Table { rowid, .. } = *payload {
                 if tree.state.has_incrblob_cursor {
                     invalidate_incrblob_cursors(&shared, &mut tree.state, root, rowid, false)?;
@@ -1223,7 +1228,9 @@ pub fn insert_with_busy(
             else {
                 return Err(misuse("expected an index key"));
             };
-            order = seek_index_key(tree, guard, handle, encoded_key, unpacked_key, index_ops)?;
+            order = seek_index_key(
+                tree, guard, handle, encoded_key, unpacked_key, index_ops, busy.as_deref_mut(),
+            )?;
         }
         with_pager_busy(tree, guard, busy, |shared| {
             let mut data = handle.data.lock().expect("B-tree cursor lock");

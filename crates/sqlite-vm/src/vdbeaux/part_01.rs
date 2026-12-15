@@ -823,7 +823,7 @@ pub fn commit(host: &mut impl CommitServices) -> DbResult<()> {
     })
 }
 
-fn commit_with_statement_message(
+pub fn commit_with_statement_message(
     host: &mut impl CommitServices,
     statement_message: &mut Option<Cow<'static, [u8]>>,
 ) -> DbResult<()> {

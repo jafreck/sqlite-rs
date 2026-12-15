@@ -93,6 +93,8 @@ pub enum HaltOutcome {
     /// The finalization result supersedes the incoming statement result.
     /// This includes a statement-savepoint close error after SQLITE_CONSTRAINT.
     ReplaceError(DbError),
+    /// Replace the result code, using this error's text only as a fallback.
+    ReplaceErrorPreservingMessage(DbError),
     /// Import a statement diagnostic without changing the result code.
     ReplaceMessage(Cow<'static, [u8]>),
     /// Cleanup failed, but must not displace an existing statement error.

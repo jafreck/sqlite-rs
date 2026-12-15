@@ -6,8 +6,8 @@
 use std::{cmp::Ordering, num::NonZeroU16, sync::Arc};
 
 use core::sqliteint::{
-    CursorId, DbError, DbId, DbResult, Encoding, IndexId, KeyInfo, Pc, Register, ResultCode,
-    UnpackedRecord, Value, OPFLAG_NCHANGE, OPFLAG_USESEEKRESULT,
+    BusyHandler, CursorId, DbError, DbId, DbResult, Encoding, IndexId, KeyInfo, Pc, Register,
+    ResultCode, UnpackedRecord, Value, OPFLAG_NCHANGE, OPFLAG_USESEEKRESULT,
 };
 use core::util::log_est;
 use core::vdbemem::{ByteLength, ByteSource, Mem};
@@ -207,6 +207,12 @@ pub trait SorterIndexSchemaHost: VmHost {
         run: &mut IndexSourceRun<'_>,
     ) -> DbResult<()>;
     fn index_access(&mut self, source: BtreeSource) -> DbResult<IndexAccess<'_>>;
+    fn index_insert_access(
+        &mut self,
+        source: BtreeSource,
+    ) -> DbResult<(IndexAccess<'_>, Option<&mut BusyHandler>)> {
+        Ok((self.index_access(source)?, None))
+    }
     fn integrity_access(&mut self, db: DbId, max_errors: i32) -> DbResult<IntegrityAccess<'_>>;
     fn index_fallback(&self, id: IndexId) -> DbResult<IndexFallback>;
     fn ddl_activity(&self) -> DdlActivity;
@@ -1027,13 +1033,16 @@ fn index(
                 Ordering::Equal
             };
             let result = with_index_source(host, source, |host| {
-                let IndexAccess {
-                    tree,
-                    guard,
-                    records,
-                } = host.index_access(source)?;
+                let (
+                    IndexAccess {
+                        tree,
+                        guard,
+                        records,
+                    },
+                    busy,
+                ) = host.index_insert_access(source)?;
                 with_index_ops(records, |ops| {
-                    mutation::insert(
+                    mutation::insert_with_busy(
                         tree,
                         guard,
                         cursor,
@@ -1043,6 +1052,7 @@ fn index(
                         },
                         InsertHint { flags, seek },
                         Some(ops),
+                        busy,
                     )
                 })
             });

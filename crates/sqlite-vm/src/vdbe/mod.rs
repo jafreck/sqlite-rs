@@ -87,6 +87,7 @@ pub enum Flow {
         error: Option<DbError>,
         action: ConflictAction,
     },
+    HaltForSavepointRelease,
     HaltWithoutMessage {
         code: ResultCode,
         action: ConflictAction,
@@ -1085,6 +1086,15 @@ impl VmState {
                 }
                 return Ok(Some(self.halt(host, site, error.map(Into::into), action)));
             }
+            Flow::HaltForSavepointRelease => {
+                let outcome = self.halt(host, site, None, ConflictAction::None);
+                return Ok(Some(match outcome {
+                    // The host has restored autocommit. Run the abort effects
+                    // on the failed release without finalizing it a second time.
+                    Exit::Failure(error, _) => self.abort(host, site, error),
+                    outcome => outcome,
+                }));
+            }
             Flow::HaltWithoutMessage { code, action } => {
                 self.statement_diagnostic = None;
                 self.log_statement_abort(host, site, &DbError::new(code, ""));
@@ -1376,6 +1386,16 @@ impl VmState {
                 return Exit::Busy(self.suspend(busy, action, self.frame.pc));
             }
             Ok(HaltOutcome::ReplaceError(replacement)) => {
+                host.report_abort(site, &replacement);
+                error = Some(replacement.into());
+            }
+            Ok(HaltOutcome::ReplaceErrorPreservingMessage(fallback)) => {
+                let code = fallback.code;
+                let mut replacement = match error {
+                    Some(AbortError::Diagnostic(diagnostic)) => diagnostic,
+                    _ => self.statement_diagnostic.take().unwrap_or(fallback),
+                };
+                replacement.code = code;
                 host.report_abort(site, &replacement);
                 error = Some(replacement.into());
             }

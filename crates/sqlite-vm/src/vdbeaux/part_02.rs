@@ -637,7 +637,7 @@ pub fn cursor_restore(
     Ok(())
 }
 
-fn index_expression_mask(index: &Index, table: &Table) -> DbResult<u64> {
+pub fn index_expression_mask(index: &Index, table: &Table) -> DbResult<u64> {
     let mut mask = 0;
     for (position, column) in index.columns.iter().take(u64::BITS as usize).enumerate() {
         let indexed_expression = match *column {

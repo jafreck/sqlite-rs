@@ -378,11 +378,19 @@ fn live_busy_close_preserves_a_prepared_virtual_table_scan() {
 
 #[test]
 fn live_commit_lock_precedes_hook_and_busy_preserves_successful_xsync_diagnostic() {
+    for veto in [false, true] {
+        check_commit_lock_xsync_retry(veto);
+    }
+}
+
+fn check_commit_lock_xsync_retry(veto: bool) {
     use crate::vtab::VtabCall;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    const CONSTRAINT_COMMITHOOK: ResultCode = ResultCode(ResultCode::CONSTRAINT.0 | (2 << 8));
     let file = RuntimeTestFile::new("commit-lock");
     let mut writer = file.open(6);
+    writer.connection_mut().set_extended_results(true);
     let mut reader = file.open(6);
     let probe = transaction_probe(&mut writer);
     writer.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(1)"), None).unwrap();
@@ -392,7 +400,7 @@ fn live_commit_lock_precedes_hook_and_busy_preserves_successful_xsync_diagnostic
     let hook_calls = Arc::clone(&hooks);
     super::super::sqlite3_commit_hook(writer.connection_mut(), Some(Arc::new(move || {
         hook_calls.fetch_add(1, Ordering::Relaxed);
-        false
+        veto
     })));
     let busy = Arc::new(AtomicUsize::new(0));
     let busy_calls = Arc::clone(&busy);
@@ -414,12 +422,23 @@ fn live_commit_lock_precedes_hook_and_busy_preserves_successful_xsync_diagnostic
     }
 
     reader.finalize(stmt).unwrap();
-    assert_eq!(writer.step(commit).unwrap(), StepOutcome::Done);
-    writer.finalize(commit).unwrap();
+    let final_call = if veto {
+        let error = writer.step(commit).unwrap_err();
+        assert_eq!(error.code, CONSTRAINT_COMMITHOOK);
+        assert_eq!(error.message_bytes(), b"sync detail \xff");
+        assert_eq!(sqlite3_extended_errcode(Some(writer.connection())), CONSTRAINT_COMMITHOOK);
+        assert_eq!(sqlite3_errmsg(Some(writer.connection())), b"sync detail \xff");
+        assert_eq!(writer.finalize(commit).unwrap_err().code, CONSTRAINT_COMMITHOOK);
+        VtabCall::Rollback
+    } else {
+        assert_eq!(writer.step(commit).unwrap(), StepOutcome::Done);
+        writer.finalize(commit).unwrap();
+        VtabCall::Commit
+    };
     assert_eq!(hooks.load(Ordering::Relaxed), 1);
     assert_eq!(
         *probe.calls.lock().unwrap(),
-        [VtabCall::Begin, VtabCall::Sync, VtabCall::Sync, VtabCall::Sync, VtabCall::Commit]
+        [VtabCall::Begin, VtabCall::Sync, VtabCall::Sync, VtabCall::Sync, final_call]
     );
     assert_eq!(writer.close(), ResultCode::OK);
     assert_eq!(reader.close(), ResultCode::OK);
@@ -427,14 +446,20 @@ fn live_commit_lock_precedes_hook_and_busy_preserves_successful_xsync_diagnostic
 
 #[test]
 fn live_insert_calls_busy_handler_during_rollback_journal_spill() {
+    for storage in ["", " WITHOUT ROWID"] {
+        check_insert_spill_busy_handler(storage);
+    }
+}
+
+fn check_insert_spill_busy_handler(storage: &str) {
     let file = RuntimeTestFile::new("insert-spill");
     let mut writer = file.open(6);
+    let setup = format!(
+        "PRAGMA page_size=1024; PRAGMA cache_size=8;
+         CREATE TABLE t(id INTEGER PRIMARY KEY, x){storage}; INSERT INTO t VALUES(1,1); BEGIN;"
+    );
     writer
-        .exec(
-            Some(b"PRAGMA page_size=1024; PRAGMA cache_size=8;
-                   CREATE TABLE t(x); INSERT INTO t VALUES(1); BEGIN;"),
-            None,
-        )
+        .exec(Some(setup.as_bytes()), None)
         .unwrap();
     let mut reader = file.open(6);
     let read = reader.prepare_v2(Some(b"SELECT x FROM t"), -1).unwrap().statement.unwrap();
@@ -448,11 +473,11 @@ fn live_insert_calls_busy_handler_during_rollback_journal_spill() {
     writer
         .exec(
             Some(b"WITH s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<32)
-                   INSERT INTO t SELECT zeroblob(900) FROM s;"),
+                   INSERT INTO t SELECT i+1, zeroblob(900) FROM s;"),
             None,
         )
         .unwrap();
-    assert_eq!(calls.lock().unwrap().first(), Some(&0));
+    assert_eq!(calls.lock().unwrap().first(), Some(&0), "{storage}");
     assert!(!writer.connection().auto_commit);
     reader.finalize(read).unwrap();
     writer.exec(Some(b"COMMIT"), None).unwrap();
@@ -460,15 +485,13 @@ fn live_insert_calls_busy_handler_during_rollback_journal_spill() {
     assert_eq!(reader.close(), ResultCode::OK);
 }
 
-#[test]
-fn live_corrupt_read_protects_the_open_transaction_until_rollback() {
+fn damage_runtime_test_table(file: &RuntimeTestFile) {
     use std::os::unix::fs::FileExt;
 
-    let file = RuntimeTestFile::new("corrupt-read");
     let mut db = file.open(6);
     db.exec(
         Some(b"PRAGMA page_size=1024; CREATE TABLE damaged(x); INSERT INTO damaged VALUES(1);
-               CREATE TABLE healthy(x);"),
+               CREATE TABLE healthy(x); INSERT INTO healthy VALUES(1);"),
         None,
     )
     .unwrap();
@@ -486,7 +509,12 @@ fn live_corrupt_read_protects_the_open_transaction_until_rollback() {
         .unwrap()
         .write_all_at(&[0], (root as u64 - 1) * 1024)
         .unwrap();
+}
 
+#[test]
+fn live_corrupt_read_protects_the_open_transaction_until_rollback() {
+    let file = RuntimeTestFile::new("corrupt-read");
+    damage_runtime_test_table(&file);
     let mut db = file.open(6);
     db.exec(Some(b"BEGIN"), None).unwrap();
     for sql in [
@@ -503,7 +531,234 @@ fn live_corrupt_read_protects_the_open_transaction_until_rollback() {
     );
     assert_eq!(db.exec(Some(b"COMMIT"), None).unwrap_err().code, ResultCode::CORRUPT);
     assert!(db.connection().auto_commit);
-    db.exec(Some(b"INSERT INTO healthy VALUES(3)"), None).unwrap();
+    db.exec(Some(b"SAVEPOINT s"), None).unwrap();
+    for sql in [
+        b"SELECT x FROM damaged".as_slice(),
+        b"RELEASE s",
+        b"INSERT INTO healthy VALUES(3)",
+    ] {
+        assert_eq!(db.exec(Some(sql), None).unwrap_err().code, ResultCode::CORRUPT);
+        assert!(!db.connection().auto_commit);
+    }
+    db.exec(Some(b"ROLLBACK; INSERT INTO healthy VALUES(3)"), None).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_corrupt_commit_retry_retains_the_xsync_diagnostic() {
+    use crate::vtab::VtabCall;
+
+    let file = RuntimeTestFile::new("corrupt-commit-retry");
+    damage_runtime_test_table(&file);
+    let mut writer = file.open(6);
+    let probe = transaction_probe(&mut writer);
+    let mut reader = file.open(6);
+    let read = reader.prepare_v2(Some(b"SELECT x FROM healthy"), -1).unwrap().statement.unwrap();
+    assert_eq!(reader.step(read).unwrap(), StepOutcome::Row);
+    writer.exec(Some(b"BEGIN; INSERT INTO healthy VALUES(2); INSERT INTO probe VALUES(3)"), None)
+        .unwrap();
+    *probe.sync_message.lock().unwrap() = Some(b"sync detail \xfe");
+    let commit = writer.prepare_v2(Some(b"COMMIT"), -1).unwrap().statement.unwrap();
+    let error = writer.step(commit).unwrap_err();
+    assert_eq!(error.code, ResultCode::BUSY);
+    assert_eq!(error.message_bytes(), b"sync detail \xfe");
+    reader.finalize(read).unwrap();
+
+    assert_eq!(writer.exec(Some(b"SELECT x FROM damaged"), None).unwrap_err().code, ResultCode::CORRUPT);
+    let error = writer.step(commit).unwrap_err();
+    assert_eq!(error.code, ResultCode::CORRUPT);
+    assert_eq!(error.message_bytes(), b"sync detail \xfe");
+    assert_eq!(sqlite3_errmsg(Some(writer.connection())), b"sync detail \xfe");
+    assert_eq!(writer.finalize(commit).unwrap_err().code, ResultCode::CORRUPT);
+    assert_eq!(*probe.calls.lock().unwrap(), [VtabCall::Begin, VtabCall::Sync, VtabCall::Rollback]);
+    assert_eq!(writer.close(), ResultCode::OK);
+    assert_eq!(reader.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_expression_index_fallback_uses_current_schema_metadata() {
+    use crate::main::part_01::{sqlite3_create_function, FunctionCallbacks};
+    use core::sqliteint::{Value, SQLITE_FUNC_CONSTANT};
+
+    fn register(db: &mut ConnectionRuntime, value: f64) {
+        assert_eq!(
+            sqlite3_create_function(
+                db.connection_mut(),
+                b"indexed_value",
+                1,
+                Encoding::Utf8 as u32 | SQLITE_FUNC_CONSTANT,
+                FunctionCallbacks::Scalar(Arc::new(move |ctx, _| {
+                    ctx.set_result(Value::Real(value));
+                })),
+            ),
+            ResultCode::OK
+        );
+    }
+
+    let mut db = memory();
+    register(&mut db, 1.5);
+    db.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(1),(2);
+                   CREATE INDEX t_expr ON t(indexed_value(x));"), None).unwrap();
+    register(&mut db, 1.5_f64.next_up());
+    let mut messages = Vec::new();
+    db.exec(Some(b"PRAGMA integrity_check"), Some(&mut |_, _, row| {
+        messages.push(row.unwrap()[0].clone().unwrap());
+        false
+    })).unwrap();
+    assert_eq!(
+        messages,
+        [
+            b"index t_expr stores an imprecise floating-point value for row 1",
+            b"index t_expr stores an imprecise floating-point value for row 2",
+        ]
+    );
+
+    register(&mut db, 9.5);
+    db.exec(Some(b"DELETE FROM t WHERE rowid=1"), None).unwrap();
+    let stmt = db.prepare_v2(Some(b"SELECT rowid FROM t INDEXED BY t_expr"), -1)
+        .unwrap().statement.unwrap();
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+    assert_eq!(db.with_statement(stmt, |stmt, host| stmt.column_int64(host, 0)).unwrap(), 2);
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Done);
+    db.finalize(stmt).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_corrupt_filesystem_logs_before_statement_abort() {
+    use core::global::SQLITE3_CONFIG;
+    use core::sqliteint::{FileName, LogSink};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use vfs::os::{self, Access, FullPath, LockLevel, SyncFlags, Vfs, VfsFile};
+
+    struct FaultVfs {
+        base: Arc<dyn Vfs>,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl Vfs for FaultVfs {
+        fn name(&self) -> &[u8] {
+            b"runtime-corruptfs"
+        }
+        fn max_pathname(&self) -> usize {
+            self.base.max_pathname()
+        }
+        fn open(&self, name: Option<&FileName>, flags: OpenFlags)
+            -> DbResult<(Box<dyn VfsFile>, OpenFlags)>
+        {
+            let (file, actual) = self.base.open(name, flags)?;
+            if flags.contains(OpenFlags::MAIN_DB) {
+                Ok((Box::new(FaultFile { file, armed: self.armed.clone() }), actual))
+            } else {
+                Ok((file, actual))
+            }
+        }
+        fn access(&self, path: &Path, mode: Access) -> DbResult<bool> {
+            self.base.access(path, mode)
+        }
+        fn full_pathname(&self, path: &Path, capacity: usize) -> DbResult<FullPath> {
+            self.base.full_pathname(path, capacity)
+        }
+        fn randomness(&self, output: &mut [u8]) -> DbResult<usize> {
+            self.base.randomness(output)
+        }
+        fn sleep(&self, duration: Duration) -> Duration {
+            self.base.sleep(duration)
+        }
+        fn current_time(&self) -> DbResult<f64> {
+            self.base.current_time()
+        }
+    }
+
+    struct FaultFile {
+        file: Box<dyn VfsFile>,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl VfsFile for FaultFile {
+        fn close(self: Box<Self>) -> DbResult<()> {
+            self.file.close()
+        }
+        fn read(&mut self, offset: u64, output: &mut [u8]) -> DbResult<()> {
+            if offset > 0 && self.armed.swap(false, Ordering::Relaxed) {
+                let corruptfs = ResultCode(ResultCode::IOERR.0 | (33 << 8));
+                return Err(DbError::new(corruptfs, "injected filesystem corruption"));
+            }
+            self.file.read(offset, output)
+        }
+        fn write(&mut self, offset: u64, input: &[u8]) -> DbResult<()> {
+            self.file.write(offset, input)
+        }
+        fn truncate(&mut self, size: u64) -> DbResult<()> {
+            self.file.truncate(size)
+        }
+        fn sync(&mut self, flags: SyncFlags) -> DbResult<()> {
+            self.file.sync(flags)
+        }
+        fn file_size(&mut self) -> DbResult<u64> {
+            self.file.file_size()
+        }
+        fn lock(&mut self, level: LockLevel) -> DbResult<()> {
+            self.file.lock(level)
+        }
+        fn unlock(&mut self, level: LockLevel) -> DbResult<()> {
+            self.file.unlock(level)
+        }
+        fn check_reserved_lock(&mut self) -> DbResult<bool> {
+            self.file.check_reserved_lock()
+        }
+    }
+
+    struct RestoreLog(Option<LogSink>);
+    impl Drop for RestoreLog {
+        fn drop(&mut self) {
+            SQLITE3_CONFIG.write().unwrap().log = self.0.take();
+        }
+    }
+
+    let file = RuntimeTestFile::new("corruptfs");
+    let mut db = file.open(6);
+    db.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(1)"), None).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+    let armed = Arc::new(AtomicBool::new(false));
+    let vfs: Arc<dyn Vfs> = Arc::new(FaultVfs {
+        base: os::vfs_find(None).unwrap().unwrap(),
+        armed: armed.clone(),
+    });
+    os::vfs_register(vfs.clone(), false).unwrap();
+    let outcome = ConnectionRuntime::open_v2(Some(file.0.as_os_str().as_bytes()), 1, Some(vfs.name()));
+    os::vfs_unregister(&vfs).unwrap();
+    assert_eq!(outcome.code, ResultCode::OK);
+    let mut db = outcome.connection.unwrap();
+    let stmt = db.prepare_v2(Some(b"SELECT x FROM t"), -1).unwrap().statement.unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = events.clone();
+    let thread = std::thread::current().id();
+    let sink: LogSink = Arc::new(move |code, message| {
+        if std::thread::current().id() == thread
+            && (message.starts_with(b"database corruption at line ")
+                || message.starts_with(b"statement aborts at "))
+        {
+            recorded.lock().unwrap().push((code, message.to_vec()));
+        }
+    });
+    let restore = RestoreLog(SQLITE3_CONFIG.write().unwrap().log.replace(sink));
+    armed.store(true, Ordering::Relaxed);
+    assert_eq!(db.step(stmt).unwrap_err().code, ResultCode::CORRUPT);
+    drop(restore);
+    let events = events.lock().unwrap();
+    let [(breakpoint, corruption), (abort, statement)] = events.as_slice() else {
+        panic!("expected both corruption and statement diagnostics, got {events:?}");
+    };
+    assert_eq!((*breakpoint, *abort), (ResultCode::CORRUPT, ResultCode::CORRUPT));
+    assert!(corruption.starts_with(b"database corruption at line "));
+    assert!(statement.starts_with(b"statement aborts at "));
+    assert!(statement.ends_with(b"[SELECT x FROM t]"));
+    assert_eq!(db.finalize(stmt).unwrap_err().code, ResultCode::CORRUPT);
     assert_eq!(db.close(), ResultCode::OK);
 }
 
