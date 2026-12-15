@@ -10,7 +10,7 @@ use core::sqliteint::{
     MutableFunctionContext, MutableFunctionStep, ResultCode, Value, WindowCallbacks,
     SQLITE_FUNC_ADAPTER_SCOPED, SQLITE_UTF16NATIVE,
 };
-use core::vdbemem::Mem;
+use core::vdbemem::{ByteLength, ByteSource, Mem};
 use engine::main::part_01::{self as main, FunctionCallbacks};
 use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void};
 use std::ptr::{self, NonNull};
@@ -22,7 +22,51 @@ struct Context<'a> {
     native: &'a mut dyn FunctionContext,
     arg: CallbackArg,
     db: CallbackArg,
-    error: Option<DbError>,
+    error: Option<ResultCode>,
+    result: DbResult<Mem<'static>>,
+}
+
+impl Context<'_> {
+    fn set_result(&mut self, value: Value) {
+        let snapshot = Mem::try_from_value(&value, Default::default());
+        self.native.set_result(value);
+        self.result = snapshot;
+    }
+
+    fn remember_bytes(&mut self, bytes: &[u8], encoding: Option<Encoding>) {
+        // FunctionContext lends setters, not the native output cell. Keep a
+        // diagnostic copy without retaining the caller's possibly transient bytes.
+        self.result = (|| {
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(bytes.len())?;
+            owned.extend_from_slice(bytes);
+            let mut cell = Mem::default();
+            cell.set_str(
+                Some(ByteSource::Owned(owned)), ByteLength::Exact(bytes.len()), encoding, false,
+            )?;
+            Ok(cell)
+        })();
+    }
+
+    fn no_memory(&mut self) {
+        self.error = None;
+        self.result = Ok(Mem::default());
+        self.native.set_error_nomem();
+    }
+
+    fn too_big(&mut self) {
+        self.set_result_error(ResultCode::TOOBIG, Some(b"string or blob too big"));
+    }
+
+    fn set_result_error(&mut self, code: ResultCode, message: Option<&[u8]>) {
+        if let Some(text) = message {
+            self.remember_bytes(text, Some(Encoding::Utf8));
+            self.native.set_result_transient(text, Some(Encoding::Utf8));
+        } else {
+            self.set_result(Value::Null);
+        }
+        self.error = Some(code);
+    }
 }
 
 pub(super) fn with_context<T>(
@@ -31,10 +75,22 @@ pub(super) fn with_context<T>(
     db: CallbackArg,
     call: impl FnOnce(*mut sqlite3_context) -> T,
 ) -> T {
-    let mut context = Context { native, arg, db, error: None };
+    let mut context = Context { native, arg, db, error: None, result: Ok(Mem::default()) };
     let result = call(ptr::from_mut(&mut context).cast());
-    if let Some(error) = context.error {
-        context.native.set_error(error);
+    if let Some(code) = context.error {
+        let error = context.result.and_then(|mut cell| {
+            let bytes = cell.value_text(Encoding::Utf8)?.unwrap_or_default();
+            let text = bytes.split(|&byte| byte == 0).next().unwrap_or_default();
+            let mut message = Vec::new();
+            message.try_reserve_exact(text.len())?;
+            message.extend_from_slice(text);
+            Ok(DbError::from_bytes(code, message))
+        });
+        match error {
+            Ok(error) => context.native.set_error(error),
+            Err(error) if error.code == ResultCode::NOMEM => context.native.set_error_nomem(),
+            Err(error) => context.native.set_error(error),
+        }
     }
     result
 }
@@ -360,7 +416,7 @@ macro_rules! result_value {
     ($api:ident, $value:expr $(, $arg:ident: $ty:ty)?) => {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $api(ctx: *mut sqlite3_context $(, $arg: $ty)?) {
-            unsafe { context(ctx) }.native.set_result($value);
+            unsafe { context(ctx) }.set_result($value);
         }
     };
 }
@@ -372,11 +428,13 @@ result_value!(sqlite3_result_double, Value::Real(value), value: c_double);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_value(ctx: *mut sqlite3_context, value: *mut sqlite3_value) {
-    let native = &mut *unsafe { context(ctx) }.native;
+    let ctx = unsafe { context(ctx) };
     if let Some(value) = unsafe { value.cast::<Mem<'_>>().as_ref() } {
-        native.set_result_value(value.callback_value());
+        let mut cell = Mem::default();
+        ctx.result = cell.copy_from(value).map(|()| cell);
+        ctx.native.set_result_value(value.callback_value());
     } else {
-        native.set_result(Value::Null);
+        ctx.set_result(Value::Null);
     }
 }
 
@@ -387,26 +445,22 @@ pub unsafe extern "C" fn sqlite3_result_subtype(ctx: *mut sqlite3_context, subty
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_error_nomem(ctx: *mut sqlite3_context) {
-    let ctx = unsafe { context(ctx) };
-    ctx.error = None;
-    ctx.native.set_error_nomem();
+    unsafe { context(ctx) }.no_memory();
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_error_toobig(ctx: *mut sqlite3_context) {
-    let ctx = unsafe { context(ctx) };
-    ctx.error = None;
-    result_too_big(ctx.native);
+    unsafe { context(ctx) }.too_big();
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_zeroblob64(ctx: *mut sqlite3_context, size: u64) -> c_int {
-    let native = &mut *unsafe { context(ctx) }.native;
-    if size > native.result_length_limit() as u64 {
-        unsafe { sqlite3_result_error_toobig(ctx) };
+    let ctx = unsafe { context(ctx) };
+    if size > ctx.native.result_length_limit() as u64 {
+        ctx.too_big();
         return ResultCode::TOOBIG.0;
     }
-    native.set_result(Value::ZeroBlob(size));
+    ctx.set_result(Value::ZeroBlob(size));
     ResultCode::OK.0
 }
 
@@ -424,14 +478,15 @@ pub unsafe extern "C" fn sqlite3_result_pointer(
 ) {
     let value = CallbackArg(value);
     let destructor = value.destructor(destroy);
-    let ctx = &mut *unsafe { context(ctx) }.native;
+    let ctx = unsafe { context(ctx) };
     let Some(tag) = (unsafe { c_bytes(tag) }) else {
         let message = "result_pointer requires a type tag";
         misuse(message);
-        ctx.set_error(DbError::new(ResultCode::MISUSE, message));
+        ctx.native.set_error(DbError::new(ResultCode::MISUSE, message));
         return;
     };
-    ctx.set_result_pointer(Box::new(value), tag, destructor);
+    ctx.result = Ok(Mem::default());
+    ctx.native.set_result_pointer(Box::new(value), tag, destructor);
 }
 
 #[unsafe(no_mangle)]
@@ -440,38 +495,26 @@ pub unsafe extern "C" fn sqlite3_result_error(
     message: *const c_char,
     size: c_int,
 ) {
-    let text = if let (false, Ok(size)) = (message.is_null(), usize::try_from(size)) {
-        unsafe { slice::from_raw_parts(message.cast(), size) }
+    let text = if message.is_null() {
+        None
+    } else if let Ok(size) = usize::try_from(size) {
+        Some(unsafe { slice::from_raw_parts(message.cast(), size) })
     } else {
-        unsafe { c_bytes(message) }.unwrap_or_default()
+        unsafe { c_bytes(message) }
     };
-    let ctx = unsafe { context(ctx) };
-    let mut owned = Vec::new();
-    if owned.try_reserve_exact(text.len()).is_err() {
-        ctx.native.set_error_nomem();
-        return;
-    }
-    owned.extend_from_slice(text);
-    ctx.error = Some(DbError::from_bytes(ResultCode::ERROR, owned));
+    unsafe { context(ctx) }.set_result_error(ResultCode::ERROR, text);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_error_code(ctx: *mut sqlite3_context, code: c_int) {
     let ctx = unsafe { context(ctx) };
-    if code <= 0 {
-        if let Some(error) = ctx.error.take() {
-            ctx.native.set_result_transient(error.message_bytes(), Some(Encoding::Utf8));
-        }
-    } else if let Some(error) = &mut ctx.error {
-        error.code = ResultCode(code);
-    } else {
-        ctx.error = Some(DbError::new(ResultCode(code), main::sqlite3_errstr(ResultCode(code))));
+    let code = ResultCode(code);
+    ctx.error = (code.0 > 0).then_some(code);
+    if ctx.result.as_ref().is_ok_and(Mem::is_null) {
+        let text = main::sqlite3_errstr(code).as_bytes();
+        ctx.remember_bytes(text, Some(Encoding::Utf8));
+        ctx.native.set_result_transient(text, Some(Encoding::Utf8));
     }
-}
-
-fn result_too_big(ctx: &mut dyn FunctionContext) {
-    ctx.set_result(Value::Null);
-    ctx.set_error(DbError::new(ResultCode::TOOBIG, "string or blob too big"));
 }
 
 unsafe fn result_bytes(
@@ -481,17 +524,17 @@ unsafe fn result_bytes(
     encoding: Option<Encoding>,
     destroy: sqlite3_destructor_type,
 ) {
-    let ctx = &mut *unsafe { context(ctx) }.native;
+    let ctx = unsafe { context(ctx) };
     let destroy = unsafe { destroy.decode() };
-    if size > c_int::MAX as u64 || (!data.is_null() && size > ctx.result_length_limit() as u64) {
+    if size > c_int::MAX as u64 || (!data.is_null() && size > ctx.native.result_length_limit() as u64) {
         if let Destructor::Callback(destroy) = destroy {
             unsafe { destroy(data.cast_mut()) };
         }
-        result_too_big(ctx);
+        ctx.too_big();
         return;
     }
     if data.is_null() {
-        ctx.set_result(Value::Null);
+            ctx.set_result(Value::Null);
         return;
     }
     let destructor = match destroy {
@@ -499,16 +542,17 @@ unsafe fn result_bytes(
         _ => None,
     };
     let bytes = unsafe { slice::from_raw_parts(data.cast::<u8>(), size as usize) };
+    ctx.remember_bytes(bytes, encoding);
     if let Some(destructor) = destructor {
         let mut owned = Vec::new();
         if owned.try_reserve_exact(bytes.len()).is_err() {
-            ctx.set_error_nomem();
+            ctx.no_memory();
             return;
         }
         owned.extend_from_slice(bytes);
-        ctx.set_result_managed(owned, encoding, destructor);
+        ctx.native.set_result_managed(owned, encoding, destructor);
     } else {
-        ctx.set_result_transient(bytes, encoding);
+        ctx.native.set_result_transient(bytes, encoding);
     }
 }
 
@@ -609,8 +653,11 @@ result_text16!(sqlite3_result_text16le, Encoding::Utf16Le);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connection::{sqlite3_close, sqlite3_limit, sqlite3_open};
-    use crate::sqlite3::{SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_STATIC, SQLITE_TOOBIG};
+    use crate::connection::{sqlite3_close, sqlite3_errmsg, sqlite3_limit, sqlite3_open};
+    use crate::sqlite3::{
+        SQLITE_CONSTRAINT, SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_STATIC, SQLITE_TOOBIG,
+        SQLITE_TRANSIENT,
+    };
     use crate::statement::{sqlite3_finalize, sqlite3_prepare_v2, sqlite3_step};
 
     #[derive(Default)]
@@ -663,6 +710,58 @@ mod tests {
         _argv: *mut *mut sqlite3_value,
     ) {
         unsafe { sqlite3_result_blob64(ctx, ptr::null(), u64::MAX, SQLITE_STATIC) };
+    }
+
+    #[test]
+    fn result_error_code_preserves_the_result_cell_and_fills_only_null() {
+        unsafe extern "C" fn constrain(
+            ctx: *mut sqlite3_context,
+            _argc: c_int,
+            argv: *mut *mut sqlite3_value,
+        ) {
+            unsafe {
+                match sqlite3_value_int(*argv) {
+                    1 => {
+                        let text = b"custom failure".to_vec();
+                        sqlite3_result_text(
+                            ctx, text.as_ptr().cast(), text.len() as c_int, SQLITE_TRANSIENT,
+                        );
+                    }
+                    2 => sqlite3_result_text(ctx, c"".as_ptr(), 0, SQLITE_STATIC),
+                    3 => sqlite3_result_error(ctx, c"existing error".as_ptr(), -1),
+                    _ => sqlite3_result_null(ctx),
+                }
+                sqlite3_result_error_code(ctx, SQLITE_CONSTRAINT);
+            }
+        }
+
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function(
+                    db, c"fail".as_ptr(), 1, SQLITE_UTF8, ptr::null_mut(),
+                    Some(constrain), None, None,
+                ),
+                SQLITE_OK,
+            );
+            for (sql, message) in [
+                (c"SELECT fail(1)", c"custom failure"),
+                (c"SELECT fail(2)", c""),
+                (c"SELECT fail(3)", c"existing error"),
+                (c"SELECT fail(0)", c"constraint failed"),
+            ] {
+                let mut stmt = ptr::null_mut();
+                assert_eq!(
+                    sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+                    SQLITE_OK,
+                );
+                assert_eq!(sqlite3_step(stmt), SQLITE_CONSTRAINT);
+                assert_eq!(c_bytes(sqlite3_errmsg(db)), Some(message.to_bytes()));
+                assert_eq!(sqlite3_finalize(stmt), SQLITE_CONSTRAINT);
+            }
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
     }
 
     #[test]

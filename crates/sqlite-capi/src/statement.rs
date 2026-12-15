@@ -1,12 +1,16 @@
 //! C statement handles retain their native connection through finalization.
 
 use super::connection::Handle;
-use super::library::{alloc_string, c_bytes, c_utf16, code, log, misuse, terminated, CallbackArg};
+use super::library::{
+    alloc_string, c_bytes, c_utf16, code, import_temp_directory, log, misuse,
+    publish_temp_directory, terminated, CallbackArg,
+};
 use super::sqlite3::{
     sqlite3, sqlite3_destructor_type, sqlite3_stmt, sqlite3_value, Destructor, DestructorCallback,
     SQLITE_DONE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW,
     SQLITE_UTF16, SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_UTF8, SQLITE_UTF8_ZT,
 };
+use super::sqlite3ext::TraceV2;
 use core::sqliteint::{
     DbError, DbResult, Encoding, FuncDestructor, ResultCode, StatementId, StepOutcome,
     SQLITE_UTF16NATIVE,
@@ -47,8 +51,29 @@ struct TraceFrame {
     outer: *const HandleStmt,
     columns: c_int,
     event: Cell<c_int>,
+    expanded: DbResult<Option<Vec<u8>>>,
+    row: Cell<Option<RowTrace>>,
     nested: RefCell<HashMap<u32, Box<HandleStmt>>>,
     previous: *const Self,
+}
+
+type RowTrace = (unsafe extern "C" fn(c_uint, *mut c_void, *mut c_void, *mut c_void) -> c_int, CallbackArg);
+
+pub(super) fn defer_trace_row(
+    db: *mut sqlite3,
+    id: StatementId,
+    callback: TraceV2,
+    arg: CallbackArg,
+) -> bool {
+    let Some(frame) = (unsafe { TRACED.get().as_ref() }) else {
+        return false;
+    };
+    let outer = unsafe { &*frame.outer };
+    if outer.id != id || Arc::as_ptr(&outer.db).cast_mut().cast() != db {
+        return false;
+    }
+    frame.row.set(callback.map(|call| (call, arg)));
+    true
 }
 
 pub(super) fn with_traced_statement(
@@ -178,9 +203,10 @@ impl HandleStmt {
             }
         }
         // The engine takes the running statement out of its slot before tracing.
+        let trace_mask = self.db.hooks.lock().expect("C hook arguments").statement_trace;
         let columns = state.runtime.statement(self.id).map_or(0, |stmt| {
             let columns = stmt.column_count() as c_int;
-            if self.db.hooks.lock().expect("C hook arguments").statement_trace {
+            if trace_mask != 0 {
                 let result = self.strings
                     .lock()
                     .expect("C statement metadata")
@@ -191,20 +217,46 @@ impl HandleStmt {
             }
             columns
         });
+        let expanded = if trace_mask & (super::sqlite3::SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE) != 0 {
+            let limit = state.runtime.connection().limits[0] as u32;
+            state.runtime.statement(self.id).and_then(|stmt| stmt.expanded_sql(0, limit))
+        } else {
+            Ok(None)
+        };
         let frame = TraceFrame {
             outer: self,
             columns,
             event: Cell::new(0),
+            expanded,
+            row: Cell::new(None),
             nested: RefCell::default(),
             previous: TRACED.get(),
         };
-        let _restore = Restore(TRACED.replace(&frame));
-        run(&mut state.runtime)
+        let result = {
+            let _restore = Restore(TRACED.replace(&frame));
+            run(&mut state.runtime)
+        };
+        // ResultRow immediately yields to this caller. The live row, including
+        // any replacement program, is now back in the statement slot.
+        drop(state);
+        if let Some((callback, arg)) = frame.row.get() {
+            unsafe {
+                callback(SQLITE_TRACE_ROW as c_uint, arg.get(), frame.outer.cast_mut().cast(), ptr::null_mut());
+            }
+        }
+        result
     }
 
     pub(super) fn step(&self) -> DbResult<StepOutcome> {
         let _admission = self.db.admit();
-        let result = self.with_trace(|runtime| runtime.step_before_wal(self.id))?;
+        let result = self.with_trace(|runtime| {
+            let previous = import_temp_directory();
+            let result = runtime.step_before_wal(self.id);
+            publish_temp_directory(previous.as_deref()).inspect_err(|error| {
+                sqlite3_set_errmsg(runtime.connection_mut(), error.code, Some(error.message_bytes()));
+            })?;
+            result
+        })?;
         if let Some(outcome) = result {
             return Ok(outcome);
         }
@@ -232,15 +284,19 @@ impl HandleStmt {
         unsafe { stmt.cast::<Self>().as_ref() }
     }
 
-    fn traced_metadata(&self) -> Option<(c_int, c_int)> {
+    fn trace_frame(&self) -> Option<&TraceFrame> {
         let mut current = TRACED.get();
         while let Some(frame) = unsafe { current.as_ref() } {
             if ptr::eq(frame.outer, self) {
-                return Some((frame.columns, frame.event.get()));
+                return Some(frame);
             }
             current = frame.previous;
         }
         None
+    }
+
+    fn traced_metadata(&self) -> Option<(c_int, c_int)> {
+        self.trace_frame().map(|frame| (frame.columns, frame.event.get()))
     }
 
     fn string(&self, key: StringKey) -> *const c_char {
@@ -303,6 +359,7 @@ unsafe fn prepare_encoded(
         unsafe { c_bytes(sql.cast()) }
     };
     let mut state = handle.lock();
+    let previous = import_temp_directory();
     let result = match (utf16, flags) {
         (false, None) => state.runtime.prepare(bytes, size),
         (false, Some(flags)) => state.runtime.prepare_v3(bytes, size, flags),
@@ -318,6 +375,15 @@ unsafe fn prepare_encoded(
             debug_assert!(bytes.is_some_and(|bytes| offset <= bytes.len()));
             unsafe { tail.write(sql.cast::<u8>().add(offset).cast()) };
         }
+    }
+    if let Err(error) = publish_temp_directory(previous.as_deref()) {
+        if let Ok(prepared) = &result {
+            if let Some(id) = prepared.statement {
+                let _ = state.runtime.finalize(id);
+            }
+        }
+        sqlite3_set_errmsg(state.runtime.connection_mut(), error.code, Some(error.message_bytes()));
+        return error.code.0;
     }
     match result {
         Ok(prepared) => {
@@ -758,8 +824,10 @@ pub unsafe extern "C" fn sqlite3_expanded_sql(stmt: *mut sqlite3_stmt) -> *mut c
     let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
         return ptr::null_mut();
     };
-    if stmt.trace_only || stmt.traced_metadata().is_some() {
-        misuse("expanded_sql cannot borrow the running statement from a trace callback");
+    if let Some(frame) = stmt.trace_frame() {
+        return expanded_c_string(frame.expanded.as_ref());
+    }
+    if stmt.trace_only {
         return ptr::null_mut();
     }
     let expanded = {
@@ -768,8 +836,12 @@ pub unsafe extern "C" fn sqlite3_expanded_sql(stmt: *mut sqlite3_stmt) -> *mut c
         let length_limit = runtime.connection().limits[0] as u32;
         runtime.statement(stmt.id).and_then(|native| native.expanded_sql(0, length_limit))
     };
+    expanded_c_string(expanded.as_ref())
+}
+
+fn expanded_c_string(expanded: Result<&Option<Vec<u8>>, &DbError>) -> *mut c_char {
     match expanded {
-        Ok(Some(sql)) => alloc_string(&sql),
+        Ok(Some(sql)) => alloc_string(sql),
         Ok(None) => ptr::null_mut(),
         Err(error) => {
             log(error.code, error.message_bytes());
@@ -805,7 +877,7 @@ unsafe fn with_stmt<T>(
     let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
         return default;
     };
-    if stmt.trace_only {
+    if stmt.trace_only || stmt.trace_frame().is_some() {
         return default;
     }
     read(&mut stmt.db.lock().runtime, stmt.id).unwrap_or(default)
@@ -901,10 +973,6 @@ pub unsafe extern "C" fn sqlite3_column_value(
     stmt: *mut sqlite3_stmt,
     column: c_int,
 ) -> *mut sqlite3_value {
-    if unsafe { HandleStmt::get(stmt) }.is_some_and(|stmt| stmt.traced_metadata().is_some()) {
-        misuse("column_value cannot borrow the running row from a trace callback");
-        return NULL_COLUMN.with(|value| value.as_ptr().cast());
-    }
     let value: *mut sqlite3_value = unsafe {
         with_stmt(stmt, ptr::null_mut(), |runtime, id| {
             runtime

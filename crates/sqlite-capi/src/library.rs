@@ -6,15 +6,14 @@ use crate::sqlite3::{
 use core::malloc::{self, Allocation};
 use core::printf::{sqlite3_log, PrintfArg, PrintfContext};
 use core::random::{self, EntropySource};
-use core::sqliteint::{DbResult, FuncDestructor, ResultCode};
+use core::sqliteint::{DbError, DbResult, FuncDestructor, ResultCode};
 use core::{status, util};
 use engine::main::{part_01 as main, part_02};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 pub(super) fn code(result: DbResult<()>) -> c_int {
@@ -36,20 +35,56 @@ pub(super) fn log(code: ResultCode, message: &[u8]) {
     .expect("fixed log format");
 }
 
+static C_TEMP_OVERRIDE: Mutex<bool> = Mutex::new(false);
+
+pub(super) fn import_temp_directory() -> Option<PathBuf> {
+    // Applications must serialize direct writes against all SQLite activity.
+    let mut overridden = C_TEMP_OVERRIDE.lock().expect("C temporary directory setting");
+    let native = main::sqlite3_temp_directory();
+    if let Some(path) = unsafe { c_bytes(sqlite3_temp_directory) } {
+        let path = Path::new(OsStr::from_bytes(path));
+        *overridden = true;
+        if native.as_deref() != Some(path) {
+            let path = path.to_path_buf();
+            main::set_sqlite3_temp_directory(Some(path.clone()));
+            return Some(path);
+        }
+    } else if std::mem::take(&mut *overridden) {
+        main::set_sqlite3_temp_directory(None);
+        return None;
+    }
+    native
+}
+
+pub(super) fn publish_temp_directory(previous: Option<&Path>) -> DbResult<()> {
+    let current = main::sqlite3_temp_directory();
+    if current.as_deref() == previous {
+        return Ok(());
+    }
+    let bytes = current.as_deref().map(|path| path.as_os_str().as_bytes());
+    {
+        let _lock = C_TEMP_OVERRIDE.lock().expect("C temporary directory setting");
+        if unsafe { c_bytes(sqlite3_temp_directory) } == bytes {
+            return Ok(());
+        }
+    }
+    let replacement = bytes.map_or(ptr::null_mut(), alloc_string);
+    let old = {
+        let mut overridden = C_TEMP_OVERRIDE.lock().expect("C temporary directory setting");
+        *overridden = !replacement.is_null();
+        unsafe { ptr::replace(&raw mut sqlite3_temp_directory, replacement) }
+    };
+    unsafe { sqlite3_free(old.cast()) };
+    if bytes.is_some() && replacement.is_null() {
+        main::set_sqlite3_temp_directory(None);
+        return Err(DbError::new(ResultCode::NOMEM, "out of memory publishing temporary directory"));
+    }
+    Ok(())
+}
+
 pub(super) fn initialize_platform() -> DbResult<()> {
     crate::extensions::install_loader()?;
-    // The public C contract disallows changing this variable while SQLite is
-    // in use. The Unix VFS consumes the safe engine setting.
-    static C_TEMP_OVERRIDE: AtomicBool = AtomicBool::new(false);
-    if let Some(path) = unsafe { c_bytes(sqlite3_temp_directory) } {
-        let path = PathBuf::from(OsStr::from_bytes(path));
-        if main::sqlite3_temp_directory().as_ref() != Some(&path) {
-            main::set_sqlite3_temp_directory(Some(path));
-        }
-        C_TEMP_OVERRIDE.store(true, Ordering::Relaxed);
-    } else if C_TEMP_OVERRIDE.swap(false, Ordering::Relaxed) {
-        main::set_sqlite3_temp_directory(None);
-    }
+    import_temp_directory();
     #[cfg(target_os = "macos")]
     {
         use std::fs::File;
@@ -212,6 +247,8 @@ pub extern "C" fn sqlite3_shutdown() -> c_int {
     code(main::sqlite3_shutdown().map(|()| {
         crate::extensions::clear_auto_extensions();
         // As with the native shutdown, the caller must exclude all other users.
+        let mut overridden = C_TEMP_OVERRIDE.lock().expect("C temporary directory setting");
+        *overridden = false;
         unsafe {
             sqlite3_temp_directory = ptr::null_mut();
             sqlite3_data_directory = ptr::null_mut();
@@ -248,6 +285,50 @@ pub unsafe extern "C" fn sqlite3_incomplete(sql: *const c_char) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_stricmp(left: *const c_char, right: *const c_char) -> c_int {
     util::stricmp(unsafe { c_bytes(left) }, unsafe { c_bytes(right) })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_keyword_count() -> c_int {
+    syntax::keywordhash::sqlite3_keyword_count()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_keyword_name(
+    index: c_int,
+    name: *mut *const c_char,
+    length: *mut c_int,
+) -> c_int {
+    if name.is_null() || length.is_null() {
+        return misuse("keyword_name requires two output pointers");
+    }
+    match syntax::keywordhash::sqlite3_keyword_name(index) {
+        Ok(keyword) => {
+            unsafe {
+                name.write(keyword.as_ptr().cast());
+                length.write(keyword.len() as c_int);
+            }
+            ResultCode::OK.0
+        }
+        Err(error) => error.code.0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_keyword_check(word: *const c_char, length: c_int) -> c_int {
+    let Ok(length) = usize::try_from(length) else {
+        misuse("keyword_check requires a nonnegative length");
+        return 0;
+    };
+    if length == 0 {
+        return 0;
+    }
+    if word.is_null() {
+        misuse("keyword_check requires input bytes");
+        return 0;
+    }
+    c_int::from(syntax::keywordhash::sqlite3_keyword_check(unsafe {
+        std::slice::from_raw_parts(word.cast(), length)
+    }))
 }
 
 const ERROR_STRING_SIZE: usize = 40;
@@ -478,6 +559,74 @@ pub unsafe extern "C" fn sqlite3_msize(data: *mut c_void) -> u64 {
         None => {
             misuse("sqlite3_msize requires a SQLite allocation");
             0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::{sqlite3_close, sqlite3_errmsg, sqlite3_open};
+    use crate::exec::sqlite3_exec;
+    use crate::sqlite3::SQLITE_OK;
+    use crate::statement::{sqlite3_finalize, sqlite3_prepare_v2};
+
+    #[test]
+    fn temp_directory_pragma_publishes_and_clears_the_c_override() {
+        const CHILD: &str = "SQLITE_CAPI_TEMP_DIRECTORY_TEST_CHILD";
+        const TEST: &str = "library::tests::temp_directory_pragma_publishes_and_clears_the_c_override";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            sqlite3_temp_directory = alloc_string(b".");
+            let prepare = |sql: &CStr| {
+                let mut stmt = ptr::null_mut();
+                assert_eq!(
+                    sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+                    SQLITE_OK,
+                    "{:?}", c_bytes(sqlite3_errmsg(db)),
+                );
+                assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            };
+            let dir = std::env::temp_dir();
+            let path = dir.as_os_str().as_bytes();
+            let mut sql = b"PRAGMA temp_store_directory = '".to_vec();
+            for &byte in path {
+                if byte == b'\'' {
+                    sql.push(byte);
+                }
+                sql.push(byte);
+            }
+            sql.push(b'\'');
+            prepare(&CString::new(sql).unwrap());
+            let published = sqlite3_temp_directory;
+            assert_eq!(c_bytes(published), Some(path));
+            assert!(sqlite3_msize(published.cast()) > 0);
+            prepare(c"PRAGMA temp_store_directory = ''");
+            assert!(sqlite3_temp_directory.is_null());
+            sqlite3_temp_directory = alloc_string(path);
+            assert_eq!(
+                sqlite3_exec(
+                    db, c"PRAGMA temp_store_directory = ''".as_ptr(),
+                    None, ptr::null_mut(), ptr::null_mut(),
+                ),
+                SQLITE_OK,
+            );
+            assert!(sqlite3_temp_directory.is_null());
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert!(main::sqlite3_temp_directory().is_none());
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
         }
     }
 }

@@ -3,11 +3,12 @@
 use super::Handle;
 use crate::library::{c_bytes, log, misuse};
 use crate::sqlite3::{sqlite3, sqlite3_filename};
-use core::sqliteint::{DbResult, ResultCode};
+use core::sqliteint::{DbError, DbResult, ResultCode};
 use engine::main::part_02::{self, CreatedFilename, Filename};
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int};
-use std::ptr;
-use std::sync::{Arc, Weak};
+use std::{ptr, slice};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use storage::pager::PagerFilenames;
 
 #[derive(Default)]
@@ -34,10 +35,68 @@ impl Cache {
             self.0.push((owner, file));
             &self.0.last().expect("inserted filename").1
         };
-        Ok(file.packed_bytes()[CreatedFilename::DATABASE_OFFSET..]
-            .as_ptr()
-            .cast())
+        Ok(database_pointer(file))
     }
+}
+
+fn database_pointer(file: &CreatedFilename) -> sqlite3_filename {
+    file.packed_bytes()[CreatedFilename::DATABASE_OFFSET..].as_ptr().cast()
+}
+
+static CREATED_FILENAMES: LazyLock<Mutex<HashMap<usize, CreatedFilename>>> =
+    LazyLock::new(Mutex::default);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_create_filename(
+    db: *const c_char,
+    journal: *const c_char,
+    wal: *const c_char,
+    count: c_int,
+    params: *mut *const c_char,
+) -> sqlite3_filename {
+    let result = (|| {
+        let invalid = || DbError::new(ResultCode::MISUSE, "invalid filename or URI parameters");
+        let db = unsafe { c_bytes(db) }.ok_or_else(invalid)?;
+        let journal = unsafe { c_bytes(journal) }.ok_or_else(invalid)?;
+        let wal = unsafe { c_bytes(wal) }.ok_or_else(invalid)?;
+        let count = usize::try_from(count).map_err(|_| invalid())?;
+        let mut pairs = Vec::new();
+        if count != 0 {
+            if params.is_null() {
+                return Err(invalid());
+            }
+            let params = unsafe { slice::from_raw_parts(params.cast::<[*const c_char; 2]>(), count) };
+            pairs.try_reserve_exact(count)?;
+            for &[key, value] in params {
+                let key = unsafe { c_bytes(key) }.ok_or_else(invalid)?;
+                let value = unsafe { c_bytes(value) }.ok_or_else(invalid)?;
+                pairs.push((key, value));
+            }
+        }
+        engine::main::part_01::sqlite3_initialize()?;
+        let file = part_02::sqlite3_create_filename(db, journal, wal, &pairs)?;
+        let database = database_pointer(&file);
+        let mut filenames = CREATED_FILENAMES.lock().expect("C filename registry");
+        filenames.try_reserve(1)?;
+        filenames.insert(database.addr(), file);
+        Ok(database)
+    })();
+    result.unwrap_or_else(|error: DbError| {
+        log(error.code, error.message_bytes());
+        ptr::null()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_free_filename(filename: sqlite3_filename) {
+    if filename.is_null() {
+        return;
+    }
+    let file = CREATED_FILENAMES.lock().expect("C filename registry").remove(&filename.addr());
+    if file.is_none() {
+        misuse("free_filename requires a filename from sqlite3_create_filename");
+    }
+    part_02::sqlite3_free_filename(file);
 }
 
 #[unsafe(no_mangle)]
@@ -89,7 +148,7 @@ unsafe fn parameters(
     name: sqlite3_filename,
 ) -> impl Iterator<Item = (*const c_char, *const c_char)> {
     let db = unsafe { database_start(name) };
-    let mut key = if db.is_null() || unsafe { *db } == 0 {
+    let mut key = if db.is_null() {
         ptr::null()
     } else {
         unsafe { after_field(db) }
@@ -134,7 +193,7 @@ pub unsafe extern "C" fn sqlite3_filename_database(name: sqlite3_filename) -> sq
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_filename_journal(name: sqlite3_filename) -> sqlite3_filename {
     let db = unsafe { database_start(name) };
-    if db.is_null() || unsafe { *db } == 0 {
+    if db.is_null() {
         return db;
     }
     let end = unsafe { parameters(db) }.last().map_or_else(
@@ -147,7 +206,7 @@ pub unsafe extern "C" fn sqlite3_filename_journal(name: sqlite3_filename) -> sql
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_filename_wal(name: sqlite3_filename) -> sqlite3_filename {
     let journal = unsafe { sqlite3_filename_journal(name) };
-    if journal.is_null() || unsafe { *journal } == 0 {
+    if journal.is_null() {
         journal
     } else {
         unsafe { after_field(journal) }
@@ -162,6 +221,26 @@ mod tests {
     use crate::sqlite3ext::SQLITE3_APIS;
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn created_filename_carries_uri_parameters_through_its_interior_names() {
+        let mut params = [c"mode".as_ptr(), c"ro".as_ptr(), c"empty".as_ptr(), c"".as_ptr()];
+        unsafe {
+            let file = SQLITE3_APIS.create_filename.unwrap()(
+                c"db".as_ptr(), c"journal".as_ptr(), c"wal".as_ptr(), 2, params.as_mut_ptr(),
+            );
+            assert_eq!(c_bytes(file), Some(b"db".as_slice()));
+            let journal = sqlite3_filename_journal(file);
+            let wal = sqlite3_filename_wal(file);
+            assert_eq!(c_bytes(journal), Some(b"journal".as_slice()));
+            assert_eq!(c_bytes(wal), Some(b"wal".as_slice()));
+            assert_eq!(sqlite3_filename_database(wal), file);
+            assert_eq!(c_bytes(sqlite3_uri_parameter(journal, c"mode".as_ptr())), Some(b"ro".as_slice()));
+            assert_eq!(c_bytes(sqlite3_uri_parameter(wal, c"empty".as_ptr())), Some(b"".as_slice()));
+            SQLITE3_APIS.free_filename.unwrap()(file);
+            SQLITE3_APIS.free_filename.unwrap()(ptr::null());
+        }
+    }
 
     #[test]
     fn db_filename_preserves_pager_names_and_uri_parameters() {

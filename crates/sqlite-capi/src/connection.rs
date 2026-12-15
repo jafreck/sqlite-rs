@@ -17,7 +17,7 @@ use crate::sqlite3::{
 use core::mutex::{MutexGuard as AdmissionGuard, MutexHandle};
 use core::sqliteint::{DbResult, InterruptFlag, ResultCode};
 use engine::main::part_01 as main;
-use engine::main::part_02::{self, FileControlRequest};
+use engine::main::part_02::{self, FileControlRequest, TableColumnMetadata};
 use engine::{ConnectionRuntime, PragmaFileControl, RuntimeOpening, RuntimeOpenOutcome};
 use std::cell::{Cell, RefCell, RefMut};
 use std::ffi::{c_char, c_int, c_uint, c_void, OsStr};
@@ -44,6 +44,7 @@ pub(super) struct Handle {
     fts5: OnceLock<fts5::Api>,
     filenames: Mutex<filename::Cache>,
     error_message: Mutex<Vec<u8>>,
+    column_metadata: Mutex<[Option<Vec<u8>>; 2]>,
     lock_proxy_path: Mutex<Vec<u8>>,
     admission: Option<CMutex>,
     interrupt: Arc<InterruptFlag>,
@@ -125,6 +126,7 @@ impl Handle {
             fts5: OnceLock::new(),
             filenames: Mutex::default(),
             error_message: Mutex::default(),
+            column_metadata: Mutex::default(),
             lock_proxy_path: Mutex::default(),
             admission: main::sqlite3_db_mutex(runtime.connection())
                 .cloned()
@@ -327,6 +329,73 @@ macro_rules! error_api {
 error_api!(sqlite3_errcode.0);
 error_api!(sqlite3_extended_errcode.0);
 error_api!(sqlite3_error_offset);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, schema: *const c_char) -> c_int {
+    let Some(handle) = (unsafe { Handle::get(db) }) else {
+        misuse("db_readonly requires a connection");
+        return -1;
+    };
+    part_02::sqlite3_db_readonly(handle.lock().runtime.connection(), unsafe { c_bytes(schema) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_table_column_metadata(
+    db: *mut sqlite3,
+    schema: *const c_char,
+    table: *const c_char,
+    column: *const c_char,
+    type_name: *mut *const c_char,
+    collation: *mut *const c_char,
+    not_null: *mut c_int,
+    primary_key: *mut c_int,
+    autoincrement: *mut c_int,
+) -> c_int {
+    let (Some(handle), Some(table)) = (unsafe { Handle::get(db) }, unsafe { c_bytes(table) }) else {
+        return misuse("table_column_metadata requires a connection and table name");
+    };
+    let mut state = handle.lock();
+    let mut metadata = TableColumnMetadata::default();
+    let mut rc = state.runtime.table_column_metadata(
+        unsafe { c_bytes(schema) }, table, unsafe { c_bytes(column) }, &mut metadata,
+    );
+    let mut buffers = handle.column_metadata.lock().expect("C column metadata");
+    let terminate = |text: Option<Vec<u8>>, requested| -> DbResult<Option<Vec<u8>>> {
+        let Some(mut text) = text.filter(|_| requested) else {
+            return Ok(None);
+        };
+        text.try_reserve_exact(1)?;
+        text.push(0);
+        Ok(Some(text))
+    };
+    let strings = terminate(metadata.declared_type, !type_name.is_null()).and_then(|kind| {
+        terminate(metadata.collation, !collation.is_null()).map(|collation| [kind, collation])
+    });
+    match strings {
+        Ok(strings) => *buffers = strings,
+        Err(error) => {
+            *buffers = [None, None];
+            main::sqlite3_set_errmsg(state.runtime.connection_mut(), error.code, None);
+            rc = error.code;
+        }
+    }
+    for (out, buffer) in [(type_name, &buffers[0]), (collation, &buffers[1])] {
+        if !out.is_null() {
+            let text = buffer.as_ref().map_or(ptr::null(), |text| text.as_ptr().cast());
+            unsafe { out.write(text) };
+        }
+    }
+    for (out, flag) in [
+        (not_null, metadata.not_null),
+        (primary_key, metadata.primary_key),
+        (autoincrement, metadata.autoincrement),
+    ] {
+        if !out.is_null() {
+            unsafe { out.write(c_int::from(rc == ResultCode::OK && flag)) };
+        }
+    }
+    rc.0
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {

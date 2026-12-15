@@ -1,5 +1,8 @@
 use crate::connection::Handle;
-use crate::library::{alloc_string, c_bytes, misuse, sqlite3_free, sqlite3_malloc64, terminated};
+use crate::library::{
+    alloc_string, c_bytes, import_temp_directory, misuse, publish_temp_directory, sqlite3_free,
+    sqlite3_malloc64, terminated,
+};
 use crate::sqlite3::{sqlite3, sqlite3_callback};
 use crate::statement::HandleStmt;
 use core::sqliteint::{DbError, DbResult, ResultCode, StatementId, StepOutcome};
@@ -51,7 +54,15 @@ impl ExecHost for Exec<'_> {
 
     fn prepare_exec(&mut self, sql: &[u8]) -> DbResult<(Option<StatementId>, usize)> {
         let mut state = self.db.lock();
-        let (id, tail) = state.runtime.prepare_exec(sql)?;
+        let previous = import_temp_directory();
+        let prepared = state.runtime.prepare_exec(sql);
+        if let Err(error) = publish_temp_directory(previous.as_deref()) {
+            if let Ok((Some(id), _)) = prepared {
+                let _ = state.runtime.finish_exec(id);
+            }
+            return Err(error);
+        }
+        let (id, tail) = prepared?;
         if let Some(id) = id {
             match HandleStmt::new(Arc::clone(self.db), id, &state.runtime) {
                 Ok(handle) => self.statement = Some(Box::new(handle)),

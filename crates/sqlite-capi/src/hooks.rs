@@ -9,7 +9,7 @@ use crate::sqlite3ext::{
     Authorizer, BusyHandler, CollationNeeded, Compare, Profile, Progress, Trace, TraceV2, UpdateHook,
     WalHook,
 };
-use crate::statement::with_traced_statement;
+use crate::statement::{defer_trace_row, with_traced_statement};
 use core::sqliteint::{
     AuthorizerDecision, AuthorizerRequest, ChangeOp, CollationComparator, DbError, DbResult,
     Encoding, PreUpdate, ResultCode, TraceEvent, TraceHook, UpdateEvent,
@@ -31,7 +31,7 @@ pub(super) struct HookArgs {
     update: Option<CallbackArg>,
     preupdate: Option<CallbackArg>,
     trace: Option<CallbackArg>,
-    pub(super) statement_trace: bool,
+    pub(super) statement_trace: c_int,
     profile: Option<CallbackArg>,
     wal: Option<(u64, CallbackArg)>,
 }
@@ -362,7 +362,7 @@ pub unsafe extern "C" fn sqlite3_trace(
         }),
     );
     let mut hooks = db.hooks.lock().expect("C hook arguments");
-    hooks.statement_trace = false;
+    hooks.statement_trace = 0;
     replace_arg(&mut hooks.trace, arg)
 }
 
@@ -403,9 +403,11 @@ pub unsafe extern "C" fn sqlite3_trace_v2(
                         });
                     }
                     TraceEvent::Row(id) => {
-                        with_traced_statement(db.cast(), id, None, SQLITE_TRACE_ROW, |subject| {
-                            call(SQLITE_TRACE_ROW, subject, ptr::null_mut());
-                        });
+                        if !defer_trace_row(db.cast(), id, Some(callback), arg) {
+                            with_traced_statement(db.cast(), id, None, SQLITE_TRACE_ROW, |subject| {
+                                call(SQLITE_TRACE_ROW, subject, ptr::null_mut());
+                            });
+                        }
                     }
                     TraceEvent::Close(_) => call(SQLITE_TRACE_CLOSE, db, ptr::null_mut()),
                 }
@@ -414,8 +416,11 @@ pub unsafe extern "C" fn sqlite3_trace_v2(
     );
     let mut hooks = handle.hooks.lock().expect("C hook arguments");
     hooks.trace = Some(arg);
-    hooks.statement_trace = callback.is_some()
-        && mask & (SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE | SQLITE_TRACE_ROW) as c_uint != 0;
+    hooks.statement_trace = if callback.is_some() {
+        mask as c_int & (SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE | SQLITE_TRACE_ROW)
+    } else {
+        0
+    };
     ResultCode::OK.0
 }
 
@@ -666,6 +671,96 @@ mod tests {
     use std::ffi::CString;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn trace_v2_expands_bindings_and_reads_the_live_outer_row() {
+        use crate::functions::sqlite3_value_int;
+        use crate::library::sqlite3_free;
+        use crate::statement::{
+            sqlite3_bind_int, sqlite3_column_count, sqlite3_column_name, sqlite3_column_text,
+            sqlite3_column_value, sqlite3_data_count, sqlite3_expanded_sql,
+        };
+
+        type Row = (Vec<Vec<u8>>, i64, Vec<u8>, c_int);
+
+        #[derive(Default)]
+        struct Trace {
+            expanded: Option<Vec<u8>>,
+            rows: Vec<Row>,
+        }
+
+        unsafe extern "C" fn trace(
+            event: c_uint,
+            arg: *mut c_void,
+            subject: *mut c_void,
+            detail: *mut c_void,
+        ) -> c_int {
+            let trace = unsafe { &mut *arg.cast::<Trace>() };
+            let stmt = subject.cast();
+            unsafe {
+                if event == SQLITE_TRACE_STMT as c_uint
+                    && c_bytes(detail.cast()) == Some(b"SELECT ?1 AS bound")
+                {
+                    let expanded = sqlite3_expanded_sql(stmt);
+                    trace.expanded = c_bytes(expanded).map(<[u8]>::to_vec);
+                    sqlite3_free(expanded.cast());
+                } else if event == SQLITE_TRACE_ROW as c_uint {
+                    let columns = (0..sqlite3_column_count(stmt))
+                        .map(|column| c_bytes(sqlite3_column_name(stmt, column)).unwrap().to_vec())
+                        .collect();
+                    assert_eq!(sqlite3_data_count(stmt), sqlite3_column_count(stmt));
+                    trace.rows.push((
+                        columns,
+                        sqlite3_column_int64(stmt, 0),
+                        c_bytes(sqlite3_column_text(stmt, 0).cast()).unwrap().to_vec(),
+                        sqlite3_value_int(sqlite3_column_value(stmt, 0)),
+                    ));
+                }
+            }
+            0
+        }
+
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || unsafe {
+            let mut db = ptr::null_mut();
+            let mut stmt = ptr::null_mut();
+            let mut observed = Trace::default();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), 0);
+            let exec = |sql: &std::ffi::CStr| {
+                assert_eq!(
+                    sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()), 0,
+                );
+            };
+            exec(c"CREATE TABLE t(a); INSERT INTO t VALUES (17)");
+            let prepare = |sql: &std::ffi::CStr, stmt: &mut _| {
+                assert_eq!(sqlite3_prepare_v2(db, sql.as_ptr(), -1, stmt, ptr::null_mut()), 0);
+            };
+            prepare(c"SELECT * FROM t", &mut stmt);
+            exec(c"ALTER TABLE t ADD COLUMN b");
+            let mask = (SQLITE_TRACE_STMT | SQLITE_TRACE_ROW) as c_uint;
+            assert_eq!(
+                sqlite3_trace_v2(db, mask, Some(trace), ptr::from_mut(&mut observed).cast()), 0,
+            );
+            assert_eq!(sqlite3_step(stmt), ResultCode::ROW.0);
+            assert_eq!(sqlite3_finalize(stmt), 0);
+            prepare(c"SELECT ?1 AS bound", &mut stmt);
+            assert_eq!(sqlite3_bind_int(stmt, 1, 42), 0);
+            assert_eq!(sqlite3_step(stmt), ResultCode::ROW.0);
+            assert_eq!(sqlite3_finalize(stmt), 0);
+            assert_eq!(observed.expanded.as_deref(), Some(b"SELECT 42 AS bound".as_slice()));
+            assert_eq!(
+                observed.rows,
+                [
+                    (vec![b"a".to_vec(), b"b".to_vec()], 17, b"17".to_vec(), 17),
+                    (vec![b"bound".to_vec()], 42, b"42".to_vec(), 42),
+                ],
+            );
+            assert_eq!(sqlite3_close(db), 0);
+            send.send(()).unwrap();
+        });
+        receive.recv_timeout(Duration::from_secs(10)).expect("trace hook did not finish");
+        worker.join().unwrap();
+    }
 
     #[test]
     fn trace_v2_reports_outer_metadata_and_native_nested_statements() {

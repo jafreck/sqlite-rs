@@ -415,6 +415,7 @@ implemented_slots! {
         close => sqlite3_close,
         close_v2 => sqlite3_close_v2,
         db_mutex => sqlite3_db_mutex,
+        db_readonly => sqlite3_db_readonly,
         errcode => sqlite3_errcode,
         errmsg => sqlite3_errmsg,
         error_offset => sqlite3_error_offset,
@@ -428,6 +429,7 @@ implemented_slots! {
         open => sqlite3_open,
         open16 => sqlite3_open16,
         open_v2 => sqlite3_open_v2,
+        table_column_metadata => sqlite3_table_column_metadata,
         total_changes => sqlite3_total_changes,
         total_changes64 => sqlite3_total_changes64,
     }
@@ -437,10 +439,12 @@ implemented_slots! {
         get_table => sqlite3_get_table,
     }
     filename {
+        create_filename => sqlite3_create_filename,
         db_filename => sqlite3_db_filename,
         filename_database => sqlite3_filename_database,
         filename_journal => sqlite3_filename_journal,
         filename_wal => sqlite3_filename_wal,
+        free_filename => sqlite3_free_filename,
         uri_key => sqlite3_uri_key,
         uri_parameter => sqlite3_uri_parameter,
     }
@@ -528,6 +532,9 @@ implemented_slots! {
         free => sqlite3_free,
         hard_heap_limit64 => sqlite3_hard_heap_limit64,
         incomplete => sqlite3_incomplete,
+        keyword_check => sqlite3_keyword_check,
+        keyword_count => sqlite3_keyword_count,
+        keyword_name => sqlite3_keyword_name,
         malloc => sqlite3_malloc,
         malloc64 => sqlite3_malloc64,
         memory_highwater => sqlite3_memory_highwater,
@@ -690,6 +697,60 @@ mod tests {
         };
         assert_eq!(invoke(Some(entry), &table), SQLITE_MISUSE);
         assert_eq!(invoke(Some(entry), &SQLITE3_APIS), SQLITE_OK);
+    }
+
+    #[test]
+    fn extension_table_reports_live_column_metadata_and_keywords() {
+        use crate::library::c_bytes;
+        use std::slice;
+
+        let api = &SQLITE3_APIS;
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(api.open.unwrap()(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(api.db_readonly.unwrap()(db, c"main".as_ptr()), 0);
+            assert_eq!(api.db_readonly.unwrap()(db, c"missing".as_ptr()), -1);
+            assert_eq!(
+                api.exec.unwrap()(
+                    db, c"CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT COLLATE NOCASE NOT NULL)".as_ptr(),
+                    None, ptr::null_mut(), ptr::null_mut(),
+                ),
+                SQLITE_OK,
+            );
+            let mut kind = ptr::null();
+            let mut collation = ptr::null();
+            let mut not_null = -1;
+            let mut primary = -1;
+            let mut autoincrement = -1;
+            for (column, expected) in [(c"v", SQLITE_OK), (c"missing", SQLITE_ERROR)] {
+                assert_eq!(
+                    api.table_column_metadata.unwrap()(
+                        db, ptr::null(), c"t".as_ptr(), column.as_ptr(),
+                        &mut kind, &mut collation, &mut not_null, &mut primary, &mut autoincrement,
+                    ),
+                    expected,
+                );
+                if expected == SQLITE_OK {
+                    assert_eq!(c_bytes(kind), Some(b"TEXT".as_slice()));
+                    assert_eq!(c_bytes(collation), Some(b"NOCASE".as_slice()));
+                    assert_eq!((not_null, primary, autoincrement), (1, 0, 0));
+                } else {
+                    assert!(kind.is_null() && collation.is_null());
+                    assert_eq!((not_null, primary, autoincrement), (0, 0, 0));
+                }
+            }
+            assert_eq!(api.close.unwrap()(db), SQLITE_OK);
+
+            let count = api.keyword_count.unwrap()();
+            let mut keyword = ptr::null();
+            let mut len = 0;
+            assert_eq!(api.keyword_name.unwrap()(count - 1, &mut keyword, &mut len), SQLITE_OK);
+            assert!(!slice::from_raw_parts(keyword.cast::<u8>(), len as usize).contains(&0));
+            let check = api.keyword_check.unwrap();
+            assert_eq!(check(keyword, len), 1);
+            assert_eq!(check(c"selective".as_ptr(), 6), 1);
+            assert_eq!(check(c"selective".as_ptr(), 9), 0);
+        }
     }
 
     #[test]
