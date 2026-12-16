@@ -211,7 +211,15 @@ impl RuntimeVtabTable for Table {
     }
 
     fn integrity(&self, host: &mut ConnectionRuntime, _: i32) -> DbResult<Option<Vec<u8>>> {
-        self.tree.with(|tree| (self.integrity)(host, tree))
+        let (schema, name) = self.tree.with(|tree| {
+            Ok((
+                super::copy_bytes(tree.schema())?,
+                super::copy_bytes(tree.name())?,
+            ))
+        })?;
+        // rtree_check_table queries this virtual table directly, so release the
+        // tree lock before invoking the integrity callback.
+        (self.integrity)(host, &schema, &name)
     }
 }
 
@@ -462,6 +470,38 @@ mod tests {
                 b"1",
                 b"ok",
             ],
+        );
+    }
+
+    #[test]
+    fn pragma_integrity_check_succeeds_on_rtree_and_rtree_i32() {
+        let results = ddl_results(
+            b"CREATE VIRTUAL TABLE r USING rtree(id, lo, hi);
+              INSERT INTO r VALUES(1, 0.0, 10.0), (2, 20.0, 30.0);
+              CREATE VIRTUAL TABLE ri USING rtree_i32(id, lo, hi);
+              INSERT INTO ri VALUES(1, 0, 10);
+              PRAGMA integrity_check;",
+        );
+        assert_eq!(results, [b"ok".as_slice()]);
+    }
+
+    #[test]
+    fn pragma_integrity_check_reports_corrupt_rtree_shadow_table() {
+        let results = ddl_results(
+            b"CREATE VIRTUAL TABLE r USING rtree(id, lo, hi);
+              INSERT INTO r VALUES(1, 0.0, 10.0);
+              DELETE FROM r_rowid;
+              PRAGMA integrity_check;",
+        );
+        assert_eq!(results.len(), 1);
+        let report = std::str::from_utf8(&results[0]).unwrap();
+        assert!(
+            report.starts_with("In RTree main.r:\n"),
+            "unexpected report: {report}"
+        );
+        assert!(
+            report.contains("_rowid"),
+            "expected _rowid mismatch in report: {report}"
         );
     }
 }

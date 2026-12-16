@@ -169,11 +169,15 @@ fn rtree_check_table(host: &mut impl SqlHost, table: Table<'_>) -> DbResult<Opti
     Ok(report)
 }
 
-pub fn rtree_integrity<H: SqlHost>(host: &mut H, tree: &Rtree<H>) -> DbResult<Option<Vec<u8>>> {
+pub fn rtree_integrity_named<H: SqlHost>(
+    host: &mut H,
+    schema: &[u8],
+    name: &[u8],
+) -> DbResult<Option<Vec<u8>>> {
     use PrintfArg::Text;
     let table = Table {
-        schema: Some(tree.schema()),
-        name: Some(tree.name()),
+        schema: Some(schema),
+        name: Some(name),
     };
     rtree_check_table(host, table)?
         .map(|report| {
@@ -183,6 +187,10 @@ pub fn rtree_integrity<H: SqlHost>(host: &mut H, tree: &Rtree<H>) -> DbResult<Op
             )
         })
         .transpose()
+}
+
+pub fn rtree_integrity<H: SqlHost>(host: &mut H, tree: &Rtree<H>) -> DbResult<Option<Vec<u8>>> {
+    rtree_integrity_named(host, tree.schema(), tree.name())
 }
 
 fn text_value(bytes: Vec<u8>) -> Value {
@@ -360,7 +368,7 @@ pub fn sqlite3_rtree_init<R: Registry>(registry: &mut R) -> DbResult<()> {
             name,
             RtreeModule {
                 coordinate_type,
-                integrity: rtree_integrity::<R::Host>,
+                integrity: rtree_integrity_named::<R::Host>,
             },
         )?;
     }

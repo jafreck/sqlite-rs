@@ -2718,7 +2718,7 @@ pub struct RtreeModule<H: SqlHost> {
     pub integrity: IntegrityCallback<H>,
 }
 
-pub type IntegrityCallback<H> = fn(&mut H, &Rtree<H>) -> DbResult<Option<Vec<u8>>>;
+pub type IntegrityCallback<H> = fn(&mut H, &[u8], &[u8]) -> DbResult<Option<Vec<u8>>>;
 
 impl<H: SqlHost> RtreeModule<H> {
     pub const VERSION: i32 = 4;
