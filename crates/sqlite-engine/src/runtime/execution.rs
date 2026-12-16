@@ -154,6 +154,10 @@ fn missing_transient() -> DbError {
 }
 
 impl<'a, 'guard> NativeVm<'a, 'guard> {
+    pub(super) fn has_wal_hook(&self) -> bool {
+        self.runtime.db.hooks.wal.is_some()
+    }
+
     fn with_released_btrees<T>(
         &mut self,
         run: impl FnOnce(&mut ConnectionRuntime) -> DbResult<T>,

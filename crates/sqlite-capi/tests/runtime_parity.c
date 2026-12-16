@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static void exec_ok(sqlite3 *db, const char *sql) {
     int rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
@@ -172,6 +173,39 @@ static void check_busy_commit(const char *path, sqlite3 *writer) {
     assert(sqlite3_step(read) == SQLITE_ROW && sqlite3_column_int(read, 0) == 2);
     assert(sqlite3_finalize(read) == SQLITE_OK);
     assert(sqlite3_close(reader) == SQLITE_OK);
+}
+
+static int checkpoint_from_wal_hook(void *arg, sqlite3 *db, const char *schema, int frames) {
+    int log = -1, backfilled = -1;
+    assert(strcmp(schema, "main") == 0 && frames > 0);
+    assert(sqlite3_wal_checkpoint_v2(db, schema, SQLITE_CHECKPOINT_PASSIVE,
+                                    &log, &backfilled) == SQLITE_OK);
+    assert(log == frames && backfilled == frames);
+    ++*(int *)arg;
+    return SQLITE_OK;
+}
+
+static void install_wal_hook(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    (void)argv;
+    assert(sqlite3_wal_hook(sqlite3_context_db_handle(ctx), checkpoint_from_wal_hook,
+                            sqlite3_user_data(ctx)) == NULL);
+    sqlite3_result_int(ctx, 42);
+}
+
+static void check_wal_hook_installed_by_statement(sqlite3 *db) {
+    int calls = 0;
+    exec_ok(db, "PRAGMA journal_mode=WAL");
+    assert(sqlite3_wal_autocheckpoint(db, 0) == SQLITE_OK);
+    assert(sqlite3_create_function(db, "install_wal_hook", 0, SQLITE_UTF8, &calls,
+                                   install_wal_hook, NULL, NULL) == SQLITE_OK);
+    sqlite3_stmt *stmt = prepare(db, "INSERT INTO t VALUES(install_wal_hook())");
+    alarm(15); /* Bound a regression that deadlocks attempting to checkpoint. */
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    alarm(0);
+    assert(calls == 1);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    assert(sqlite3_wal_hook(db, NULL, NULL) == &calls);
 }
 
 static void check_transient_predicate_collations(sqlite3 *db) {
@@ -372,6 +406,7 @@ int main(int argc, char **argv) {
     assert(sqlite3_prepare_v2(db, "SELECT * FROM fts3tokenize", -1, &stmt, NULL) == SQLITE_ERROR);
     assert(strcmp(sqlite3_errmsg(db), "no such table: fts3tokenize") == 0);
     check_busy_commit(argv[1], db);
+    check_wal_hook_installed_by_statement(db);
     assert(sqlite3_close(db) == SQLITE_OK);
     check_failed_shared_attachment(argv[1], &schema_logs);
 

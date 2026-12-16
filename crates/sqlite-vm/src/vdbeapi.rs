@@ -430,8 +430,7 @@ impl Statement {
                 if let Some(pending) = pending_wal {
                     *pending = true;
                 } else {
-                    let failure = do_wal_callbacks(host);
-                    self.finish_wal_step(host, failure)?;
+                    self.finish_wal_step_inline(host)?;
                 }
                 return Ok(Step::Done);
             }
@@ -542,6 +541,12 @@ impl Statement {
             }
         }
         unreachable!("the final step attempt does not retry")
+    }
+
+    /// Complete a successful autocommit step with the host's inline WAL handling.
+    pub fn finish_wal_step_inline(&mut self, host: &mut dyn StatementHost) -> DbResult<()> {
+        let failure = do_wal_callbacks(host);
+        self.finish_wal_step(host, failure)
     }
 
     pub fn finish_wal_step(

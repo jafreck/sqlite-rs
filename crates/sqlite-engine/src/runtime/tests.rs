@@ -2671,6 +2671,54 @@ fn wal_pragmas_configure_the_live_journal() {
 }
 
 #[test]
+fn adapter_step_defers_a_wal_hook_installed_during_execution() {
+    use crate::main::part_01::{
+        sqlite3_wal_autocheckpoint, sqlite3_wal_checkpoint_v2, sqlite3_wal_hook,
+    };
+
+    let file = RuntimeTestFile::new("step-wal-hook");
+    let mut db = file.open(6);
+    db.exec(Some(b"PRAGMA journal_mode=WAL"), None).unwrap();
+    sqlite3_wal_autocheckpoint(db.connection_mut(), 1);
+    let create = db.prepare_v2(Some(b"CREATE TABLE t(x)"), -1).unwrap().statement.unwrap();
+    assert_eq!(db.step_before_wal(create).unwrap(), Some(StepOutcome::Done));
+    db.finalize(create).unwrap();
+    let (mut log, mut backfilled) = (-1, -1);
+    assert_eq!(
+        sqlite3_wal_checkpoint_v2(
+            db.connection_mut(), Some(b"main"), -1, Some(&mut log), Some(&mut backfilled),
+        ),
+        ResultCode::OK,
+    );
+    assert!(log > 0);
+    assert_eq!(backfilled, log);
+
+    let calls = Arc::new(AtomicU64::new(0));
+    let recorded = Arc::clone(&calls);
+    let insert = db.prepare_v2(Some(b"INSERT INTO t VALUES(1)"), -1).unwrap().statement.unwrap();
+    db.set_scoped_progress_handler(1, Some(move |db: &mut ConnectionRuntime| {
+        db.set_scoped_progress_handler(0, None::<fn(&mut ConnectionRuntime) -> bool>);
+        let recorded = Arc::clone(&recorded);
+        sqlite3_wal_hook(db.connection_mut(), Some(Arc::new(move |_, schema, frames| {
+            assert_eq!(schema, b"main");
+            assert!(frames > 0);
+            recorded.fetch_add(1, Relaxed);
+            Ok(())
+        })));
+        false
+    }));
+    assert_eq!(db.step_before_wal(insert).unwrap(), None);
+    assert_eq!(calls.load(Relaxed), 0);
+    let mut index = 0;
+    db.next_step_wal_callback(&mut index, true).unwrap().unwrap()().unwrap();
+    assert!(db.next_step_wal_callback(&mut index, true).unwrap().is_none());
+    assert_eq!(calls.load(Relaxed), 1);
+    db.finish_step_wal(insert, None).unwrap();
+    db.finalize(insert).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
 fn live_pragma_busy_timeout_and_threads_share_connection_api_state() {
     use super::super::{sqlite3_busy_handler, sqlite3_busy_timeout, sqlite3_limit};
     use core::sqlitelimit::{HARD_LIMITS, SQLITE_LIMIT_WORKER_THREADS};
@@ -4774,6 +4822,36 @@ fn adapter_open_can_run_sql_before_completion_and_retains_auto_extension_errors(
     assert_eq!(
         sqlite3_errmsg(Some(sick.connection())),
         b"automatic extension loading failed: adapter rejected open"
+    );
+    assert_eq!(sick.close(), ResultCode::OK);
+}
+
+#[test]
+fn adapter_open_skips_initialization_after_runtime_setup_fails() {
+    let mut lifecycle = Lifecycle::default();
+    let (opened, defaults) = begin_open_database(
+        Some(b":memory:"),
+        OpenFlags::READ_WRITE.bits() | OpenFlags::CREATE.bits(),
+        None,
+        &mut lifecycle,
+        sqlite3_builtin_extensions,
+    );
+    assert!(defaults.is_some());
+    let mut outcome = ConnectionRuntime::from_open(opened, lifecycle);
+    let runtime = outcome.connection.as_mut().unwrap();
+    // Simulate a runtime module registration failure after the base open succeeded.
+    auto_extension_error(&mut runtime.db, &DbError::new(ResultCode::FULL, "module registration failed"));
+    outcome.code = finish_open(&mut runtime.db, &mut runtime.lifecycle);
+
+    let mut opening = RuntimeOpening::new(outcome, defaults);
+    assert!(opening.connection_mut().is_none());
+    let failed = opening.complete(Ok(()));
+    assert_eq!(failed.code, ResultCode::FULL);
+    let mut sick = failed.connection.unwrap();
+    assert_eq!(sick.connection().view().open_state, OpenState::Sick);
+    assert_eq!(
+        sqlite3_errmsg(Some(sick.connection())),
+        b"automatic extension loading failed: module registration failed",
     );
     assert_eq!(sick.close(), ResultCode::OK);
 }

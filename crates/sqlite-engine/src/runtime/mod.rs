@@ -66,6 +66,15 @@ pub struct RuntimeOpening {
 }
 
 impl RuntimeOpening {
+    fn new(outcome: RuntimeOpenOutcome, defaults: Option<OpenDefaults>) -> Self {
+        let defaults = defaults.filter(|_| outcome.code == ResultCode::OK);
+        Self {
+            outcome,
+            defaults,
+            utf16: false,
+        }
+    }
+
     /// Only available when open reached the adapter initialization phase.
     pub fn connection_mut(&mut self) -> Option<&mut ConnectionRuntime> {
         self.defaults.as_ref()?;
@@ -304,11 +313,7 @@ impl ConnectionRuntime {
             &mut lifecycle,
             sqlite3_builtin_extensions,
         );
-        RuntimeOpening {
-            outcome: Self::from_open(opened, lifecycle),
-            defaults,
-            utf16: false,
-        }
+        RuntimeOpening::new(Self::from_open(opened, lifecycle), defaults)
     }
 
     pub fn begin_open16(
@@ -710,16 +715,19 @@ impl ConnectionRuntime {
     /// C callbacks can enter this connection again, so leave a completed
     /// statement in its slot before handing a registered WAL hook to C.
     pub fn step_before_wal(&mut self, id: StatementId) -> DbResult<Option<StepOutcome>> {
-        if self.db.hooks.wal.is_none() {
-            return self.step(id).map(Some);
-        }
-        let result = self.with_statement(id, |statement, host| {
-            match statement.step_before_wal(host)? {
+        let result = self.operate(id, true, |mut statement, host| {
+            let result = (|| match statement.step_before_wal(host)? {
                 Some(Step::Row(_)) => Ok(Some(StepOutcome::Row)),
                 Some(Step::Done) => Ok(Some(StepOutcome::Done)),
                 Some(Step::Busy(error) | Step::Reprepare(error)) => Err(error),
+                // An execution callback may have changed the WAL registration.
+                None if !host.has_wal_hook() => {
+                    statement.finish_wal_step_inline(host)?;
+                    Ok(Some(StepOutcome::Done))
+                }
                 None => Ok(None),
-            }
+            })();
+            (Some(statement), result)
         });
         self.clear_sql_row(id);
         self.mask_result(result)
