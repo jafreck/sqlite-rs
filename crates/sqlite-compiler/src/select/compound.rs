@@ -7,7 +7,7 @@ use core::sqliteint::{
     Affinity, AuthorizerDecision, Bitmask, CompoundOp, CursorId, DbError, DbResult, Expr,
     ExprArguments, ExprDetail, ExprFlags, ExprList, ExprListItem, ExprListRef, ExprLiteral, ExprOp,
     ExprOrigin, KeyCollation, KeyInfo, OnClauseKind, Optimization, Parse, Pc, Register, ResultCode,
-    Select, SelectDest, SelectDestKind, SelectFlags, SourceArguments, SourceBinding, SrcList,
+    Select, SelectDest, SelectDestKind, SelectFlags, SourceArguments, SourceBinding, SrcList, Table,
     WalkControl, Walker, OPFLAG_APPEND, OPFLAG_PERMUTE,
 };
 use core::util::{log_est, log_est_add};
@@ -27,6 +27,7 @@ use crate::expr::analysis_subqueries::{expr_is_integer, expr_truth_value, vector
 use crate::expr::ast_affinity::{expr_int32, expr_is_vector, expr_list_append, with_expr_collation};
 use crate::expr::emit::ExprEmitServices;
 use crate::expr::matching_aggregates::{get_temp_range, release_temp_range};
+use crate::resolve::expr_col_used;
 use crate::spine::CompileContext;
 use crate::walker::{select_walk_noop, walk_select};
 use crate::wherecode::WhereLowerer;
@@ -1543,23 +1544,20 @@ pub(crate) fn unwrap_if_null_row(select: &mut Select, cursor: CursorId) -> DbRes
     subst_select(&mut context, select, false)
 }
 
-struct ColumnUsage<F> {
+struct ColumnUsage<'a> {
     cursor: CursorId,
+    table: &'a Table,
     mask: Bitmask,
-    column_mask: F,
     error: Option<DbError>,
 }
 
-fn recompute_columns_used_expr<F>(
-    walker: &mut Walker<'_, '_, ColumnUsage<F>>,
+fn recompute_columns_used_expr(
+    walker: &mut Walker<'_, '_, ColumnUsage<'_>>,
     expr: &mut Expr,
-) -> WalkControl
-where
-    F: FnMut(&Expr) -> DbResult<Bitmask>,
-{
+) -> WalkControl {
     let state = &mut walker.context;
     if is_column(expr) && cursor_is(expr, state.cursor) && expr.column_or_variable >= 0 {
-        match (state.column_mask)(expr) {
+        match expr_col_used(state.table, expr.column_or_variable as u16) {
             Ok(mask) => state.mask |= mask,
             Err(error) => {
                 state.error = Some(error);
@@ -1571,28 +1569,25 @@ where
 }
 
 pub(crate) fn recompute_columns_used(
-    parse: &mut Parse<'_>,
     select: &mut Select,
     source_index: usize,
-    column_mask: impl FnMut(&Expr) -> DbResult<Bitmask>,
+    table: &Table,
 ) -> DbResult<()> {
     let source = select
         .source
         .0
         .get(source_index)
         .ok_or_else(|| internal("invalid FROM source index"))?;
-    if source.table.is_none() {
-        return Ok(());
-    }
     let cursor = source
         .cursor
         .ok_or_else(|| internal("missing FROM cursor"))?;
+    let mut parse = Parse::default();
     let mut walker = Walker {
-        parse,
+        parse: &mut parse,
         context: ColumnUsage {
             cursor,
+            table,
             mask: 0,
-            column_mask,
             error: None,
         },
         expr_callback: Some(recompute_columns_used_expr),
@@ -1745,7 +1740,7 @@ mod tests {
         AggInfo, AggInfoId, AuthorizerRequest, CollationHost, CollationLookup, CollationLookupMode,
         ConnectionId, ConnectionView, DbId, DiagnosticHost, Encoding, FunctionResolution, Index,
         IndexId, IndexSample, InterruptFlag, OpenState, ResolvedCollation, SchemaInitInfo,
-        SchemaLoadState, SortFlags, SqlHost, StatementId, Subquery, Table, TableId, Token, Trigger,
+        SchemaLoadState, SortFlags, SqlHost, StatementId, Subquery, TableId, Token, Trigger,
         TriggerId, Value, VirtualTableId,
     };
     use core::sqlitelimit::HARD_LIMITS;
@@ -2566,10 +2561,18 @@ mod tests {
             assert_eq!(arm.source.0[0].cursor, Some(CursorId(6)));
             assert_eq!(arm.result.0[0].expr.table_or_register, 6);
         }
-        recompute_columns_used(&mut parse, &mut query, 0, |expr| {
-            Ok(1 << expr.column_or_variable.min(63))
-        })
-        .unwrap();
+        let table = super::super::rewrite::transient_table(
+            b"wide".as_slice().into(),
+            (0..66)
+                .map(|_| crate::delete::tests::column(b"x", Affinity::Integer))
+                .collect(),
+            core::sqliteint::TableKind::Ordinary {
+                add_column_offset: 0,
+                foreign_keys: Vec::new(),
+                defaults: ExprList::default(),
+            },
+        );
+        recompute_columns_used(&mut query, 0, &table).unwrap();
         assert_eq!(query.source.0[0].col_used, (1 << 63) | (1 << 2));
         query.source.0[1].via_coroutine = true;
         assert!(src_list_has_coroutine(&query.source, Some(0)));

@@ -1057,14 +1057,10 @@ pub fn free_index(objects: &mut impl SchemaObjects, index: IndexId) -> DbResult<
 pub fn unlink_and_delete_index(
     schema: &mut Schema,
     objects: &mut impl SchemaObjects,
-    name: Box<[u8]>,
+    name: &[u8],
     flags: &mut DbFlags,
 ) -> DbResult<()> {
-    if let Some(id) = schema
-        .indexes
-        .insert(name, None)
-        .map_err(|(error, _)| error)?
-    {
+    if let Some(id) = schema.indexes.remove(name) {
         let index = objects.take_index(id)?;
         objects
             .table_mut(index.table)?
@@ -2005,13 +2001,7 @@ mod tests {
             keys_unlinked: false,
         };
         let mut flags = DbFlags::default();
-        unlink_and_delete_index(
-            &mut schema,
-            &mut objects,
-            b"OTHER".as_slice().into(),
-            &mut flags,
-        )
-        .unwrap();
+        unlink_and_delete_index(&mut schema, &mut objects, b"OTHER", &mut flags).unwrap();
         assert_eq!(objects.table.as_ref().unwrap().indexes, [PK]);
         assert!(schema.indexes.find(b"other").is_none());
         assert!(flags.contains(DbFlags::SCHEMA_CHANGE));

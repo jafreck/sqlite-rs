@@ -13,12 +13,16 @@ use crate::vtab::{self, VtabHost};
 use compiler::alter::RenameDqsGuard;
 use compiler::analyze::{sqlite3_analysis_load, AnalysisHost};
 use compiler::build::{
-    catalog::{find_table_in_catalog, rebind_table_expressions, unlink_and_delete_table, SchemaObjects},
+    catalog::{
+        find_table_in_catalog, rebind_table_expressions, unlink_and_delete_index,
+        unlink_and_delete_table, SchemaObjects,
+    },
     tables::root_page_moved,
     SchemaLoadRow,
 };
 use compiler::expr::ast_affinity;
 use compiler::pragma::descriptors::invalidate_temp_storage;
+use compiler::trigger::unlink_and_delete_trigger;
 use compiler::whereint::{ComparisonCollation, VtabPlanAttempt};
 use compiler::{CatalogSchema, CompileHost, SchemaObject};
 use core::global::SQLITE3_CONFIG;
@@ -305,11 +309,19 @@ impl Catalog {
         Ok((table, ordinal))
     }
 
-    fn clear(&mut self, db: DbId) -> DbResult<()> {
+    fn with_schema_objects<T>(
+        &mut self,
+        db: DbId,
+        run: impl FnOnce(&mut Schema, &mut Self) -> DbResult<T>,
+    ) -> DbResult<T> {
         let mut schema = std::mem::take(self.schema_mut(db)?);
-        let result = sqlite3_schema_clear(&mut schema, self);
+        let result = run(&mut schema, self);
         *self.schema_mut(db)? = schema;
         result
+    }
+
+    fn clear(&mut self, db: DbId) -> DbResult<()> {
+        self.with_schema_objects(db, sqlite3_schema_clear)
     }
 
     pub(super) fn set_attachment_schema_id(&mut self, db: DbId, schema: SchemaId) {
@@ -427,13 +439,40 @@ impl ConnectionRuntime {
 
     pub(super) fn unlink_catalog_table(&mut self, db: DbId, name: &[u8]) -> DbResult<()> {
         let name = copy_bytes(name)?.into_boxed_slice();
-        let mut schema = std::mem::take(self.catalog.schema_mut(db)?);
-        if let Some(id) = schema.tables.find(&name) {
+        if let Some(id) = self.catalog.schema(db)?.tables.find(&name) {
             self.vtabs.registry.queue_disconnect(*id);
         }
-        let result = unlink_and_delete_table(&mut schema, &mut self.catalog, name, &mut self.db.db_flags);
-        *self.catalog.schema_mut(db)? = schema;
-        result
+        let flags = &mut self.db.db_flags;
+        self.catalog.with_schema_objects(db, |schema, objects| {
+            unlink_and_delete_table(schema, objects, name, flags)
+        })
+    }
+
+    pub(super) fn unlink_catalog_index(&mut self, db: DbId, name: &[u8]) -> DbResult<()> {
+        let flags = &mut self.db.db_flags;
+        self.catalog.with_schema_objects(db, |schema, objects| {
+            unlink_and_delete_index(schema, objects, name, flags)
+        })
+    }
+
+    pub(super) fn unlink_catalog_trigger(&mut self, db: DbId, name: &[u8]) -> DbResult<()> {
+        let flags = &mut self.db.db_flags;
+        self.catalog.with_schema_objects(db, |schema, objects| {
+            unlink_and_delete_trigger(schema, name, flags, |schema, id| {
+                let trigger = objects
+                    .triggers
+                    .get(id.0 as usize)
+                    .and_then(Option::as_deref)
+                    .ok_or_else(stale)?;
+                if trigger.schema == trigger.table_schema {
+                    if let Some(&table) = schema.tables.find(&trigger.table) {
+                        objects.table_mut(table)?.triggers.retain(|&entry| entry != id);
+                    }
+                }
+                objects.release_trigger(id)
+            })
+            .map(drop)
+        })
     }
 
     fn queue_schema_vtabs(&mut self, db: DbId) -> DbResult<()> {
@@ -564,6 +603,11 @@ impl ConnectionRuntime {
         Ok(())
     }
 
+    fn schema_reset_slot_count(&self) -> usize {
+        // ATTACH registers the database slot before its catalog Schema exists.
+        self.db.databases.len().min(2 + self.catalog.attached.len())
+    }
+
     pub(super) fn request_schema_reset(
         &mut self,
         database: Option<DbId>,
@@ -573,7 +617,7 @@ impl ConnectionRuntime {
             self.catalog.schema_mut(db)?.flags.insert(SchemaFlags::RESET_WANTED);
             self.catalog.schema_mut(DbId::TEMP)?.flags.insert(SchemaFlags::RESET_WANTED);
         } else {
-            for index in 0..self.db.databases.len() {
+            for index in 0..self.schema_reset_slot_count() {
                 let db = DbId::new(index as u8).ok_or_else(stale)?;
                 self.catalog.schema_mut(db)?.flags.insert(SchemaFlags::RESET_WANTED);
             }
@@ -592,7 +636,7 @@ impl ConnectionRuntime {
                 in_use.union(slot.databases);
             }
         }
-        for index in 0..self.db.databases.len() {
+        for index in 0..self.schema_reset_slot_count() {
             let db = DbId::new(index as u8).ok_or_else(stale)?;
             if in_use.test(db) || !self.catalog.schema(db)?.flags.contains(SchemaFlags::RESET_WANTED) {
                 continue;

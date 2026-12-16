@@ -794,20 +794,17 @@ pub(crate) fn drop_trigger_ptr(
     )
 }
 
-/// Remove the hash and table links before the caller drops the returned slot
-/// from its trigger arena. Only same-schema triggers have a table-list link.
+/// Remove the hash entry, then let the catalog unlink any table-list entry
+/// and release the arena slot. Only same-schema triggers have table-list links.
 pub fn unlink_and_delete_trigger(
     schema: &mut Schema,
-    name: Box<[u8]>,
+    name: &[u8],
     flags: &mut DbFlags,
-    unlink_table: impl FnOnce(TriggerId),
+    release: impl FnOnce(&Schema, TriggerId) -> DbResult<()>,
 ) -> DbResult<Option<TriggerId>> {
-    let removed = schema
-        .triggers
-        .insert(name, None)
-        .map_err(|(error, _)| error)?;
+    let removed = schema.triggers.remove(name);
     if let Some(id) = removed {
-        unlink_table(id);
+        release(schema, id)?;
         flags.insert(DbFlags::SCHEMA_CHANGE);
     }
     Ok(removed)
@@ -1841,8 +1838,9 @@ mod tests {
         let mut flags = DbFlags::default();
         let mut linked = vec![TriggerId(2), trigger, TriggerId(3)];
         assert_eq!(
-            unlink_and_delete_trigger(&mut schema, Box::from(&b"TRIG"[..]), &mut flags, |id| {
+            unlink_and_delete_trigger(&mut schema, b"TRIG", &mut flags, |_, id| {
                 linked.retain(|entry| *entry != id);
+                Ok(())
             })
             .unwrap(),
             Some(trigger)
@@ -1853,9 +1851,9 @@ mod tests {
         assert_eq!(
             unlink_and_delete_trigger(
                 &mut schema,
-                Box::from(&b"trig"[..]),
+                b"trig",
                 &mut flags,
-                |_| panic!("already unlinked")
+                |_, _| panic!("already unlinked")
             )
             .unwrap(),
             None

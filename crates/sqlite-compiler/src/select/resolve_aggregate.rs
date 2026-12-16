@@ -3,7 +3,7 @@
 use std::{collections::HashMap, mem, num::NonZeroU32, sync::Arc};
 
 use core::sqliteint::{
-    Affinity, AggInfo, AggInfoId, AggregateAnalysisMode, Bitmask, ColumnFlags, CompoundOp,
+    Affinity, AggInfo, AggInfoId, AggregateAnalysisMode, ColumnFlags, CompoundOp,
     ConnectionFlags, CteUse, CursorId, DbError, DbId, DbResult, DistinctMode, Expr,
     ExprArguments, ExprCodeListFlags, ExprDetail, ExprFlags, ExprList, ExprListItem, ExprListRef,
     ExprLiteral, ExprNameKind, ExprOp, ExprOrigin, FuncDef, JoinType, KeyCollation,
@@ -23,6 +23,7 @@ use vm::{
     P4,
 };
 
+use super::compound::recompute_columns_used;
 use crate::{
     auth::record_error,
     build::sources_txn::subquery_detach,
@@ -1108,8 +1109,8 @@ pub(crate) fn count_of_view_optimization(
 
 pub(crate) fn exists_to_join(
     compile: &mut CompileContext<'_, '_, '_>,
+    services: &impl SelectPrepServices,
     select: &mut Select,
-    mut column_use: impl FnMut(&Expr) -> DbResult<Bitmask>,
 ) -> DbResult<()> {
     parse_ok(compile)?;
     if select
@@ -1132,33 +1133,8 @@ pub(crate) fn exists_to_join(
             }
         }
         for (index, _) in lifted {
-            let cursor = select.source.0[index]
-                .cursor
-                .ok_or_else(|| internal("missing EXISTS cursor"))?;
-            let mut used = 0;
-            let mut parse = Parse::default();
-            // AND the clauses first so correlated references anywhere in the SELECT
-            // are included in the replacement source's column-use mask.
-            let mut gather = walker(&mut parse, (cursor, &mut column_use, &mut used, Ok(())));
-            gather.select_callback = Some(select_walk_noop);
-            gather.expr_callback = Some(|w, expr| {
-                if opcode(expr) == TK_COLUMN
-                    && u32::try_from(expr.table_or_register).ok() == Some(w.context.0 .0)
-                    && expr.column_or_variable >= 0
-                {
-                    match w.context.1(expr) {
-                        Ok(mask) => *w.context.2 |= mask,
-                        Err(error) => {
-                            w.context.3 = Err(error);
-                            return WalkControl::Abort;
-                        }
-                    }
-                }
-                WalkControl::Continue
-            });
-            walk_select(&mut gather, Some(select));
-            gather.context.3?;
-            select.source.0[index].col_used = used;
+            let (table, _) = services.source_table(compile, &select.source.0[index])?;
+            recompute_columns_used(select, index, table)?;
         }
     }
     Ok(())
@@ -3850,7 +3826,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn exists_lift_marks_a_semijoin_and_renumbers_only_the_inner_cursor() {
+    fn exists_lift_remaps_the_inner_cursor_and_keeps_generated_column_dependencies() {
         let mut host = AggregateHost::new();
         let mut parse = Parse::default();
         let mut state = CompileState::new(&mut host, &mut parse, 1000);
@@ -3858,14 +3834,23 @@ pub(crate) mod tests {
             CompileContext::new(&mut state, Default::default(), ParseTail::default(), 0);
         let outer = compile.alloc_cursors(ONE).unwrap();
         let inner = compile.alloc_cursors(ONE).unwrap();
+        let mut table = fixture_table(b"inner");
+        table.flags.insert(TableFlags::HAS_GENERATED);
+        table.columns[1].flags = ColumnFlags::VIRTUAL;
+        table.non_virtual_columns = 1;
+        let services = PrepFixture {
+            tables: [table, fixture_table(b"outer")],
+            typed: Vec::new(),
+        };
+        let mut generated = column(inner.0);
+        generated.column_or_variable = 1;
         let mut expr = term(TK_EXISTS);
         expr.arguments = ExprArguments::Select(Box::new(Select {
-            source: SrcList(vec![source(inner.0, JoinType::INNER)]),
-            predicate: Some(binary(
-                syntax::parse::TK_EQ,
-                column(outer.0),
-                column(inner.0),
-            )),
+            source: SrcList(vec![SrcItem {
+                table: Some(TableId(0)),
+                ..source(inner.0, JoinType::INNER)
+            }]),
+            predicate: Some(binary(syntax::parse::TK_EQ, column(outer.0), generated)),
             ..Select::default()
         }));
         let mut select = Select {
@@ -3873,14 +3858,11 @@ pub(crate) mod tests {
             predicate: Some(expr),
             ..Select::default()
         };
-        exists_to_join(&mut compile, &mut select, |expr| {
-            Ok(1 << expr.column_or_variable)
-        })
-        .unwrap();
+        exists_to_join(&mut compile, &services, &mut select).unwrap();
         let moved = &select.source.0[1];
         assert!(moved.from_exists);
         assert_ne!(moved.cursor, Some(inner));
-        assert_eq!(moved.col_used, 1);
+        assert_eq!(moved.col_used, 0b11);
         let predicate = select.predicate.unwrap();
         assert_eq!(opcode(&predicate.left.unwrap()), TK_INTEGER);
         let correlation = predicate.right.unwrap();

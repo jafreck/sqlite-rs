@@ -584,6 +584,12 @@ impl VmHost for NativeVm<'_, '_> {
     fn interrupt_flag(&self) -> &InterruptFlag {
         &self.runtime.db.interrupt
     }
+    fn once_reset_threshold(&self) -> i32 {
+        core::global::SQLITE3_CONFIG
+            .read()
+            .expect("SQLite configuration lock")
+            .once_reset_threshold
+    }
     fn connection_memory(&self) -> Option<ConnectionMemory> {
         Some(self.runtime.db.memory.memory())
     }
@@ -1875,7 +1881,8 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
     fn unlink_schema_object(&mut self, db: DbId, object: SchemaObject, name: &[u8]) -> DbResult<()> {
         match object {
             SchemaObject::Table => self.runtime.unlink_catalog_table(db, name),
-            _ => self.runtime.reset_schema(Some(db)),
+            SchemaObject::Index => self.runtime.unlink_catalog_index(db, name),
+            SchemaObject::Trigger => self.runtime.unlink_catalog_trigger(db, name),
         }
     }
     fn statement_expired(&self) -> bool {

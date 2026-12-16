@@ -19,6 +19,45 @@ static sqlite3_stmt *prepare(sqlite3 *db, const char *sql) {
     return stmt;
 }
 
+static void check_integer_rows(sqlite3 *db, const char *sql, const int *values, size_t count) {
+    sqlite3_stmt *stmt = prepare(db, sql);
+    for (size_t i = 0; i < count; ++i) {
+        assert(sqlite3_step(stmt) == SQLITE_ROW);
+        assert(sqlite3_column_type(stmt, 0) == SQLITE_INTEGER);
+        assert(sqlite3_column_int(stmt, 0) == values[i]);
+    }
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+}
+
+static void check_select_rewrites(sqlite3 *db) {
+    exec_ok(db, "CREATE TABLE unsorted(x,y); INSERT INTO unsorted VALUES(2,20),(1,10);"
+                "CREATE TABLE fire(x);"
+                "CREATE TRIGGER tr_sort AFTER INSERT ON fire"
+                " BEGIN SELECT x FROM (SELECT x FROM unsorted ORDER BY y); END;");
+    check_integer_rows(db,
+        "SELECT EXISTS(SELECT x FROM (SELECT x FROM unsorted ORDER BY y))",
+        (int[]){1}, 1);
+    exec_ok(db, "INSERT INTO fire VALUES(1)");
+    check_integer_rows(db,
+        "WITH RECURSIVE q(n) AS (SELECT x FROM (SELECT x FROM unsorted ORDER BY y)"
+        " UNION ALL SELECT n+2 FROM q WHERE n<3) SELECT n FROM q",
+        (int[]){2, 1, 4, 3}, 4);
+    check_integer_rows(db,
+        "WITH RECURSIVE q(n) AS (SELECT x FROM (SELECT x FROM unsorted ORDER BY y)"
+        " UNION SELECT n+2 FROM q WHERE n<3 ORDER BY 1) SELECT n FROM q",
+        (int[]){1, 2, 3, 4}, 4);
+
+    exec_ok(db, "CREATE TABLE outer_keys(x INTEGER); INSERT INTO outer_keys VALUES(1),(2),(3);"
+                "CREATE TABLE generated_keys(k INTEGER, base INTEGER,"
+                " g INTEGER AS (base+1) VIRTUAL);"
+                "INSERT INTO generated_keys(k,base) VALUES(1,0),(2,9),(3,2);");
+    check_integer_rows(db,
+        "SELECT x FROM outer_keys WHERE EXISTS("
+        " SELECT 1 FROM generated_keys WHERE k=x AND g+0=x) ORDER BY x",
+        (int[]){1, 3}, 2);
+}
+
 static void check_prepare_error_offsets(sqlite3 *db) {
     sqlite3_stmt *stmt = NULL;
     const struct {
@@ -183,10 +222,82 @@ static void check_trigger_error_offset(sqlite3 *db) {
     assert(sqlite3_error_offset(db) == -1);
 }
 
+static void count_schema_logs(void *arg, int code, const char *message) {
+    (void)message;
+    if (code == SQLITE_SCHEMA) ++*(int *)arg;
+}
+
+static void check_failed_shared_attachment(const char *path, const int *schema_logs) {
+    sqlite3 *db = NULL, *peer = NULL;
+    const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_SHAREDCACHE;
+    assert(sqlite3_open_v2(path, &peer, flags, NULL) == SQLITE_OK);
+    exec_ok(peer, "SELECT x FROM t");
+    assert(sqlite3_open_v2(":memory:", &db, flags, NULL) == SQLITE_OK);
+    exec_ok(db, "PRAGMA encoding='UTF-16le'; CREATE TABLE held(x); INSERT INTO held VALUES(1),(2);"
+                "CREATE TEMP TABLE tmp(x)");
+    sqlite3_stmt *reader = prepare(db, "SELECT x FROM held");
+    assert(sqlite3_step(reader) == SQLITE_ROW && sqlite3_column_int(reader, 0) == 1);
+    sqlite3_stmt *attach = prepare(db, "ATTACH ?1 AS aux");
+    assert(sqlite3_bind_text(attach, 1, path, -1, SQLITE_STATIC) == SQLITE_OK);
+    int before = *schema_logs;
+    assert(sqlite3_step(attach) == SQLITE_ERROR);
+    assert(strcmp(sqlite3_errmsg(db), "attached databases must use the same text encoding as main database") == 0);
+    assert(sqlite3_finalize(attach) == SQLITE_ERROR);
+    assert(*schema_logs == before);
+    assert(sqlite3_step(reader) == SQLITE_ROW && sqlite3_column_int(reader, 0) == 2);
+    assert(sqlite3_finalize(reader) == SQLITE_OK);
+    exec_ok(db, "ATTACH ':memory:' AS aux; SELECT * FROM held, tmp");
+    assert(sqlite3_close(db) == SQLITE_OK);
+    assert(sqlite3_close(peer) == SQLITE_OK);
+}
+
+static void check_drop_catalog_objects(sqlite3 *db) {
+    exec_ok(db, "CREATE TABLE held(x); INSERT INTO held VALUES(1),(2);"
+                "CREATE TABLE target(x); CREATE TABLE audit(x); CREATE INDEX idx ON target(x);"
+                "CREATE TRIGGER kept AFTER INSERT ON target BEGIN INSERT INTO audit VALUES(new.x); END;"
+                "CREATE TRIGGER removed AFTER INSERT ON target BEGIN INSERT INTO audit VALUES(99); END;"
+                "CREATE TEMP TRIGGER removed AFTER INSERT ON main.target BEGIN INSERT INTO audit VALUES(98); END;");
+    sqlite3_stmt *reader = prepare(db, "SELECT x FROM held");
+    assert(sqlite3_step(reader) == SQLITE_ROW);
+    exec_ok(db, "DROP TRIGGER main.REMOVED; DROP TRIGGER temp.REMOVED; INSERT INTO target VALUES(7)");
+    sqlite3_stmt *audit = prepare(db, "SELECT x FROM audit");
+    assert(sqlite3_step(audit) == SQLITE_ROW && sqlite3_column_int(audit, 0) == 7);
+    assert(sqlite3_step(audit) == SQLITE_DONE);
+    assert(sqlite3_finalize(audit) == SQLITE_OK);
+    assert(sqlite3_step(reader) == SQLITE_ROW);
+    assert(sqlite3_finalize(reader) == SQLITE_OK);
+
+    exec_ok(db, "CREATE VIRTUAL TABLE pending_docs USING fts5(body);"
+                "BEGIN; INSERT INTO pending_docs VALUES('pending'); DROP INDEX main.IDX");
+    sqlite3_stmt *query = prepare(db, "SELECT body FROM pending_docs WHERE pending_docs MATCH 'pending'");
+    assert(sqlite3_step(query) == SQLITE_ROW);
+    assert(strcmp((const char *)sqlite3_column_text(query, 0), "pending") == 0);
+    assert(sqlite3_step(query) == SQLITE_DONE);
+    assert(sqlite3_finalize(query) == SQLITE_OK);
+    exec_ok(db, "COMMIT; CREATE INDEX idx ON target(x)");
+}
+
+static void check_once_reset_threshold(sqlite3 *db) {
+    sqlite3_stmt *stmt = prepare(db, "SELECT (SELECT 1),2,3,4,5,6,7,8,9,10");
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 1);
+    assert(sqlite3_reset(stmt) == SQLITE_OK);
+    assert(sqlite3_test_control(SQLITE_TESTCTRL_ONCE_RESET_THRESHOLD, 1) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 1);
+    assert(sqlite3_reset(stmt) == SQLITE_OK);
+    /* With at least ten registers, switching to EXPLAIN retains the running program. */
+    assert(sqlite3_stmt_explain(stmt, 1) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(strcmp((const char *)sqlite3_column_text(stmt, 1), "Init") == 0);
+    assert(sqlite3_column_int(stmt, 2) == 1);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+}
+
 int main(int argc, char **argv) {
     sqlite3 *db = NULL, *peer = NULL;
     sqlite3_stmt *stmt = NULL;
     assert(argc == 2);
+    int schema_logs = 0;
+    assert(sqlite3_config(SQLITE_CONFIG_LOG, count_schema_logs, &schema_logs) == SQLITE_OK);
     check_exec_misuse();
     assert(sqlite3_open(argv[1], &db) == SQLITE_OK);
     exec_ok(db, "CREATE TABLE t(x); INSERT INTO t VALUES(1), (2)");
@@ -262,10 +373,13 @@ int main(int argc, char **argv) {
     assert(strcmp(sqlite3_errmsg(db), "no such table: fts3tokenize") == 0);
     check_busy_commit(argv[1], db);
     assert(sqlite3_close(db) == SQLITE_OK);
+    check_failed_shared_attachment(argv[1], &schema_logs);
 
     assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
     check_trigger_error_offset(db);
     check_transient_predicate_collations(db);
+    check_select_rewrites(db);
+    check_drop_catalog_objects(db);
     exec_ok(db, "CREATE TABLE t(x); INSERT INTO t VALUES(3), (4)");
     check_prepare_error_offsets(db);
     assert(sqlite3_create_collation(db, "BINARY", SQLITE_UTF8, NULL, NULL) == SQLITE_OK);
@@ -286,6 +400,7 @@ int main(int argc, char **argv) {
     assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 4);
     assert(sqlite3_step(stmt) == SQLITE_DONE);
     assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    check_once_reset_threshold(db);
     assert(sqlite3_close(db) == SQLITE_OK);
     return 0;
 }

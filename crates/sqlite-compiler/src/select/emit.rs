@@ -8,7 +8,7 @@ use core::sqliteint::{
     ExprOp, JoinType, KeyInfo, LogEst, Materialization, Optimization, Parse,
     ParseCleanup, Pc, Register, ResolverScopes, ResultCode, SchemaRoot, Select, SelectDest,
     SelectDestKind, SelectFlags, SortFlags, SourceBinding, SrcItem, SrcList, TableFlags, TableId,
-    TableLock, WhereAuxiliary, WhereFlags, WherePlanOptions, BMS, SQLITE_FUNC_NEEDCOLL,
+    TableLock, WhereAuxiliary, WhereFlags, WherePlanOptions, SQLITE_FUNC_NEEDCOLL,
 };
 use core::vdbemem::ValueEnvironment;
 use storage::btree::BTREE_UNORDERED;
@@ -261,7 +261,8 @@ fn emit_select<S: SelectEmitServices>(
     dest: &mut SelectDest,
     stream_parent: &mut Option<Pc>,
 ) -> DbResult<SelectEmission> {
-    if dest.ignorable_order_by() && !select.order_by.0.is_empty() {
+    let order_matters = !dest.ignorable_order_by();
+    if !order_matters && !select.order_by.0.is_empty() {
         ctx.with_parse(|parse| select_omit_order_by(parse, select))?;
     }
     if can_ignore_distinct(dest, select.limit.as_ref()) {
@@ -310,9 +311,7 @@ fn emit_select<S: SelectEmitServices>(
         })?;
     }
     if Optimization::ExistsToJoin.enabled(disabled) && ctx.with_parse(|p| Ok(p.has_exists))? {
-        exists_to_join(ctx, select, |expr| {
-            Ok(1 << (expr.column_or_variable as u32).min(BMS - 1))
-        })?;
+        exists_to_join(ctx, &lowerer.0, select)?;
     }
     if Optimization::PropagateConst.enabled(disabled)
         && select
@@ -330,10 +329,15 @@ fn emit_select<S: SelectEmitServices>(
     }
     emit_sources(ctx, lowerer, select, disabled)?;
 
-    let intent = distinct_intent(&mut lowerer.0, select, disabled)?;
+    // Flattening can lift an ORDER BY into the tree even when the destination ignores it.
+    let intent = distinct_intent(&mut lowerer.0, select, order_matters, disabled)?;
     let mut output = Output {
         dest,
-        sort: open_sort(ctx, &mut lowerer.0, select)?,
+        sort: if order_matters {
+            open_sort(ctx, &mut lowerer.0, select)?
+        } else {
+            None
+        },
         distinct: None,
         intent,
     };
@@ -854,12 +858,14 @@ fn emit_subquery<S: SelectEmitServices>(
 fn distinct_intent<S: SelectEmitServices>(
     services: &mut S,
     select: &mut Select,
+    order_matters: bool,
     disabled: u64,
 ) -> DbResult<DistinctIntent> {
     if !select.flags.contains(SelectFlags::DISTINCT) {
         return Ok(DistinctIntent::None);
     }
-    if !select.flags.contains(SelectFlags::AGGREGATE)
+    if order_matters
+        && !select.flags.contains(SelectFlags::AGGREGATE)
         && !select.order_by.0.is_empty()
         && sqlite3_copy_sort_order(&mut select.result, Some(&select.order_by))
         && expr_list_compare(Some(&select.result), Some(&select.order_by), None)?

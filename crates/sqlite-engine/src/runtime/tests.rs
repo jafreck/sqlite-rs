@@ -607,6 +607,160 @@ fn requested_schema_reset_waits_for_a_suspended_reader() {
 }
 
 #[test]
+fn failed_attachment_resets_catalogs_before_the_new_schema_is_installed() {
+    use compiler::CompileHost;
+    use core::sqliteint::{DbFlags, SchemaFlags};
+    use std::os::unix::ffi::OsStrExt;
+
+    let file = RuntimeTestFile::new("attach-encoding");
+    let mut peer = file.open(6 | 0x0002_0000);
+    peer.exec(
+        Some(b"PRAGMA encoding='UTF-16le'; CREATE TABLE source(x); SELECT * FROM source"),
+        None,
+    )
+    .unwrap();
+    // Seed the B-tree-owned header so ATTACH fails during configuration,
+    // rather than detecting the encoding mismatch while reading the file.
+    let header = CompileHost::schema(&peer, DbId::MAIN).unwrap().schema;
+    mutation::with_schema(
+        peer.tree(DbId::MAIN).unwrap(),
+        &peer.db.locks.enter_all(),
+        |schema| {
+            schema.file_format = header.file_format;
+            schema.encoding = header.encoding;
+        },
+    )
+    .unwrap();
+
+    let mut db = ConnectionRuntime::open_v2(Some(b":memory:"), 6 | 0x40, None)
+        .connection
+        .unwrap();
+    db.exec(
+        Some(b"CREATE TABLE held(x); INSERT INTO held VALUES(1),(2);
+               CREATE TEMP TABLE tmp(x); INSERT INTO tmp VALUES(0)"),
+        None,
+    )
+    .unwrap();
+    let reader = db.prepare_v2(Some(b"SELECT held.x FROM held CROSS JOIN tmp"), -1)
+        .unwrap().statement.unwrap();
+    assert_eq!(db.step(reader).unwrap(), StepOutcome::Row);
+    let attach = db.prepare_v2(Some(b"ATTACH ?1 AS aux"), -1).unwrap().statement.unwrap();
+    let mut uri = b"file:".to_vec();
+    uri.extend_from_slice(file.0.as_os_str().as_bytes());
+    uri.extend_from_slice(b"?cache=shared");
+    SqlHost::bind(&mut db, attach, 1, &Value::Text { bytes: uri, encoding: Encoding::Utf8 }).unwrap();
+    assert!(db.db.db_flags.contains(DbFlags::SCHEMA_KNOWN_OK));
+
+    let error = db.step(attach).unwrap_err();
+    assert_eq!(error.code, ResultCode::ERROR);
+    assert_eq!(
+        error.message_bytes(),
+        b"attached databases must use the same text encoding as main database"
+    );
+    assert!(!db.db.db_flags.contains(DbFlags::SCHEMA_KNOWN_OK));
+    let main = CompileHost::schema(&db, DbId::MAIN).unwrap().schema;
+    assert!(main.flags.contains(SchemaFlags::RESET_WANTED));
+    assert!(main.tables.find(b"held").is_some());
+    let temp = CompileHost::schema(&db, DbId::TEMP).unwrap().schema;
+    assert!(temp.flags.contains(SchemaFlags::RESET_WANTED));
+    assert_eq!(db.db.databases.len(), 2);
+
+    assert_eq!(db.finalize(attach).unwrap_err().code, ResultCode::ERROR);
+    assert_eq!(db.step(reader).unwrap(), StepOutcome::Row);
+    db.finalize(reader).unwrap();
+    db.exec(Some(b"ATTACH ':memory:' AS aux; SELECT * FROM held, tmp"), None).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+    assert_eq!(peer.close(), ResultCode::OK);
+}
+
+#[test]
+fn drop_index_and_triggers_unlink_only_the_named_catalog_objects() {
+    use compiler::CompileHost;
+
+    let mut db = memory();
+    db.exec(
+        Some(b"CREATE TABLE held(x); INSERT INTO held VALUES(1),(2);
+               CREATE TABLE target(x); CREATE TABLE audit(x);
+               CREATE TEMP TABLE spared(x);
+               CREATE INDEX idx ON target(x);
+               CREATE TRIGGER kept AFTER INSERT ON target BEGIN INSERT INTO audit VALUES(new.x); END;
+               CREATE TRIGGER removed AFTER INSERT ON target BEGIN INSERT INTO audit VALUES(99); END;
+               CREATE TEMP TRIGGER removed AFTER INSERT ON main.target BEGIN INSERT INTO audit VALUES(98); END;"),
+        None,
+    )
+    .unwrap();
+    let main = CompileHost::schema(&db, DbId::MAIN).unwrap().schema;
+    let target = *main.tables.find(b"target").unwrap();
+    let index = *main.indexes.find(b"idx").unwrap();
+    let kept = *main.triggers.find(b"kept").unwrap();
+    let removed = *main.triggers.find(b"removed").unwrap();
+    let temp = CompileHost::schema(&db, DbId::TEMP).unwrap().schema;
+    let spared = *temp.tables.find(b"spared").unwrap();
+    let temp_trigger = *temp.triggers.find(b"removed").unwrap();
+
+    let reader = db.prepare_v2(Some(b"SELECT x FROM held"), -1).unwrap().statement.unwrap();
+    assert_eq!(db.step(reader).unwrap(), StepOutcome::Row);
+    db.exec(
+        Some(b"DROP TRIGGER main.REMOVED; DROP TRIGGER temp.REMOVED; INSERT INTO target VALUES(7)"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(db.table(target).unwrap().triggers, [kept]);
+    assert!(db.trigger(removed).is_err());
+    assert!(db.trigger(temp_trigger).is_err());
+    assert_eq!(db.step(reader).unwrap(), StepOutcome::Row);
+    db.finalize(reader).unwrap();
+    let audit = db.prepare_v2(Some(b"SELECT x FROM audit"), -1).unwrap().statement.unwrap();
+    assert_eq!(db.step(audit).unwrap(), StepOutcome::Row);
+    assert_eq!(db.with_statement(audit, |stmt, host| stmt.column_int64(host, 0)).unwrap(), 7);
+    assert_eq!(db.step(audit).unwrap(), StepOutcome::Done);
+    db.finalize(audit).unwrap();
+
+    db.exec(Some(b"DROP INDEX main.IDX"), None).unwrap();
+    assert!(db.index(index).is_err());
+    assert!(db.table(target).unwrap().indexes.is_empty());
+    assert!(db.table(spared).is_ok());
+    db.exec(Some(b"CREATE INDEX idx ON target(x)"), None).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn native_vm_resets_the_init_generation_at_the_configured_threshold() {
+    use crate::main::part_02::{sqlite3_test_control, TestControl};
+    use core::global::SQLITE3_CONFIG;
+
+    struct RestoreThreshold(i32);
+    impl Drop for RestoreThreshold {
+        fn drop(&mut self) {
+            sqlite3_test_control(TestControl::OnceResetThreshold(self.0)).unwrap();
+        }
+    }
+
+    let mut db = memory();
+    let stmt = db.prepare_v2(Some(b"SELECT (SELECT 1),2,3,4,5,6,7,8,9,10"), -1)
+        .unwrap().statement.unwrap();
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+    db.reset(stmt).unwrap();
+    let restore = RestoreThreshold(SQLITE3_CONFIG.read().unwrap().once_reset_threshold);
+    sqlite3_test_control(TestControl::OnceResetThreshold(1)).unwrap();
+    let step = db.step(stmt);
+    drop(restore);
+    assert_eq!(step.unwrap(), StepOutcome::Row);
+    db.reset(stmt).unwrap();
+
+    db.with_statement(stmt, |stmt, host| stmt.explain(host, 1, false)).unwrap();
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+    db.with_statement(stmt, |stmt, host| {
+        assert_eq!(stmt.column_text(host, 1, Encoding::Utf8)?, Some(b"Init".as_slice()));
+        assert_eq!(stmt.column_int64(host, 2)?, 1);
+        Ok(())
+    })
+    .unwrap();
+    db.finalize(stmt).unwrap();
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
 fn prepare_reports_the_name_of_the_locked_shared_schema() {
     let file = RuntimeTestFile::new("locked-schema");
     let mut writer = file.open(6 | 0x0002_0000);

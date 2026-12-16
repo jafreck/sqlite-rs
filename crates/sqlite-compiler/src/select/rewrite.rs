@@ -6,7 +6,7 @@ use core::printf::{
     sqlite3_str_accum_finish, sqlite3_str_accum_init, sqlite3_str_appendf, PrintfArg, PrintfContext,
 };
 use core::sqliteint::{
-    Affinity, AggInfo, AuthorizerDecision, Bitmask, Column, ColumnFlags, CompoundOp,
+    Affinity, AggInfo, AuthorizerDecision, Bitmask, Column, CompoundOp,
     ConflictAction, CteUse, CursorId, DbError, DbId, DbResult, Expr, ExprArguments, ExprDetail,
     ExprFlags, ExprList, ExprListRef, ExprLiteral, ExprOp, ExprOrigin, JoinType, Materialization,
     OnClauseKind, OnOrUsing, Optimization, Parse, ResultCode, SchemaId, SchemaRoot, Select,
@@ -432,8 +432,7 @@ fn flatten_arm(
     for i in index..index + count {
         if let Some(id) = parent.source.0[i].table {
             let table = services.table(compile, id)?;
-            let mut parse = Parse::default();
-            recompute_columns_used(&mut parse, parent, i, |expr| column_usage(table, expr))?;
+            recompute_columns_used(parent, i, table)?;
         }
     }
     Ok(())
@@ -441,24 +440,6 @@ fn flatten_arm(
 
 fn column_bit(index: usize) -> Bitmask {
     1 << index.min(BMS as usize - 1)
-}
-
-fn column_usage(table: &Table, expr: &Expr) -> DbResult<Bitmask> {
-    let index = usize::try_from(expr.column_or_variable)
-        .map_err(|_| internal("negative column during FROM mask recomputation"))?;
-    let column = table
-        .columns
-        .get(index)
-        .ok_or_else(|| internal("column outside FROM table"))?;
-    Ok(
-        if table.flags.intersects(TableFlags::HAS_GENERATED)
-            && column.flags.intersects(ColumnFlags::GENERATED)
-        {
-            Bitmask::MAX >> (BMS as usize).saturating_sub(table.columns.len())
-        } else {
-            column_bit(index)
-        },
-    )
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
