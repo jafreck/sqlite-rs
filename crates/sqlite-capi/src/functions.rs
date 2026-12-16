@@ -575,12 +575,7 @@ pub unsafe extern "C" fn sqlite3_result_pointer(
     let value = CallbackArg(value);
     let destructor = value.destructor(destroy);
     let ctx = unsafe { context(ctx) };
-    let Some(tag) = (unsafe { c_bytes(tag) }) else {
-        let message = "result_pointer requires a type tag";
-        misuse(message);
-        ctx.native.set_error(DbError::new(ResultCode::MISUSE, message));
-        return;
-    };
+    let tag = unsafe { c_bytes(tag) }.unwrap_or(b"");
     ctx.result = Ok(Mem::default());
     ctx.native.set_result_pointer(Box::new(value), tag, destructor);
 }
@@ -774,10 +769,11 @@ mod tests {
     use super::*;
     use crate::connection::{sqlite3_close, sqlite3_errmsg, sqlite3_limit, sqlite3_open};
     use crate::sqlite3::{
-        SQLITE_CONSTRAINT, SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_STATIC, SQLITE_TOOBIG,
+        SQLITE_CONSTRAINT, SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_ROW, SQLITE_STATIC, SQLITE_TOOBIG,
         SQLITE_TRANSIENT,
     };
-    use crate::statement::{sqlite3_finalize, sqlite3_prepare_v2, sqlite3_step};
+    use crate::statement::{sqlite3_column_int, sqlite3_finalize, sqlite3_prepare_v2, sqlite3_step};
+    use std::cell::Cell;
 
     #[derive(Default)]
     struct Probe {
@@ -829,6 +825,89 @@ mod tests {
         _argv: *mut *mut sqlite3_value,
     ) {
         unsafe { sqlite3_result_blob64(ctx, ptr::null(), u64::MAX, SQLITE_STATIC) };
+    }
+
+    #[test]
+    fn null_pointer_result_tag_is_empty_and_defers_destruction() {
+        unsafe extern "C" fn release_pointer(arg: *mut c_void) {
+            let releases = unsafe { &*arg.cast::<Cell<u32>>() };
+            releases.set(releases.get() + 1);
+        }
+
+        unsafe extern "C" fn make_pointer(
+            ctx: *mut sqlite3_context,
+            _argc: c_int,
+            _argv: *mut *mut sqlite3_value,
+        ) {
+            unsafe {
+                sqlite3_result_pointer(
+                    ctx,
+                    sqlite3_user_data(ctx),
+                    ptr::null(),
+                    Some(release_pointer),
+                );
+            }
+        }
+
+        unsafe extern "C" fn check_pointer(
+            ctx: *mut sqlite3_context,
+            _argc: c_int,
+            argv: *mut *mut sqlite3_value,
+        ) {
+            unsafe {
+                let arg = sqlite3_user_data(ctx);
+                let releases = &*arg.cast::<Cell<u32>>();
+                let matches = sqlite3_value_type(*argv) == SQLITE_NULL
+                    && sqlite3_value_pointer(*argv, c"".as_ptr()) == arg
+                    && releases.get() == 0;
+                sqlite3_result_int(ctx, c_int::from(matches));
+            }
+        }
+
+        unsafe {
+            let releases = Cell::new(0_u32);
+            let arg = ptr::from_ref(&releases).cast_mut().cast();
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            for (name, argc, callback) in [
+                (
+                    c"make_pointer",
+                    0,
+                    make_pointer as unsafe extern "C" fn(_, _, _),
+                ),
+                (c"check_pointer", 1, check_pointer),
+            ] {
+                assert_eq!(
+                    sqlite3_create_function(
+                        db,
+                        name.as_ptr(),
+                        argc,
+                        SQLITE_UTF8,
+                        arg,
+                        Some(callback),
+                        None,
+                        None,
+                    ),
+                    SQLITE_OK
+                );
+            }
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT check_pointer(make_pointer())".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int(stmt, 0), 1);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(releases.get(), 1);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
     }
 
     #[test]

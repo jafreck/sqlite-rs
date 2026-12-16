@@ -8,7 +8,6 @@ mod fts5_vocab;
 mod json;
 pub(super) mod pragma;
 mod rtree;
-pub(super) use rtree::NodeBlob;
 
 use super::{copy_bytes, unsupported, ConnectionRuntime};
 use crate::prepare::{parser_options, PrepareHost};
@@ -220,8 +219,6 @@ pub(super) struct RuntimeVtabs {
     pub(super) schema_lock: usize,
     pub(super) destroy_depth: usize,
     conflict: Option<ConflictAction>,
-    pub(super) node_blobs: Vec<(BlobId, NodeBlob)>,
-    pub(super) next_node_blob: u32,
     fts5_overloads: Vec<(fts5::AuxiliaryId, FunctionStep)>,
 }
 

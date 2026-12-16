@@ -166,6 +166,63 @@ static void check_fts5(sqlite3 *db){
               "alpha,beta");
 }
 
+static int deny_node_reads(void *arg, int action, const char *table, const char *column,
+                           const char *schema, const char *source){
+  (void)arg;
+  (void)column;
+  (void)schema;
+  (void)source;
+  return action==SQLITE_READ && strcmp(table, "r_node")==0 ? SQLITE_DENY : SQLITE_OK;
+}
+
+typedef struct RtreeTrace {
+  sqlite3_stmt *scan;
+  int statements;
+  int profiles;
+} RtreeTrace;
+
+static int trace_rtree(unsigned event, void *arg, void *stmt, void *detail){
+  RtreeTrace *trace = arg;
+  (void)detail;
+  assert(stmt==trace->scan);
+  if( event==SQLITE_TRACE_STMT ) ++trace->statements;
+  if( event==SQLITE_TRACE_PROFILE ) ++trace->profiles;
+  return 0;
+}
+
+static void check_rtree_node_reads(sqlite3 *db){
+  const char *scan = "SELECT id FROM r WHERE lo=0 AND hi=1";
+  RtreeTrace trace = {0};
+  exec(db, "CREATE VIRTUAL TABLE r USING rtree(id,lo,hi); INSERT INTO r VALUES(1,0,1);");
+  assert(sqlite3_set_authorizer(db, deny_node_reads, NULL)==SQLITE_OK);
+  assert(sqlite3_exec(db, "SELECT data FROM r_node", NULL, NULL, NULL)==SQLITE_AUTH);
+  expect_text(db, scan, "1");
+  assert(sqlite3_set_authorizer(db, NULL, NULL)==SQLITE_OK);
+
+  assert(sqlite3_prepare_v2(db, scan, -1, &trace.scan, NULL)==SQLITE_OK);
+  assert(sqlite3_trace_v2(db, SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE, trace_rtree, &trace)==SQLITE_OK);
+  assert(sqlite3_step(trace.scan)==SQLITE_ROW);
+  assert(sqlite3_step(trace.scan)==SQLITE_DONE);
+  assert(sqlite3_finalize(trace.scan)==SQLITE_OK);
+  assert(trace.statements==1 && trace.profiles==1);
+  assert(sqlite3_trace_v2(db, 0, NULL, NULL)==SQLITE_OK);
+
+  /* blobSeekToRow accepts TEXT and BLOB, but not NULL or numeric types. */
+  exec(db, "UPDATE r_node SET data=CAST(data AS TEXT) WHERE nodeno=1");
+  expect_text(db, scan, "1");
+  exec(db, "CREATE TABLE saved_node AS SELECT * FROM r_node;");
+  assert(sqlite3_extended_result_codes(db, 1)==SQLITE_OK);
+  exec(db, "UPDATE r_node SET data=NULL WHERE nodeno=1");
+  assert(sqlite3_exec(db, scan, NULL, NULL, NULL)==SQLITE_CORRUPT_VTAB);
+  exec(db, "UPDATE r_node SET data=123 WHERE nodeno=1");
+  assert(sqlite3_exec(db, scan, NULL, NULL, NULL)==SQLITE_CORRUPT_VTAB);
+  exec(db, "DROP TABLE r_node;"
+           "CREATE TABLE r_node(nodeno INTEGER PRIMARY KEY, data BLOB) WITHOUT ROWID;"
+           "INSERT INTO r_node SELECT nodeno, CAST(data AS BLOB) FROM saved_node;");
+  assert(sqlite3_exec(db, scan, NULL, NULL, NULL)==SQLITE_CORRUPT_VTAB);
+  assert(sqlite3_extended_result_codes(db, 0)==SQLITE_OK);
+}
+
 int main(void){
   sqlite3 *db = NULL;
   int defensive = -1;
@@ -175,6 +232,7 @@ int main(void){
   check_fts5(db);
   check_update_diagnostic(db);
   check_best_index_collation(db);
+  check_rtree_node_reads(db);
   assert(sqlite3_close(db)==SQLITE_OK);
   return 0;
 }

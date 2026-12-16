@@ -1,4 +1,4 @@
-/* Run the same binding destructor regressions against the native and upstream builds. */
+/* Run the same binding and pointer result regressions against the native and upstream builds. */
 #include "sqlite3.h"
 
 #include <assert.h>
@@ -42,6 +42,23 @@ static sqlite3_stmt *prepare(sqlite3 *db, const char *sql) {
     return stmt;
 }
 
+static void release_result(void *arg) {
+    ++*(int *)arg;
+}
+
+static void make_pointer(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    (void)argv;
+    sqlite3_result_pointer(ctx, sqlite3_user_data(ctx), NULL, release_result);
+}
+
+static void check_pointer(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    assert(argc == 1);
+    int *releases = sqlite3_user_data(ctx);
+    sqlite3_result_int(ctx, sqlite3_value_type(argv[0]) == SQLITE_NULL &&
+                       sqlite3_value_pointer(argv[0], "") == releases && *releases == 0);
+}
+
 int main(void) {
     struct probe probe = {NULL, 0};
     struct input inputs[9];
@@ -51,7 +68,16 @@ int main(void) {
 
     assert(sqlite3_open_v2(":memory:", &probe.db, SQLITE_OPEN_READWRITE |
                            SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL) == SQLITE_OK);
-    sqlite3_stmt *stmt = prepare(probe.db, "SELECT ?1, ?2");
+    int result_releases = 0;
+    assert(sqlite3_create_function(probe.db, "make_pointer", 0, SQLITE_UTF8, &result_releases,
+                                   make_pointer, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_create_function(probe.db, "check_pointer", 1, SQLITE_UTF8, &result_releases,
+                                   check_pointer, NULL, NULL) == SQLITE_OK);
+    sqlite3_stmt *stmt = prepare(probe.db, "SELECT check_pointer(make_pointer())");
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 1);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK && result_releases == 1);
+
+    stmt = prepare(probe.db, "SELECT ?1, ?2");
     sqlite3_stmt *source = prepare(probe.db, "SELECT 42");
     assert(sqlite3_step(source) == SQLITE_ROW);
     assert(sqlite3_bind_pointer(stmt, 1, &inputs[0], "probe", release_binding) == SQLITE_OK);

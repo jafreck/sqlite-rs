@@ -426,7 +426,7 @@ impl CompileHost for Host {
                 self.publish_loaded_table(db, table)?;
             }
             SchemaObject::Trigger(trigger) => {
-                assert_eq!(db, DbId::MAIN);
+                assert_eq!(Some(db), self.init.db);
                 self.installed_trigger = Some(trigger);
             }
             SchemaObject::Index(index) => self.publish_loaded_index(db, index)?,
@@ -2926,6 +2926,37 @@ fn replay_trigger(host: &mut Host, table_name: &'static [u8], sql: &[u8]) {
     table.triggers.push(TRIGGER);
     host.init = SchemaInitInfo::default();
     host.flags.insert(ConnectionFlags::ENABLE_TRIGGER);
+}
+
+#[test]
+fn temp_trigger_error_discards_the_ddl_byte_offset() {
+    let mut host = schema_replay_host(b"table", b"t", 5);
+    replay_schema(b"CREATE TABLE t(x);", &mut host);
+    host.init.db = Some(DbId::TEMP);
+    host.init.new_root_page = 0;
+    host.schema_row = Some(SchemaLoadRow {
+        object_type: Some(b"trigger"),
+        name: Some(b"tr"),
+        table_name: Some(b"t"),
+    });
+    replay_schema(
+        b"CREATE TRIGGER tr AFTER INSERT ON main.t BEGIN SELECT missing; END;",
+        &mut host,
+    );
+    host.extra_schemas[DbId::TEMP.index() - 1]
+        .triggers
+        .insert(b"tr".as_slice().into(), Some(TRIGGER))
+        .unwrap();
+    host.init = SchemaInitInfo::default();
+
+    let output = prepare_first(b"INSERT INTO t VALUES(1);", &mut host, options());
+    let error = output
+        .result
+        .err()
+        .expect("trigger body has an unresolved column");
+    assert_eq!(error.error.code, ResultCode::ERROR);
+    assert_eq!(error.error.message_bytes(), b"no such column: missing");
+    assert_eq!(host.error_offset, ErrorOffset::Unknown);
 }
 
 #[test]

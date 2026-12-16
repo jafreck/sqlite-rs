@@ -29,6 +29,11 @@ pub type ExecCallback<'a, H> = dyn FnMut(&mut H, &[Vec<u8>], Option<&ExecValues>
 pub type FallibleExecCallback<'a, H> =
     dyn FnMut(&mut H, &[Vec<u8>], Option<&ExecValues>) -> DbResult<bool> + 'a;
 
+pub enum ExecError {
+    InvalidConnection(DbError),
+    Execution(DbError),
+}
+
 pub(crate) fn c_string(bytes: &[u8]) -> &[u8] {
     bytes.split(|byte| *byte == 0).next().unwrap_or(bytes)
 }
@@ -83,26 +88,33 @@ pub fn sqlite3_exec<H: ExecHost>(
     sql: Option<&[u8]>,
     callback: Option<&mut ExecCallback<'_, H>>,
 ) -> DbResult<()> {
-    match callback {
+    let result = match callback {
         Some(callback) => sqlite3_exec_fallible(
             host,
-            sql,
+            || sql,
             Some(&mut |host, names, values| Ok(callback(host, names, values))),
         ),
-        None => sqlite3_exec_fallible(host, sql, None),
-    }
+        None => sqlite3_exec_fallible(host, || sql, None),
+    };
+    result.map_err(|error| match error {
+        ExecError::InvalidConnection(error) | ExecError::Execution(error) => error,
+    })
 }
 
-pub fn sqlite3_exec_fallible<H: ExecHost>(
+/// Validate the connection before reading SQL, and distinguish rejection
+/// from errors that reach the execution epilogue.
+pub fn sqlite3_exec_fallible<'sql, H: ExecHost>(
     host: &mut H,
-    sql: Option<&[u8]>,
+    sql: impl FnOnce() -> Option<&'sql [u8]>,
     mut callback: Option<&mut FallibleExecCallback<'_, H>>,
-) -> DbResult<()> {
+) -> Result<(), ExecError> {
     host.with_exec(|host| {
-        host.check_exec_connection()?;
+        host.check_exec_connection()
+            .map_err(ExecError::InvalidConnection)?;
         host.clear_exec_error();
-        let result = execute(host, c_string(sql.unwrap_or_default()), &mut callback);
+        let result = execute(host, c_string(sql().unwrap_or_default()), &mut callback);
         host.exec_api_exit(result.err())
+            .map_err(ExecError::Execution)
     })
 }
 

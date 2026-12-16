@@ -544,52 +544,22 @@ impl rtree::SqlHost for ConnectionRuntime {
             .is_some())
     }
     fn open_node_blob(&mut self, schema: &[u8], table: &[u8], rowid: i64) -> DbResult<BlobId> {
-        use super::virtual_tables::NodeBlob;
-        let mut id = BlobId(self.vtabs.next_node_blob);
-        self.vtabs.next_node_blob = id.0.checked_add(1)
-            .ok_or_else(|| DbError::new(ResultCode::FULL, "R-tree node blob identifiers exhausted"))?;
-        self.vtabs.node_blobs.try_reserve(1)?;
-        let statement = NodeBlob::prepare(self, schema, table)?;
-        self.vtabs.node_blobs.push((id, NodeBlob { statement, bytes: Vec::new() }));
-        if let Err(error) = self.reopen_node_blob(&mut id, rowid) {
-            self.close_blob(id);
-            return Err(error);
-        }
-        Ok(id)
+        SqlHost::blob_open(self, schema, table, b"data", rowid, BlobMode::ReadOnly)
     }
     fn reopen_node_blob(&mut self, blob: &mut BlobId, rowid: i64) -> DbResult<()> {
-        let statement = self.vtabs.node_blobs.iter().find(|(id, _)| id == blob)
-            .map(|(_, blob)| blob.statement).ok_or_else(super::invalid_blob)?;
-        let bytes = super::virtual_tables::NodeBlob::read(self, statement, rowid)?;
-        self.vtabs.node_blobs.iter_mut().find(|(id, _)| id == blob)
-            .ok_or_else(super::invalid_blob)?.1.bytes = bytes;
-        Ok(())
+        SqlHost::blob_reopen(self, *blob, rowid)
     }
     fn blob_len(&self, blob: &BlobId) -> usize {
-        match self.vtabs.node_blobs.iter().find(|(id, _)| id == blob) {
-            Some((_, blob)) => blob.bytes.len(),
-            None => {
-                super::super::report(&super::invalid_blob());
-                0
-            }
-        }
+        SqlHost::blob_size(self, *blob).unwrap_or_else(|error| {
+            super::super::report(&error);
+            0
+        })
     }
     fn read_blob(&mut self, blob: &mut BlobId, out: &mut [u8]) -> DbResult<()> {
-        let bytes = &self.vtabs.node_blobs.iter().find(|(id, _)| id == blob)
-            .ok_or_else(super::invalid_blob)?.1.bytes;
-        if bytes.len() != out.len() {
-            return Err(DbError::new(ResultCode::CORRUPT, "invalid R-tree node payload size"));
-        }
-        out.copy_from_slice(bytes);
-        Ok(())
+        SqlHost::blob_read(self, *blob, 0, out)
     }
     fn close_blob(&mut self, blob: BlobId) {
-        let result = self.vtabs.node_blobs.iter().position(|(id, _)| *id == blob)
-            .ok_or_else(super::invalid_blob).and_then(|i| {
-                let (_, blob) = self.vtabs.node_blobs.remove(i);
-                self.finalize(blob.statement)
-            });
-        if let Err(error) = result {
+        if let Err(error) = SqlHost::blob_close(self, blob) {
             super::super::report(&error);
         }
     }

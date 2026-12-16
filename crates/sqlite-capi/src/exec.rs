@@ -6,7 +6,7 @@ use crate::library::{
 use crate::sqlite3::{sqlite3, sqlite3_callback};
 use crate::statement::OwnedStmt;
 use core::sqliteint::{DbError, DbResult, ResultCode, StatementId, StepOutcome};
-use engine::legacy::{sqlite3_exec_fallible, ExecHost, ExecValues};
+use engine::legacy::{sqlite3_exec_fallible, ExecError, ExecHost, ExecValues};
 use engine::main::part_01::sqlite3_set_errmsg;
 use engine::table::{self, GetTableOutcome};
 use std::ffi::{c_char, c_int, c_void};
@@ -135,9 +135,6 @@ pub unsafe extern "C" fn sqlite3_exec(
     arg: *mut c_void,
     error: *mut *mut c_char,
 ) -> c_int {
-    if !error.is_null() {
-        unsafe { error.write(ptr::null_mut()) };
-    }
     if db.is_null() {
         return misuse("exec requires a connection");
     }
@@ -148,7 +145,7 @@ pub unsafe extern "C" fn sqlite3_exec(
         column: Vec::new(),
         statement: None,
     };
-    let sql = unsafe { c_bytes(sql) };
+    let sql = || unsafe { c_bytes(sql) };
     let result = if let Some(callback) = callback {
         sqlite3_exec_fallible(
             &mut exec,
@@ -171,16 +168,23 @@ pub unsafe extern "C" fn sqlite3_exec(
     } else {
         sqlite3_exec_fallible(&mut exec, sql, None)
     };
-    let Err(failure) = result else {
-        return ResultCode::OK.0;
+    let failure = match result {
+        Ok(()) => {
+            if !error.is_null() {
+                unsafe { error.write(ptr::null_mut()) };
+            }
+            return ResultCode::OK.0;
+        }
+        Err(ExecError::InvalidConnection(failure)) => return failure.code.0,
+        Err(ExecError::Execution(failure)) => failure,
     };
-    if !error.is_null() && failure.code != ResultCode::MISUSE {
+    if !error.is_null() {
         let message = alloc_string(failure.message_bytes());
+        unsafe { error.write(message) };
         if message.is_null() {
             sqlite3_set_errmsg(db.lock().runtime.connection_mut(), ResultCode::NOMEM, None);
             return ResultCode::NOMEM.0;
         }
-        unsafe { error.write(message) };
     }
     failure.code.0
 }
@@ -282,4 +286,107 @@ pub unsafe extern "C" fn sqlite3_get_table(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_free_table(result: *mut *mut c_char) {
     unsafe { sqlite3_free(result.cast()) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sqlite3_exec;
+    use crate::sqlite3::{
+        sqlite3_close, sqlite3_close_v2, sqlite3_context, sqlite3_create_function,
+        sqlite3_finalize, sqlite3_free, sqlite3_open, sqlite3_prepare_v2,
+        sqlite3_result_error_code, sqlite3_value, SQLITE_MISUSE, SQLITE_OK, SQLITE_UTF8,
+    };
+    use std::ffi::{c_int, CStr};
+    use std::ptr;
+
+    #[test]
+    fn exec_reports_misuse_from_sql_function() {
+        unsafe extern "C" fn fail(ctx: *mut sqlite3_context, _: c_int, _: *mut *mut sqlite3_value) {
+            unsafe { sqlite3_result_error_code(ctx, SQLITE_MISUSE) };
+        }
+
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function(
+                    db,
+                    c"fail_with_misuse".as_ptr(),
+                    0,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    Some(fail),
+                    None,
+                    None,
+                ),
+                SQLITE_OK
+            );
+            let mut error = ptr::null_mut();
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"SELECT fail_with_misuse()".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    &mut error,
+                ),
+                SQLITE_MISUSE
+            );
+            assert!(!error.is_null());
+            let owned_error = error;
+            assert_eq!(
+                sqlite3_exec(db, ptr::null(), None, ptr::null_mut(), &mut error),
+                SQLITE_OK
+            );
+            assert!(error.is_null());
+            assert_eq!(
+                CStr::from_ptr(owned_error),
+                c"bad parameter or other API misuse"
+            );
+            sqlite3_free(owned_error.cast());
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn exec_leaves_error_untouched_for_invalid_connection() {
+        let mut sentinel = 0;
+        let sentinel = &raw mut sentinel;
+        let mut error = sentinel;
+        unsafe {
+            assert_eq!(
+                sqlite3_exec(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    None,
+                    ptr::null_mut(),
+                    &mut error,
+                ),
+                SQLITE_MISUSE
+            );
+            assert_eq!(error, sentinel);
+
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let mut statement = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT 1".as_ptr(),
+                    -1,
+                    &mut statement,
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            // The unfinalized statement keeps the zombie handle alive.
+            assert_eq!(sqlite3_close_v2(db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_exec(db, ptr::null(), None, ptr::null_mut(), &mut error),
+                SQLITE_MISUSE
+            );
+            assert_eq!(error, sentinel);
+            assert_eq!(sqlite3_finalize(statement), SQLITE_OK);
+        }
+    }
 }

@@ -19,6 +19,30 @@ static sqlite3_stmt *prepare(sqlite3 *db, const char *sql) {
     return stmt;
 }
 
+static void check_prepare_error_offsets(sqlite3 *db) {
+    sqlite3_stmt *stmt = NULL;
+    const struct {
+        const char *sql;
+        int offset;
+    } cases[] = {
+        {"SELECT t.missing FROM t", 7},
+        {"SELECT * FROM error_offset_view", -1},
+        {"/* \xc3\xa9 */ SELECT missing_fn()", 16},
+        {"SELECT * FROM missing_table", -1},
+        {"@", 0},
+    };
+    exec_ok(db, "CREATE TEMP VIEW error_offset_view AS SELECT missing FROM t");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        assert(sqlite3_prepare_v2(db, cases[i].sql, -1, &stmt, NULL) == SQLITE_ERROR);
+        assert(stmt == NULL);
+        assert(sqlite3_error_offset(db) == cases[i].offset);
+    }
+    stmt = prepare(db, "SELECT 1");
+    assert(sqlite3_error_offset(db) == -1);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    exec_ok(db, "DROP VIEW error_offset_view");
+}
+
 static sqlite3_int64 current(sqlite3 *db, int op, int reset) {
     sqlite3_int64 value = -1, peak = -1;
     assert(sqlite3_db_status64(db, op, &value, &peak, reset) == SQLITE_OK);
@@ -41,6 +65,37 @@ static void fail_returning(sqlite3_context *ctx, int argc, sqlite3_value **argv)
     (void)argc;
     (void)argv;
     sqlite3_result_error(ctx, "abort", -1);
+}
+
+static void fail_with_misuse(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    (void)argv;
+    sqlite3_result_error_code(ctx, SQLITE_MISUSE);
+}
+
+static void check_exec_misuse(void) {
+    char sentinel = 0, *error = &sentinel;
+    assert(sqlite3_exec(NULL, NULL, NULL, NULL, &error) == SQLITE_MISUSE);
+    assert(error == &sentinel);
+
+    sqlite3 *db = NULL;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(sqlite3_create_function(db, "fail_with_misuse", 0, SQLITE_UTF8, NULL,
+                                   fail_with_misuse, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_exec(db, "SELECT fail_with_misuse()", NULL, NULL, &error) == SQLITE_MISUSE);
+    assert(error != NULL && error != &sentinel);
+    char *owned_error = error;
+    assert(sqlite3_exec(db, NULL, NULL, NULL, &error) == SQLITE_OK);
+    assert(error == NULL);
+    assert(strcmp(owned_error, "bad parameter or other API misuse") == 0);
+    sqlite3_free(owned_error);
+
+    sqlite3_stmt *stmt = prepare(db, "SELECT 1");
+    assert(sqlite3_close_v2(db) == SQLITE_OK);
+    error = &sentinel;
+    assert(sqlite3_exec(db, NULL, NULL, NULL, &error) == SQLITE_MISUSE);
+    assert(error == &sentinel);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
 }
 
 static void active_stmt_bytes(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
@@ -117,10 +172,22 @@ static void check_transient_predicate_collations(sqlite3 *db) {
     assert(sqlite3_finalize(stmt) == SQLITE_OK);
 }
 
+static void check_trigger_error_offset(sqlite3 *db) {
+    exec_ok(db, "CREATE TABLE trigger_target(x);"
+                "CREATE TEMP TRIGGER tr AFTER INSERT ON main.trigger_target"
+                " BEGIN SELECT missing; END;");
+    sqlite3_stmt *stmt = NULL;
+    assert(sqlite3_prepare_v2(db, "INSERT INTO trigger_target VALUES(1)", -1, &stmt, NULL) == SQLITE_ERROR);
+    assert(stmt == NULL);
+    assert(strcmp(sqlite3_errmsg(db), "no such column: missing") == 0);
+    assert(sqlite3_error_offset(db) == -1);
+}
+
 int main(int argc, char **argv) {
     sqlite3 *db = NULL, *peer = NULL;
     sqlite3_stmt *stmt = NULL;
     assert(argc == 2);
+    check_exec_misuse();
     assert(sqlite3_open(argv[1], &db) == SQLITE_OK);
     exec_ok(db, "CREATE TABLE t(x); INSERT INTO t VALUES(1), (2)");
 
@@ -197,8 +264,10 @@ int main(int argc, char **argv) {
     assert(sqlite3_close(db) == SQLITE_OK);
 
     assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    check_trigger_error_offset(db);
     check_transient_predicate_collations(db);
     exec_ok(db, "CREATE TABLE t(x); INSERT INTO t VALUES(3), (4)");
+    check_prepare_error_offsets(db);
     assert(sqlite3_create_collation(db, "BINARY", SQLITE_UTF8, NULL, NULL) == SQLITE_OK);
     assert(sqlite3_create_collation(db, "BINARY", SQLITE_UTF16LE, NULL, NULL) == SQLITE_OK);
     assert(sqlite3_create_collation(db, "BINARY", SQLITE_UTF16BE, NULL, NULL) == SQLITE_OK);

@@ -1,7 +1,6 @@
 use super::{ConnectionRuntime, RuntimeVtabCursor, RuntimeVtabModule, RuntimeVtabTable};
 use crate::vtab::{Constructor, VtabCall, VtabConfig, VtabMethods, VtabRegistration};
 use compiler::{VtabConstraintUse, VtabPlan, VtabPlanRequest};
-use core::printf::{sqlite3_mprintf, PrintfArg, PrintfContext};
 use core::sqliteint::*;
 use core::vdbemem::Mem;
 use rtree::{FilterArg, IndexConstraint, IndexOperator, Rtree, RtreeCursor, RtreeModule, ScanStep};
@@ -302,48 +301,110 @@ impl RuntimeVtabCursor for Cursor {
     }
 }
 
-pub(in super::super) struct NodeBlob {
-    pub statement: StatementId,
-    pub bytes: Vec<u8>,
-}
-
-impl NodeBlob {
-    pub fn prepare(
-        host: &mut ConnectionRuntime,
-        schema: &[u8],
-        table: &[u8],
-    ) -> DbResult<StatementId> {
-        let sql = sqlite3_mprintf(
-            b"SELECT data FROM \"%w\".\"%w\" WHERE nodeno=?1",
-            &[PrintfArg::Text(Some(schema)), PrintfArg::Text(Some(table))],
-            &mut PrintfContext::default(),
-        )?;
-        rtree::SqlHost::prepare(host, sql.as_ref(), rtree::Prepare::PersistentNoVtab)
-    }
-
-    // R-tree only needs a read-only node payload; the enclosing VM owns the transaction.
-    pub fn read(
-        host: &mut ConnectionRuntime,
-        statement: StatementId,
-        rowid: i64,
-    ) -> DbResult<Vec<u8>> {
-        let result = (|| {
-            SqlHost::bind(host, statement, 1, &Value::Integer(rowid))?;
-            if SqlHost::step(host, statement)? != StepOutcome::Row {
-                return Err(DbError::new(ResultCode::ERROR, "R-tree node is missing"));
-            }
-            let bytes = SqlHost::column_blob(host, statement, 0)?
-                .ok_or_else(|| DbError::new(ResultCode::CORRUPT, "R-tree node has no payload"))?;
-            super::copy_bytes(bytes)
-        })();
-        let reset = SqlHost::reset(host, statement);
-        result.and_then(|bytes| reset.map(|()| bytes))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::main::part_01::{sqlite3_trace, sqlite3_trace_v2, TRACE_PROFILE, TRACE_STMT};
+
+    const SCAN: &[u8] = b"SELECT id FROM r WHERE lo=0 AND hi=1";
+
+    fn rtree_with_row() -> ConnectionRuntime {
+        let mut db = ConnectionRuntime::open(Some(b":memory:"))
+            .connection
+            .unwrap();
+        db.exec(
+            Some(b"CREATE VIRTUAL TABLE r USING rtree(id,lo,hi); INSERT INTO r VALUES(1,0,1);"),
+            None,
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn node_reads_bypass_sql_authorization() {
+        let mut db = rtree_with_row();
+        db.set_authorizer(Some(Arc::new(|request: AuthorizerRequest<'_>| {
+            Ok(if request.detail1 == Some(b"r_node") {
+                AuthorizerDecision::Deny
+            } else {
+                AuthorizerDecision::Allow
+            })
+        })))
+        .unwrap();
+        assert_eq!(
+            db.exec(Some(b"SELECT data FROM r_node"), None)
+                .unwrap_err()
+                .code,
+            ResultCode::AUTH
+        );
+        let stmt = SqlHost::prepare(&mut db, SCAN, PrepareFlags::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(SqlHost::step(&mut db, stmt).unwrap(), StepOutcome::Row);
+        assert_eq!(SqlHost::column(&db, stmt, 0).unwrap(), &Value::Integer(1));
+        assert_eq!(SqlHost::step(&mut db, stmt).unwrap(), StepOutcome::Done);
+        db.finalize(stmt).unwrap();
+        assert_eq!(db.close(), ResultCode::OK);
+    }
+
+    #[test]
+    fn node_reads_do_not_trace_or_profile_as_sql() {
+        let mut db = rtree_with_row();
+        let stmt = SqlHost::prepare(&mut db, SCAN, PrepareFlags::default())
+            .unwrap()
+            .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        sqlite3_trace_v2(
+            db.connection_mut(),
+            u32::from(TRACE_STMT | TRACE_PROFILE),
+            Some(Arc::new(move |event| {
+                let entry = match event {
+                    TraceEvent::Statement { id, .. } => (id, TRACE_STMT),
+                    TraceEvent::Profile { id, .. } => (id, TRACE_PROFILE),
+                    _ => return,
+                };
+                recorded.lock().unwrap().push(entry);
+            })),
+        );
+        assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+        assert_eq!(db.step(stmt).unwrap(), StepOutcome::Done);
+        db.finalize(stmt).unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            [(stmt, TRACE_STMT), (stmt, TRACE_PROFILE)]
+        );
+
+        let sql = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&sql);
+        sqlite3_trace(
+            db.connection_mut(),
+            Some(Arc::new(move |text| {
+                recorded.lock().unwrap().push(text.to_vec());
+            })),
+        );
+        db.exec(Some(SCAN), None).unwrap();
+        assert_eq!(*sql.lock().unwrap(), [SCAN]);
+        assert_eq!(db.close(), ResultCode::OK);
+    }
+
+    #[test]
+    fn null_and_numeric_node_data_report_corrupt_vtab() {
+        let mut db = rtree_with_row();
+        db.connection_mut().set_extended_results(true);
+        for update in [
+            b"UPDATE r_node SET data=NULL WHERE nodeno=1".as_slice(),
+            b"UPDATE r_node SET data=123 WHERE nodeno=1",
+            b"UPDATE r_node SET data=1.5 WHERE nodeno=1",
+        ] {
+            db.exec(Some(update), None).unwrap();
+            assert_eq!(
+                db.exec(Some(SCAN), None).unwrap_err().code,
+                rtree::CORRUPT_VTAB
+            );
+        }
+        assert_eq!(db.close(), ResultCode::OK);
+    }
 
     fn ddl_results(sql: &[u8]) -> Vec<Vec<u8>> {
         let mut db = ConnectionRuntime::open(Some(b":memory:"))

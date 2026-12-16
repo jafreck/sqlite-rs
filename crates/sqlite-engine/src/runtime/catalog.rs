@@ -23,7 +23,7 @@ use compiler::whereint::{ComparisonCollation, VtabPlanAttempt};
 use compiler::{CatalogSchema, CompileHost, SchemaObject};
 use core::global::SQLITE3_CONFIG;
 use core::malloc::{AllocationMeasure, ConnectionMemory};
-use core::printf::ErrorOffset;
+use core::printf::{sqlite3_record_error_offset_of_expr, ErrorOffset};
 use core::sqliteint::*;
 use core::sqlitelimit::SQLITE_LIMIT_WORKER_THREADS;
 use core::util;
@@ -1697,7 +1697,11 @@ impl PrepareHost for ConnectionRuntime {
     }
 
     fn prepare_api_exit(&mut self, error: Option<&DbError>, offset: Option<usize>) -> ResultCode {
-        self.publish_result(error, offset)
+        let recorded = match self.db.error.byte_offset {
+            ErrorOffset::Located(n) => Some(n),
+            _ => None,
+        };
+        self.publish_result(error, offset.or(recorded))
     }
 }
 
@@ -2265,10 +2269,7 @@ impl DiagnosticHost for ConnectionRuntime {
         self.db.error.byte_offset = offset.map_or(ErrorOffset::Unknown, ErrorOffset::Located);
     }
     fn record_error_offset_of_expr(&mut self, expr: &Expr) {
-        self.record_error_byte_offset(match expr.origin {
-            ExprOrigin::Offset(n) => Some(n),
-            ExprOrigin::Join(_) => None,
-        });
+        sqlite3_record_error_offset_of_expr(&mut self.db.error.byte_offset, expr);
     }
     fn api_exit(&mut self, code: ResultCode) -> ResultCode {
         self.db.api_exit(code)

@@ -902,8 +902,13 @@ impl ConnectionRuntime {
         } else {
             util::error_clear(&mut self.db.error);
         }
-        self.db.error.byte_offset = offset.map_or(ErrorOffset::Unknown, ErrorOffset::Located);
-        self.db.api_exit(code)
+        let code = self.db.api_exit(code);
+        self.db.error.byte_offset = if error.is_none() || code == ResultCode::NOMEM {
+            ErrorOffset::Unknown
+        } else {
+            offset.map_or(ErrorOffset::Unknown, ErrorOffset::Located)
+        };
+        code
     }
 
     fn column_bytes(

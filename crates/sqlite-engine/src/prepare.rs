@@ -53,7 +53,8 @@ pub trait PrepareHost: CompileHost {
     fn prepare_interrupt(&self) -> Option<Arc<InterruptFlag>>;
     fn has_active_vm(&self) -> bool;
     fn reset_prepare_busy_count(&mut self);
-    /// Publish or clear diagnostics. Return the API-masked or OOM-adjusted code.
+    /// Publish the parser span, or retain an offset recorded during this attempt.
+    /// Return the API-masked or OOM-adjusted code.
     fn prepare_api_exit(&mut self, error: Option<&DbError>, offset: Option<usize>) -> ResultCode;
 }
 
@@ -117,6 +118,7 @@ fn prepare_attempt(
     flags: u8,
     reprepare: Option<(StatementId, ReprepareMode)>,
 ) -> PrepareResult {
+    host.diagnostics().record_error_byte_offset(None);
     if host
         .connection_memory()
         .is_some_and(ConnectionMemory::malloc_failed)
@@ -1565,6 +1567,43 @@ pub(crate) mod tests {
             (host.attempts, host.pending_reset_drains, host.resets, host.api_exits, host.busy_resets),
             (26, 0, 0, 1, 1)
         );
+    }
+
+    #[test]
+    fn prepare_publishes_only_the_current_statement_error_offset() {
+        use crate::main::part_01::{sqlite3_error_offset, ConnectionRuntime};
+
+        let opened = ConnectionRuntime::open(Some(b":memory:"));
+        assert_eq!(opened.code, ResultCode::OK);
+        let mut db = opened.connection.unwrap();
+        db.exec(
+            Some(b"CREATE TABLE t(x); CREATE VIEW v AS SELECT missing FROM t;"),
+            None,
+        )
+        .unwrap();
+
+        let cases: &[(&[u8], i32)] = &[
+            (b"SELECT t.missing FROM t", 7),
+            (b"SELECT * FROM v", -1),
+            (b"/* \xc3\xa9 */ SELECT missing_fn()", 16),
+            (b"SELECT * FROM missing_table", -1),
+            (b"@", 0),
+        ];
+        for &(sql, offset) in cases {
+            let Err(failure) = db.prepare_v2(Some(sql), -1) else {
+                panic!("unexpected prepare success: {sql:?}");
+            };
+            assert_eq!(failure.error.code, ResultCode::ERROR);
+            assert_eq!(
+                sqlite3_error_offset(Some(db.connection())),
+                offset,
+                "{sql:?}"
+            );
+        }
+
+        let prepared = db.prepare_v2(Some(b"SELECT 1"), -1).unwrap();
+        assert_eq!(sqlite3_error_offset(Some(db.connection())), -1);
+        db.finalize(prepared.statement.unwrap()).unwrap();
     }
 
     #[test]

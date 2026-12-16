@@ -1784,6 +1784,8 @@ impl<'scope, 'sql, 'draft> CompileContext<'scope, 'sql, 'draft> {
         for cleanup in child_parse.cleanup.drain(..).rev() {
             cleanup.run();
         }
+        // Offsets from trigger DDL do not refer to the statement being prepared.
+        self.state.host.diagnostics().record_error_byte_offset(None);
         if code.as_ref().is_err() || discard {
             parse.trigger_programs.truncate(cache_slot);
             drafts.programs.truncate(slot);
