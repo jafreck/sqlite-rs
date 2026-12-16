@@ -470,6 +470,58 @@ fn check_commit_lock_xsync_retry(veto: bool) {
 }
 
 #[test]
+fn resetting_a_busy_commit_preserves_the_transaction() {
+    for (begin, commit) in [
+        (b"BEGIN IMMEDIATE".as_slice(), b"COMMIT".as_slice()),
+        (b"SAVEPOINT outer", b"RELEASE outer"),
+    ] {
+        let file = RuntimeTestFile::new("reset-busy-commit");
+        let mut writer = file.open(6);
+        let mut reader = file.open(6);
+        writer
+            .exec(
+                Some(b"PRAGMA journal_mode=delete; CREATE TABLE t(x); INSERT INTO t VALUES(1)"),
+                None,
+            )
+            .unwrap();
+        let read = reader
+            .prepare_v2(Some(b"SELECT x FROM t"), -1)
+            .unwrap()
+            .statement
+            .unwrap();
+        assert_eq!(reader.step(read).unwrap(), StepOutcome::Row);
+        writer.exec(Some(begin), None).unwrap();
+        writer.exec(Some(b"UPDATE t SET x = 2"), None).unwrap();
+
+        let commit = writer
+            .prepare_v2(Some(commit), -1)
+            .unwrap()
+            .statement
+            .unwrap();
+        assert_eq!(writer.step(commit).unwrap_err().code, ResultCode::BUSY);
+        assert!(!writer.connection().auto_commit);
+        assert_eq!(writer.reset(commit).unwrap_err().code, ResultCode::BUSY);
+        assert!(!writer.connection().auto_commit);
+
+        assert_eq!(writer.step(commit).unwrap_err().code, ResultCode::BUSY);
+        reader.reset(read).unwrap();
+        assert_eq!(writer.step(commit).unwrap(), StepOutcome::Done);
+        assert!(writer.connection().auto_commit);
+        writer.finalize(commit).unwrap();
+        assert_eq!(reader.step(read).unwrap(), StepOutcome::Row);
+        assert_eq!(
+            reader
+                .with_statement(read, |stmt, host| stmt.column_int64(host, 0))
+                .unwrap(),
+            2
+        );
+        reader.finalize(read).unwrap();
+        assert_eq!(writer.close(), ResultCode::OK);
+        assert_eq!(reader.close(), ResultCode::OK);
+    }
+}
+
+#[test]
 fn live_insert_calls_busy_handler_during_rollback_journal_spill() {
     for storage in ["", " WITHOUT ROWID"] {
         check_insert_spill_busy_handler(storage);

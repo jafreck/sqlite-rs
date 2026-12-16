@@ -413,9 +413,10 @@ fn halt_after_fk_check(host: &mut dyn TransactionCursorServices, change: Autocom
         Ok(()) => {
             host.stage_autocommit(change);
             match change {
+                // Like upstream OP_AutoCommit, retain OE_Abort for cleanup after BUSY.
                 AutocommitChange::Set(_) => Flow::Halt {
                     error: None,
-                    action: ConflictAction::None,
+                    action: ConflictAction::Abort,
                 },
                 AutocommitChange::ReleaseTransactionSavepoint => Flow::HaltForSavepointRelease,
             }
@@ -451,7 +452,7 @@ fn autocommit(op: &Instruction, host: &mut dyn VmHost) -> DbResult<Flow> {
         })?;
         return Ok(Flow::Halt {
             error: None,
-            action: ConflictAction::None,
+            action: ConflictAction::Abort,
         });
     }
     if desired && state.active_writers != 0 {

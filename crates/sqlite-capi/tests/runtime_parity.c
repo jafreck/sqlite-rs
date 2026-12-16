@@ -56,6 +56,30 @@ static void count_collation_needed(void *arg, sqlite3 *db, int encoding, const c
     ++*(int *)arg;
 }
 
+static void check_busy_commit(const char *path, sqlite3 *writer) {
+    const char *begin[] = {"BEGIN IMMEDIATE", "SAVEPOINT outer"};
+    const char *commit[] = {"COMMIT", "RELEASE outer"};
+    sqlite3 *reader = NULL;
+    assert(sqlite3_open(path, &reader) == SQLITE_OK);
+    exec_ok(writer, "PRAGMA journal_mode=delete;"
+                    "CREATE TABLE busy_commit(x); INSERT INTO busy_commit VALUES(0)");
+    for (int i = 0; i < 2; ++i) {
+        sqlite3_stmt *read = prepare(reader, "SELECT x FROM busy_commit");
+        assert(sqlite3_step(read) == SQLITE_ROW && sqlite3_column_int(read, 0) == i);
+        exec_ok(writer, begin[i]);
+        exec_ok(writer, "UPDATE busy_commit SET x = x + 1");
+        assert(sqlite3_exec(writer, commit[i], NULL, NULL, NULL) == SQLITE_BUSY);
+        assert(!sqlite3_get_autocommit(writer));
+        assert(sqlite3_finalize(read) == SQLITE_OK);
+        exec_ok(writer, commit[i]);
+        assert(sqlite3_get_autocommit(writer));
+    }
+    sqlite3_stmt *read = prepare(reader, "SELECT x FROM busy_commit");
+    assert(sqlite3_step(read) == SQLITE_ROW && sqlite3_column_int(read, 0) == 2);
+    assert(sqlite3_finalize(read) == SQLITE_OK);
+    assert(sqlite3_close(reader) == SQLITE_OK);
+}
+
 static void check_transient_predicate_collations(sqlite3 *db) {
     exec_ok(db, "CREATE TABLE collated(a TEXT COLLATE NOCASE, b TEXT COLLATE NOCASE);"
                 "CREATE INDEX collated_ab ON collated(a,b);"
@@ -169,6 +193,7 @@ int main(int argc, char **argv) {
     assert(has_module(db, "fts4") && !has_module(db, "fts3tokenize"));
     assert(sqlite3_prepare_v2(db, "SELECT * FROM fts3tokenize", -1, &stmt, NULL) == SQLITE_ERROR);
     assert(strcmp(sqlite3_errmsg(db), "no such table: fts3tokenize") == 0);
+    check_busy_commit(argv[1], db);
     assert(sqlite3_close(db) == SQLITE_OK);
 
     assert(sqlite3_open(":memory:", &db) == SQLITE_OK);

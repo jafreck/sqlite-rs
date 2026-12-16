@@ -1088,7 +1088,7 @@ impl VmState {
             }
             Flow::HaltForSavepointRelease => {
                 let outcome =
-                    self.halt_with_replacement_log(host, site, None, ConflictAction::None, false);
+                    self.halt_with_replacement_log(host, site, None, ConflictAction::Abort, false);
                 return Ok(Some(match outcome {
                     // The host has restored autocommit. Run the abort effects
                     // and log the statement once, without another halt.
