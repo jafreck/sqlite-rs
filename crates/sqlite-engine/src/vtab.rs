@@ -12,6 +12,7 @@ use syntax::parse::TokenKind;
 use syntax::tokenize::sqlite3_get_token;
 
 use super::legacy::{c_string, copy_bytes};
+use super::main::part_01::{report, sqlite3_errstr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Constructor {
@@ -219,6 +220,7 @@ pub trait VtabHost {
     fn connection_id(&self) -> ConnectionId;
     fn with_vtab_admission<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T;
     fn record_vtab_error(&mut self, error: &DbError);
+    fn record_vtab_error_code(&mut self, code: ResultCode);
     fn vtab_definition(&self, table: TableId) -> DbResult<VtabDefinition>;
     fn find_vtab_table(&self, db: core::sqliteint::DbId, name: &[u8]) -> DbResult<Option<TableId>>;
     /// Install the declaration's columns, rowid flags and primary key on
@@ -861,6 +863,7 @@ pub enum VtabConfig {
     Innocuous,
     DirectOnly,
     UsesAllSchemas,
+    Unknown,
 }
 
 fn missing_context() -> DbError {
@@ -868,18 +871,20 @@ fn missing_context() -> DbError {
 }
 
 pub fn sqlite3_vtab_config(host: &mut impl VtabHost, request: VtabConfig) -> DbResult<()> {
-    let Some(frame) = host.vtabs().contexts.last_mut() else {
-        let error = missing_context();
-        host.record_vtab_error(&error);
-        return Err(error);
-    };
-    match request {
-        VtabConfig::ConstraintSupport(value) => {
+    match (host.vtabs().contexts.last_mut(), request) {
+        (Some(frame), VtabConfig::ConstraintSupport(value)) => {
             frame.context.supports_constraints = value as u8 != 0
         }
-        VtabConfig::Innocuous => frame.context.risk = VtabRisk::Low,
-        VtabConfig::DirectOnly => frame.context.risk = VtabRisk::High,
-        VtabConfig::UsesAllSchemas => frame.context.uses_all_schemas = true,
+        (Some(frame), VtabConfig::Innocuous) => frame.context.risk = VtabRisk::Low,
+        (Some(frame), VtabConfig::DirectOnly) => frame.context.risk = VtabRisk::High,
+        (Some(frame), VtabConfig::UsesAllSchemas) => frame.context.uses_all_schemas = true,
+        (None, _) | (_, VtabConfig::Unknown) => {
+            let code = ResultCode::MISUSE;
+            let error = DbError::new(code, sqlite3_errstr(code));
+            report(&error);
+            host.record_vtab_error_code(code);
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -1338,6 +1343,9 @@ mod tests {
         }
         fn record_vtab_error(&mut self, error: &DbError) {
             self.diagnostics.push(error.code);
+        }
+        fn record_vtab_error_code(&mut self, code: ResultCode) {
+            self.diagnostics.push(code);
         }
         fn vtab_definition(&self, table: TableId) -> DbResult<VtabDefinition> {
             assert_eq!(table, TABLE);

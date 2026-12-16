@@ -2,6 +2,7 @@
 
 use std::{mem, num::NonZeroU32, sync::Arc};
 
+use core::global::SQLITE3_STR_BINARY;
 use core::sqliteint::{
     Affinity, ConflictAction, CursorId, DbError, DbId, DbResult, Expr, ExprArguments,
     ExprDetail, ExprFlags, ExprId, ExprList, ExprLiteral, ExprOp, ExprOrigin, FrameBound,
@@ -689,14 +690,11 @@ fn resolved_comparison_is_binary(
     context: &mut Context<'_, '_, '_>,
     services: &mut dyn SubqueryServices,
     left: &Expr,
-    right: Option<&Expr>,
+    right: &Expr,
 ) -> DbResult<bool> {
     let mut comparison = Expr::new(ExprOp::Token(TK_EQ), left.origin);
     comparison.left = Some(Box::new(services.duplicate_expr(left)?));
-    comparison.right = Some(Box::new(match right {
-        Some(right) => services.duplicate_expr(right)?,
-        None => Expr::new(ExprOp::Token(TK_NULL), left.origin),
-    }));
+    comparison.right = Some(Box::new(services.duplicate_expr(right)?));
     context.with_comparison_collation(&comparison, |collation| Ok(collation.is_builtin_binary))
 }
 
@@ -713,8 +711,8 @@ fn compare_key(
         return Ok(None);
     };
     Ok(Some(CompareKey {
-        binary: name.eq_ignore_ascii_case(b"BINARY")
-            && resolved_comparison_is_binary(context, services, left, Some(right))?,
+        binary: name.eq_ignore_ascii_case(SQLITE3_STR_BINARY)
+            && resolved_comparison_is_binary(context, services, left, right)?,
         name,
     }))
 }
@@ -731,14 +729,24 @@ fn compare_in_scan(context: &mut Context<'_, '_, '_>, left: &Expr, right: &Expr)
 
 fn expr_is_binary_group_by_term(
     context: &mut Context<'_, '_, '_>,
-    services: &mut dyn SubqueryServices,
     expr: &Expr,
     group_by: &ExprList,
 ) -> DbResult<bool> {
     for item in &group_by.0 {
-        if expr_compare(None, Some(expr), Some(&item.expr), None)? != ExprComparison::Different
-            && resolved_comparison_is_binary(context, services, &item.expr, None)?
-        {
+        if expr_compare(None, Some(expr), Some(&item.expr), None)? == ExprComparison::Different {
+            continue;
+        }
+        let collation = with_expr_collation(context, &item.expr, |seq| {
+            Ok(seq.map(|seq| {
+                (seq.name.eq_ignore_ascii_case(SQLITE3_STR_BINARY), seq.encoding)
+            }))
+        })?;
+        let resolved_encoding = match collation {
+            Some((true, encoding)) => Some(encoding),
+            Some((false, _)) => continue,
+            None => None,
+        };
+        if context.binary_collation_is_builtin(resolved_encoding)? {
             return Ok(true);
         }
     }
@@ -757,7 +765,7 @@ fn expr_scan_operand(
     } else {
         0
     };
-    if expr_is_binary_group_by_term(context, services, expr, group_by)? {
+    if expr_is_binary_group_by_term(context, expr, group_by)? {
         mask |= GBOP_GROUPBY;
         if affinity == Affinity::None {
             mask |= GBOP_NOAFF;
@@ -805,7 +813,7 @@ fn expr_node_is_constant_or_group_by(
     expr: &Expr,
     group_by: &ExprList,
 ) -> DbResult<bool> {
-    if expr_is_binary_group_by_term(context, services, expr, group_by)? {
+    if expr_is_binary_group_by_term(context, expr, group_by)? {
         return Ok(true);
     }
     if select(expr).is_some()

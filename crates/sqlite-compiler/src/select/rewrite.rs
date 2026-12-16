@@ -1906,6 +1906,11 @@ mod tests {
             }
         }
 
+        fn binary_collation_is_builtin(&self, resolved_encoding: Option<Encoding>) -> DbResult<bool> {
+            assert!(resolved_encoding.is_none_or(|encoding| encoding == Encoding::Utf8));
+            Ok(!self.custom_binary)
+        }
+
         fn comparison_collation(
             &mut self,
             _: &mut Parse<'_>,
@@ -1917,7 +1922,7 @@ mod tests {
             Ok(ComparisonCollation {
                 name: b"BINARY",
                 encoding: Encoding::Utf8,
-                is_builtin_binary: !self.custom_binary,
+                is_builtin_binary: self.binary_collation_is_builtin(Some(Encoding::Utf8))?,
             })
         }
 

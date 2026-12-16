@@ -138,6 +138,21 @@ impl ConnectionCollations {
         self.encoding
     }
 
+    pub(crate) fn binary_collation_is_builtin(&self, resolved_encoding: Option<Encoding>) -> bool {
+        let encoding = resolved_encoding.or_else(|| {
+            self.registry
+                .resolved_coll_seq(SQLITE3_STR_BINARY, self.default_slot?)
+                .map(|sequence| sequence.encoding)
+        });
+        encoding.is_some_and(|encoding| Self::has_builtin_binary(&self.comparators, encoding))
+    }
+
+    fn has_builtin_binary(comparators: &[OwnedCollation], encoding: Encoding) -> bool {
+        comparators
+            .iter()
+            .any(|entry| entry.encoding == encoding && entry.builtin_binary)
+    }
+
     pub fn sqlite3_find_coll_seq(
         &mut self,
         memory: &DbMemory,
@@ -351,9 +366,7 @@ impl ConnectionCollations {
         // A synthesized collation can resolve to a different encoding's slot.
         let builtin_binary = sequence.encoding == encoding
             && sequence.name.eq_ignore_ascii_case(SQLITE3_STR_BINARY)
-            && self.comparators.iter().any(|entry| {
-                entry.encoding == sequence.encoding && entry.builtin_binary
-            });
+            && Self::has_builtin_binary(&self.comparators, sequence.encoding);
         Ok(Some((sequence, builtin_binary)))
     }
 

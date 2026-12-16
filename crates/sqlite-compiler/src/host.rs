@@ -308,6 +308,15 @@ pub trait CompileHost {
         ))
     }
     fn collations(&mut self) -> &mut dyn CollationHost;
+    /// Inspect comparator identity without resolving a collation or invoking a factory.
+    /// `Some` is the encoding of an already resolved BINARY comparator; `None`
+    /// inspects the connection's current default slot, which may be unregistered.
+    fn binary_collation_is_builtin(&self, _resolved_encoding: Option<Encoding>) -> DbResult<bool> {
+        Err(DbError::new(
+            ResultCode::INTERNAL,
+            "compile host did not supply BINARY collation identity",
+        ))
+    }
     /// Resolve the comparison using the active parse, including operand
     /// precedence and commutation. Classify the selected comparator, not
     /// the collation name: a user replacement of BINARY is not built-in.

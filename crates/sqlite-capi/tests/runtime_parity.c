@@ -49,6 +49,13 @@ static void active_stmt_bytes(sqlite3_context *ctx, int argc, sqlite3_value **ar
     sqlite3_result_int64(ctx, current(sqlite3_context_db_handle(ctx), SQLITE_DBSTATUS_STMT_USED, 0));
 }
 
+static void count_collation_needed(void *arg, sqlite3 *db, int encoding, const char *name) {
+    (void)db;
+    (void)encoding;
+    (void)name;
+    ++*(int *)arg;
+}
+
 static void check_transient_predicate_collations(sqlite3 *db) {
     exec_ok(db, "CREATE TABLE collated(a TEXT COLLATE NOCASE, b TEXT COLLATE NOCASE);"
                 "CREATE INDEX collated_ab ON collated(a,b);"
@@ -175,6 +182,14 @@ int main(int argc, char **argv) {
     assert(sqlite3_column_int(stmt, 0) == 2);
     assert(sqlite3_column_int(stmt, 1) == 1);
     assert(sqlite3_column_int(stmt, 2) == 4);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+
+    int calls = 0;
+    assert(sqlite3_collation_needed(db, &calls, count_collation_needed) == SQLITE_OK);
+    stmt = prepare(db, "SELECT x+1 FROM t GROUP BY x+1 HAVING (x+1) = 4");
+    assert(calls == 0);
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 4);
     assert(sqlite3_step(stmt) == SQLITE_DONE);
     assert(sqlite3_finalize(stmt) == SQLITE_OK);
     assert(sqlite3_close(db) == SQLITE_OK);

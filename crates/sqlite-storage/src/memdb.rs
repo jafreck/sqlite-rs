@@ -488,18 +488,17 @@ impl VfsFile for MemFile {
                 opcode: FCNTL_VFSNAME,
                 argument,
             } => {
-                let name = argument
-                    .downcast_mut::<Option<String>>()
-                    .ok_or_else(not_found)?;
+                let name = argument.downcast_mut::<Vec<u8>>().ok_or_else(not_found)?;
                 self.with_store(|store| {
-                    *name = Some(match store.buffer.as_ref().as_ref().first() {
+                    *name = match store.buffer.as_ref().as_ref().first() {
                         Some(first) => {
                             let mut address = format!("{first:p}");
                             address.make_ascii_uppercase();
                             format!("memdb({},{})", &address[2..], store.size)
                         }
                         None => format!("memdb(0,{})", store.size),
-                    });
+                    }
+                    .into_bytes();
                 });
                 Ok(())
             }
@@ -899,6 +898,18 @@ mod tests {
         .unwrap();
         assert_eq!(limit, 7);
         assert!(file.fetch(0, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn vfsname_of_empty_memdb_replaces_output_bytes() {
+        let mut file = MemFile::open(b"").unwrap();
+        let mut name = b"previous name".to_vec();
+        file.file_control(FileControl::Custom {
+            opcode: FCNTL_VFSNAME,
+            argument: &mut name,
+        })
+        .unwrap();
+        assert_eq!(name, b"memdb(0,0)");
     }
 
     #[test]

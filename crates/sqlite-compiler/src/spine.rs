@@ -1430,6 +1430,13 @@ impl<'scope, 'sql, 'draft> CompileContext<'scope, 'sql, 'draft> {
         self.edit_parse(|parse, host| edit(parse, host.collations()))
     }
 
+    pub(crate) fn binary_collation_is_builtin(
+        &self,
+        resolved_encoding: Option<Encoding>,
+    ) -> DbResult<bool> {
+        self.state.host.binary_collation_is_builtin(resolved_encoding)
+    }
+
     pub fn with_comparison_collation<T>(
         &mut self,
         expr: &Expr,

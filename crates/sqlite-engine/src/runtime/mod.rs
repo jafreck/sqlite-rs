@@ -113,6 +113,9 @@ pub struct RuntimePrepared {
     pub tail: usize,
 }
 
+#[must_use = "the finalized statement must be retired"]
+pub struct FinalizedStatement(StatementId);
+
 /// Typed argument for the runtime's `SQLITE_FCNTL_PRAGMA` VFS dispatch.
 pub struct PragmaFileControl {
     pub name: Box<[u8]>,
@@ -776,8 +779,41 @@ impl ConnectionRuntime {
     }
 
     fn finalize_statement(&mut self, id: StatementId) -> DbResult<()> {
+        self.finalize_unscoped(id, None)
+    }
+
+    /// Keep the statement registered until the caller has run any releases
+    /// deferred by finalization. A zombie connection must not close before then.
+    pub fn finalize_before_retire(
+        &mut self,
+        id: StatementId,
+    ) -> (DbResult<()>, Option<FinalizedStatement>) {
+        let mut finalized = None;
+        let result = self.finalize_unscoped(id, Some(&mut finalized));
+        (self.mask_result(result), finalized)
+    }
+
+    fn finalize_unscoped(
+        &mut self,
+        id: StatementId,
+        finalized: Option<&mut Option<FinalizedStatement>>,
+    ) -> DbResult<()> {
         self.check_unscoped_sql_cursor(id)?;
-        self.operate(id, true, |statement, host| (None, statement.finalize(host)))
+        self.operate(id, finalized.is_none(), |statement, host| {
+            let result = statement.finalize(host);
+            if let Some(finalized) = finalized {
+                *finalized = Some(FinalizedStatement(id));
+            }
+            (None, result)
+        })
+    }
+
+    pub fn retire_finalized(&mut self, finalized: FinalizedStatement) {
+        self.admit(|runtime| {
+            let slot = runtime.slot(finalized.0).expect("finalized statement retains its slot");
+            debug_assert!(runtime.statements[slot].statement.is_none());
+            runtime.retire_statement(slot);
+        });
     }
 
     fn step_sql(

@@ -758,6 +758,12 @@ impl VfsFile for ForeignFile {
                     call(ptr::from_mut(value).cast())
                 } else if let Some(value) = argument.downcast_mut::<i64>() {
                     call(ptr::from_mut(value).cast())
+                } else if let Some(name) = argument.downcast_ref::<Option<Box<[u8]>>>() {
+                    let mut name = name.as_deref().map(terminated).transpose()?;
+                    call(
+                        name.as_mut()
+                            .map_or(ptr::null_mut(), |name| name.as_mut_ptr().cast()),
+                    )
                 } else if let Some(handler) = argument.downcast_ref::<VfsBusyHandler>() {
                     let slot = self.busy.get_or_insert_with(|| Box::new(handler.clone()));
                     **slot = handler.clone();
@@ -1795,15 +1801,15 @@ mod tests {
     use super::*;
     use crate::connection::{
         filename::sqlite3_db_filename, sqlite3_close, sqlite3_db_name, sqlite3_db_status64,
-        sqlite3_file_control, sqlite3_limit, sqlite3_open_v2, sqlite3_table_column_metadata,
-        sqlite3_txn_state,
+        sqlite3_extended_result_codes, sqlite3_file_control, sqlite3_limit, sqlite3_open_v2,
+        sqlite3_table_column_metadata, sqlite3_txn_state,
     };
     use crate::exec::sqlite3_exec;
     use crate::sqlite3::{
         sqlite3, sqlite3_db_config, sqlite3_stmt, SQLITE_DBCONFIG_ENABLE_FKEY, SQLITE_ERROR,
         SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_JOURNAL_POINTER,
-        SQLITE_FCNTL_VFS_POINTER,
-        SQLITE_LIMIT_COLUMN, SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_OPEN_CREATE,
+        SQLITE_FCNTL_SYNC, SQLITE_FCNTL_VFS_POINTER, SQLITE_IOERR_FSYNC, SQLITE_LIMIT_COLUMN,
+        SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_OPEN_CREATE,
         SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_READWRITE, SQLITE_ROW,
         SQLITE_STMTSTATUS_VM_STEP,
     };
@@ -1849,6 +1855,7 @@ mod tests {
     thread_local! {
         static MAP_CALLS: Cell<usize> = const { Cell::new(0) };
         static FINAL_METHODS: Cell<&'static sqlite3_io_methods> = const { Cell::new(&WRAPPED) };
+        static SYNC_ARG_IS_NULL: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
     unsafe extern "C" fn map(
@@ -2000,6 +2007,71 @@ mod tests {
     impl Drop for RegisteredVfs {
         fn drop(&mut self) {
             assert_eq!(unsafe { sqlite3_vfs_unregister(&mut *self.0) }, SQLITE_OK);
+        }
+    }
+
+    unsafe extern "C" fn fail_sync_control(
+        file: *mut sqlite3_file,
+        op: c_int,
+        arg: *mut c_void,
+    ) -> c_int {
+        if op == SQLITE_FCNTL_SYNC {
+            SYNC_ARG_IS_NULL.set(Some(arg.is_null()));
+            SQLITE_IOERR_FSYNC
+        } else {
+            unsafe { native_control(file, op, arg) }
+        }
+    }
+
+    #[test]
+    fn forwarding_vfs_reports_sync_control_failure_with_synchronous_off() {
+        static METHODS: sqlite3_io_methods = sqlite3_io_methods {
+            xFileControl: Some(fail_sync_control),
+            ..WRAPPED
+        };
+        let path = std::env::temp_dir().join(format!("capi-sync-control-{}.db", std::process::id()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let filename = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name = c"capi-test-sync-control";
+        unsafe {
+            let base = sqlite3_vfs_find(ptr::null());
+            assert!(!base.is_null());
+            let mut vfs = RegisteredVfs(Box::new(sqlite3_vfs {
+                zName: name.as_ptr(),
+                xOpen: Some(open),
+                ..base.read()
+            }));
+            assert_eq!(sqlite3_vfs_register(&mut *vfs.0, 0), SQLITE_OK);
+            FINAL_METHODS.set(&METHODS);
+            let mut db = ptr::null_mut();
+            assert_eq!(
+                sqlite3_open_v2(
+                    filename.as_ptr(),
+                    &mut db,
+                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                    name.as_ptr(),
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_extended_result_codes(db, 1), SQLITE_OK);
+            let exec = |sql: &CStr| {
+                sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+            };
+            assert_eq!(
+                exec(c"PRAGMA synchronous=OFF; BEGIN; CREATE TABLE t(x)"),
+                SQLITE_OK
+            );
+            assert_eq!(SYNC_ARG_IS_NULL.get(), None);
+            let commit = exec(c"COMMIT");
+            let notification = SYNC_ARG_IS_NULL.get();
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(notification, Some(true));
+            assert_eq!(commit, SQLITE_IOERR_FSYNC);
         }
     }
 

@@ -23,8 +23,14 @@ esac
 cleanup() {
     rm -f -- "$consumer" "$extension" "$scratch/libabiprobe-db" \
         "$scratch/native-parity" "$scratch/reference-parity" \
+        "$scratch/native-binding-parity" "$scratch/reference-binding-parity" \
         "$scratch/native-vtab-parity" "$scratch/reference-vtab-parity" \
         "$scratch/native-deserialize-eponymous" "$scratch/reference-deserialize-eponymous" \
+        "$scratch/native-vfs-sync" "$scratch/reference-vfs-sync" \
+        "$scratch/native-sync.db" "$scratch/native-sync.db-journal" \
+        "$scratch/native-sync-aux.db" "$scratch/native-sync-aux.db-journal" \
+        "$scratch/reference-sync.db" "$scratch/reference-sync.db-journal" \
+        "$scratch/reference-sync-aux.db" "$scratch/reference-sync-aux.db-journal" \
         "$scratch/native.db" "$scratch/native.db-journal" \
         "$scratch/reference.db" "$scratch/reference.db-journal"
     for slot in "$scratch"/.sqlite-rs-*; do
@@ -47,19 +53,31 @@ trap cleanup EXIT
     "$tests_dir/runtime_parity.c" "$target_dir/debug/libsqlite3_capi.a" "$@" -o "$scratch/native-parity"
 "$scratch/native-parity" "$scratch/native.db"
 "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
+    "$tests_dir/binding_parity.c" "$target_dir/debug/libsqlite3_capi.a" "$@" -o "$scratch/native-binding-parity"
+"$scratch/native-binding-parity"
+"${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
     "$tests_dir/vtab_parity.c" "$target_dir/debug/libsqlite3_capi.a" "$@" -o "$scratch/native-vtab-parity"
 "$scratch/native-vtab-parity"
 "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
     "$tests_dir/deserialize_eponymous.c" "$target_dir/debug/libsqlite3_capi.a" "$@" -o "$scratch/native-deserialize-eponymous"
 "$scratch/native-deserialize-eponymous"
+"${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
+    "$tests_dir/vfs_sync_parity.c" "$target_dir/debug/libsqlite3_capi.a" "$@" -o "$scratch/native-vfs-sync"
+"$scratch/native-vfs-sync" "$scratch/native-sync.db" "$scratch/native-sync-aux.db"
 if [ -n "$reference" ]; then
     "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root" \
         "$tests_dir/runtime_parity.c" "$reference" "$@" -lm -o "$scratch/reference-parity"
     "$scratch/reference-parity" "$scratch/reference.db"
+    "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
+        "$tests_dir/binding_parity.c" "$reference" "$@" -lm -o "$scratch/reference-binding-parity"
+    "$scratch/reference-binding-parity"
     "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
         "$tests_dir/vtab_parity.c" "$reference" "$@" -lm -o "$scratch/reference-vtab-parity"
     "$scratch/reference-vtab-parity"
     "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
         "$tests_dir/deserialize_eponymous.c" "$reference" "$@" -lm -o "$scratch/reference-deserialize-eponymous"
     "$scratch/reference-deserialize-eponymous"
+    "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
+        "$tests_dir/vfs_sync_parity.c" "$reference" "$@" -lm -o "$scratch/reference-vfs-sync"
+    "$scratch/reference-vfs-sync" "$scratch/reference-sync.db" "$scratch/reference-sync-aux.db"
 fi

@@ -736,7 +736,7 @@ unsafe extern "C" fn vtab_config(db: *mut sqlite3, op: c_int, list: *mut RawVaLi
         SQLITE_VTAB_INNOCUOUS => VtabConfig::Innocuous,
         SQLITE_VTAB_DIRECTONLY => VtabConfig::DirectOnly,
         SQLITE_VTAB_USES_ALL_SCHEMAS => VtabConfig::UsesAllSchemas,
-        _ => return ResultCode::ERROR.0,
+        _ => VtabConfig::Unknown,
     };
     code(db.lock().runtime.configure_virtual_table(request))
 }
@@ -840,7 +840,28 @@ unsafe extern "C" fn test_control(op: c_int, list: *mut RawVaList) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connection::{sqlite3_close, sqlite3_open};
+    use crate::connection::{
+        sqlite3_close, sqlite3_errcode, sqlite3_errmsg, sqlite3_open, sqlite3_set_errmsg,
+    };
+
+    #[test]
+    fn unknown_vtab_config_records_misuse() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_set_errmsg(db, SQLITE_ERROR, c"previous error".as_ptr()),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_vtab_config(db, 0), SQLITE_MISUSE);
+            assert_eq!(sqlite3_errcode(db), SQLITE_MISUSE);
+            assert_eq!(
+                c_bytes(sqlite3_errmsg(db)),
+                c_bytes(crate::library::sqlite3_errstr(SQLITE_MISUSE))
+            );
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
 
     #[test]
     fn db_config_fp_digits_returns_error_without_writing_output() {

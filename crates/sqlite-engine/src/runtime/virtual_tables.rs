@@ -626,6 +626,9 @@ impl VtabHost for ConnectionRuntime {
     fn record_vtab_error(&mut self, error: &DbError) {
         self.publish_result(Some(error), None);
     }
+    fn record_vtab_error_code(&mut self, code: ResultCode) {
+        self.db.set_error(code, None);
+    }
     fn vtab_definition(&self, table: TableId) -> DbResult<VtabDefinition> {
         let table = self.table(table)?;
         let TableKind::Virtual { arguments } = &table.kind else {

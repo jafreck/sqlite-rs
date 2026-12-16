@@ -1944,7 +1944,12 @@ impl CollationRegistry {
         slot.sequence.as_ref()?.resolved()
     }
 
-    fn resolved(&self, name: &[u8], encoding: Encoding) -> Option<ResolvedCollation<'_>> {
+    /// Inspect a callable slot, including existing aliases, without resolving a comparator.
+    pub fn resolved_coll_seq(
+        &self,
+        name: &[u8],
+        encoding: Encoding,
+    ) -> Option<ResolvedCollation<'_>> {
         let family = self.families.find_entry(name)?;
         Some(ResolvedCollation {
             name: &family.key,
@@ -2043,8 +2048,8 @@ impl CollationRegistry {
         encoding: Encoding,
         needed: impl FnOnce(&mut Self, Encoding, &[u8]) -> DbResult<()>,
     ) -> DbResult<ResolvedCollation<'_>> {
-        if self.resolved(name, encoding).is_some() {
-            return Ok(self.resolved(name, encoding).expect("defined comparator"));
+        if self.resolved_coll_seq(name, encoding).is_some() {
+            return Ok(self.resolved_coll_seq(name, encoding).expect("defined comparator"));
         }
         needed(self, encoding, name)?;
         let missing = || Self::missing_collation(name);
@@ -2061,7 +2066,7 @@ impl CollationRegistry {
                 ..CollationSlot::default()
             };
         }
-        self.resolved(name, encoding).ok_or_else(missing)
+        self.resolved_coll_seq(name, encoding).ok_or_else(missing)
     }
 
     fn missing_collation(name: &[u8]) -> DbError {

@@ -30,7 +30,7 @@ use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
-use vm::vdbeapi::{InputBytes, Statement, TextEncoding};
+use vm::vdbeapi::{InputBytes, Statement, StatementHost, TextEncoding};
 use vm::vdbeaux::part_01::ReadyStatement;
 use vm::vdbeint::ColumnNameSlot;
 use vm::{Instruction, Opcode, ProgramBuilder, ProgramLayout, VmState};
@@ -540,6 +540,20 @@ impl HandleStmt {
         result
     }
 
+    fn with_binding_runtime<T>(&self, run: impl FnOnce(&mut ConnectionRuntime) -> T) -> T {
+        let db = Arc::clone(&self.db);
+        // Keep admission while foreign destructors run without a runtime borrow.
+        let _admission = db.admit();
+        BindingReleases::defer(|| run(&mut db.lock().runtime))
+    }
+
+    fn with_bindings(
+        &self,
+        run: impl FnOnce(&mut Statement, &mut dyn StatementHost) -> DbResult<()>,
+    ) -> c_int {
+        code(self.with_binding_runtime(|runtime| runtime.with_statement(self.id, run)))
+    }
+
     pub(super) fn step(&self) -> DbResult<StepOutcome> {
         let _admission = self.db.admit();
         self.clear_file_control_row();
@@ -879,7 +893,12 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
     let stmt = OwnedStmt(NonNull::new(stmt.cast::<HandleStmt>()).expect("non-null C statement"));
     let db = Arc::clone(&stmt.db);
     let _admission = db.admit();
-    let result = stmt.with_trace(|runtime| runtime.finalize(stmt.id));
+    let (result, finalized) = BindingReleases::defer(|| {
+        stmt.with_trace(|runtime| runtime.finalize_before_retire(stmt.id))
+    });
+    if let Some(finalized) = finalized {
+        db.lock().runtime.retire_finalized(finalized);
+    }
     drop(stmt);
     code(result)
 }
@@ -894,9 +913,9 @@ macro_rules! bind_value {
             if stmt.trace_only {
                 return misuse("cannot bind to a nested trace handle");
             }
-            code(stmt.db.lock().runtime.with_statement(stmt.id, |statement, host| {
+            stmt.with_bindings(|statement, host| {
                 statement.$native(host, index $(, $value)?)
-            }))
+            })
         }
     };
 }
@@ -923,9 +942,7 @@ pub unsafe extern "C" fn sqlite3_bind_value(
     let Some(value) = (unsafe { value.cast::<core::vdbemem::Mem<'_>>().as_ref() }) else {
         return misuse("bind_value requires a value");
     };
-    code(stmt.db.lock().runtime.with_statement(stmt.id, |statement, host| {
-        statement.bind_value(host, index, value)
-    }))
+    stmt.with_bindings(|statement, host| statement.bind_value(host, index, value))
 }
 
 #[unsafe(no_mangle)]
@@ -938,20 +955,16 @@ pub unsafe extern "C" fn sqlite3_bind_pointer(
 ) -> c_int {
     let value = CallbackArg(value);
     let destructor = destroy.map(|call| binding_destructor(value, call));
-    let (Some(stmt), Some(tag)) = (unsafe { HandleStmt::get(stmt) }, unsafe { c_bytes(tag) }) else {
-        return misuse("bind_pointer requires a statement and a type tag");
+    let Some(stmt) = (unsafe { HandleStmt::get(stmt) }) else {
+        return misuse("bind_pointer requires a prepared statement");
     };
     if stmt.trace_only || stmt.traced_metadata().is_some() {
         return misuse("cannot bind to a running trace handle");
     }
-    code(
-        stmt.db
-            .lock()
-            .runtime
-            .with_statement(stmt.id, |statement, host| {
-                statement.bind_pointer(host, index, value, tag, destructor)
-            }),
-    )
+    let tag = unsafe { c_bytes(tag) }.unwrap_or(b"");
+    stmt.with_bindings(|statement, host| {
+        statement.bind_pointer(host, index, value, tag, destructor)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -962,11 +975,7 @@ pub unsafe extern "C" fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_in
     if stmt.trace_only || stmt.trace_frame().is_some() {
         return misuse("cannot clear bindings on a running trace handle");
     }
-    let db = Arc::clone(&stmt.db);
-    let _admission = db.admit();
-    code(BindingReleases::defer(|| {
-        db.lock().runtime.with_statement(stmt.id, |statement, _| statement.clear_bindings())
-    }))
+    stmt.with_bindings(|statement, _| statement.clear_bindings())
 }
 
 #[unsafe(no_mangle)]
@@ -993,11 +1002,7 @@ pub unsafe extern "C" fn sqlite3_transfer_bindings(
     if source.parameter_count == 0 {
         return SQLITE_OK;
     }
-    let db = Arc::clone(&source.db);
-    let _admission = db.admit();
-    code(BindingReleases::defer(|| {
-        let mut state = db.lock();
-        let runtime = &mut state.runtime;
+    code(source.with_binding_runtime(|runtime| {
         runtime.statement(target.id)?;
         // The runtime lends one statement at a time. Stage the native cells
         // without copying values or releasing their foreign destructors.
@@ -1064,64 +1069,49 @@ unsafe fn bind_data(
     if stmt.trace_only {
         return misuse("cannot bind to a nested trace handle");
     }
-    code(
-        stmt.db
-            .lock()
-            .runtime
-            .with_statement(stmt.id, |statement, host| {
-                statement.bind_byte_input(host, index, length, text, move |limit| {
-                    if data.is_null() {
-                        return Ok(None);
+    stmt.with_bindings(|statement, host| {
+        statement.bind_byte_input(host, index, length, text, move |limit| {
+            if data.is_null() {
+                return Ok(None);
+            }
+            let bytes = match length {
+                ByteLength::Exact(n) => {
+                    if n > limit {
+                        return Err(DbError::new(ResultCode::TOOBIG, "string or blob too big"));
                     }
-                    let bytes = match length {
-                        ByteLength::Exact(n) => {
-                            if n > limit {
-                                return Err(DbError::new(
-                                    ResultCode::TOOBIG,
-                                    "string or blob too big",
-                                ));
-                            }
-                            let n =
-                                n + usize::from(matches!(text, Some(TextEncoding::Utf8Terminated)));
-                            unsafe { slice::from_raw_parts(data.cast::<u8>(), n) }
+                    let n = n + usize::from(matches!(text, Some(TextEncoding::Utf8Terminated)));
+                    unsafe { slice::from_raw_parts(data.cast::<u8>(), n) }
+                }
+                ByteLength::NulTerminated => {
+                    if matches!(text, Some(TextEncoding::Utf16Native)) {
+                        let len = unsafe { c_utf16(data) }.expect("non-null text").len();
+                        if len > limit {
+                            return Err(DbError::new(ResultCode::TOOBIG, "string or blob too big"));
                         }
-                        ByteLength::NulTerminated => {
-                            if matches!(text, Some(TextEncoding::Utf16Native)) {
-                                let len = unsafe { c_utf16(data) }.expect("non-null text").len();
-                                if len > limit {
-                                    return Err(DbError::new(
-                                        ResultCode::TOOBIG,
-                                        "string or blob too big",
-                                    ));
-                                }
-                                unsafe { slice::from_raw_parts(data.cast::<u8>(), len + 2) }
-                            } else {
-                                let bytes = unsafe { CStr::from_ptr(data.cast()) }.to_bytes_with_nul();
-                                if bytes.len() - 1 > limit {
-                                    return Err(DbError::new(
-                                        ResultCode::TOOBIG,
-                                        "string or blob too big",
-                                    ));
-                                }
-                                bytes
-                            }
+                        unsafe { slice::from_raw_parts(data.cast::<u8>(), len + 2) }
+                    } else {
+                        let bytes = unsafe { CStr::from_ptr(data.cast()) }.to_bytes_with_nul();
+                        if bytes.len() - 1 > limit {
+                            return Err(DbError::new(ResultCode::TOOBIG, "string or blob too big"));
                         }
-                    };
-                    // C lifetime promises cannot be represented by a Rust 'static
-                    // borrow. Copy the bytes but keep any release callback with the cell.
-                    let mut owned = Vec::new();
-                    owned.try_reserve_exact(bytes.len())?;
-                    owned.extend_from_slice(bytes);
-                    Ok(Some(match destructor {
-                        Some(destroy) => InputBytes::Managed(owned, destroy),
-                        None if matches!(destroy, Destructor::Transient) => {
-                            InputBytes::Bytes(ByteSource::TransientOwned(owned))
-                        }
-                        None => InputBytes::Bytes(ByteSource::Owned(owned)),
-                    }))
-                })
-            }),
-    )
+                        bytes
+                    }
+                }
+            };
+            // C lifetime promises cannot be represented by a Rust 'static
+            // borrow. Copy the bytes but keep any release callback with the cell.
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(bytes.len())?;
+            owned.extend_from_slice(bytes);
+            Ok(Some(match destructor {
+                Some(destroy) => InputBytes::Managed(owned, destroy),
+                None if matches!(destroy, Destructor::Transient) => {
+                    InputBytes::Bytes(ByteSource::TransientOwned(owned))
+                }
+                None => InputBytes::Bytes(ByteSource::Owned(owned)),
+            }))
+        })
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1570,5 +1560,88 @@ pub unsafe extern "C" fn sqlite3_stmt_status(
                 .with_statement(id, |statement, _| statement.status(op, reset != 0))
                 .ok()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::{
+        sqlite3_close, sqlite3_get_autocommit, sqlite3_open, with_callback_runtime,
+    };
+
+    struct ReleaseProbe {
+        db: *mut sqlite3,
+        calls: Cell<usize>,
+        autocommit: Cell<c_int>,
+    }
+
+    unsafe extern "C" fn release_pointer(arg: *mut c_void) {
+        let probe = unsafe { &*arg.cast::<ReleaseProbe>() };
+        probe
+            .autocommit
+            .set(unsafe { sqlite3_get_autocommit(probe.db) });
+        probe.calls.set(probe.calls.get() + 1);
+    }
+
+    fn with_probe(run: impl FnOnce(*mut sqlite3_stmt, &ReleaseProbe)) {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(db, c"SELECT ?1".as_ptr(), -1, &mut stmt, ptr::null_mut()),
+                SQLITE_OK
+            );
+            run(
+                stmt,
+                &ReleaseProbe {
+                    db,
+                    calls: Cell::new(0),
+                    autocommit: Cell::new(-1),
+                },
+            );
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn binding_destructors_can_reenter_a_lent_runtime() {
+        with_probe(|stmt, probe| unsafe {
+            let arg = ptr::from_ref(probe).cast_mut().cast();
+            let bind = |index| {
+                sqlite3_bind_pointer(stmt, index, arg, c"probe".as_ptr(), Some(release_pointer))
+            };
+            let mut state = Handle::get(probe.db).unwrap().lock();
+            with_callback_runtime(probe.db, &mut state.runtime, || {
+                assert_eq!(bind(1), SQLITE_OK);
+                assert_eq!(probe.calls.get(), 0);
+                assert_eq!(sqlite3_bind_null(stmt, 1), SQLITE_OK);
+                assert_eq!(probe.calls.get(), 1);
+                assert_eq!(bind(2), ResultCode::RANGE.0);
+                assert_eq!(probe.calls.get(), 2);
+                assert_eq!(bind(1), SQLITE_OK);
+                assert_eq!(probe.calls.get(), 2);
+                assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+                assert_eq!(probe.calls.get(), 3);
+                assert_eq!(probe.autocommit.get(), 1);
+            });
+        });
+    }
+
+    #[test]
+    fn null_pointer_type_keeps_the_binding_until_clear_or_finalize() {
+        with_probe(|stmt, probe| unsafe {
+            let arg = ptr::from_ref(probe).cast_mut().cast();
+            let bind = || sqlite3_bind_pointer(stmt, 1, arg, ptr::null(), Some(release_pointer));
+            assert_eq!(bind(), SQLITE_OK);
+            assert_eq!(probe.calls.get(), 0);
+            assert_eq!(sqlite3_clear_bindings(stmt), SQLITE_OK);
+            assert_eq!(probe.calls.get(), 1);
+            assert_eq!(bind(), SQLITE_OK);
+            assert_eq!(probe.calls.get(), 1);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(probe.calls.get(), 2);
+        });
     }
 }

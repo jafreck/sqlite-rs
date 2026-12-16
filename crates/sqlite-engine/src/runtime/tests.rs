@@ -1610,6 +1610,48 @@ fn needcoll_numeric_functions_do_not_require_a_registered_binary_comparator() {
 }
 
 #[test]
+fn having_group_by_expression_does_not_resolve_an_unregistered_default_collation() {
+    use crate::main::{part_01::sqlite3_create_collation, part_02::sqlite3_collation_needed};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut db = memory();
+    db.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(1), (2)"), None)
+        .unwrap();
+    for encoding in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be] {
+        assert_eq!(
+            sqlite3_create_collation(db.connection_mut(), b"BINARY", encoding as i32, None),
+            ResultCode::OK
+        );
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let needed = Arc::clone(&calls);
+    assert_eq!(
+        sqlite3_collation_needed(
+            &db.db.collations.needed,
+            Some(Arc::new(move |_, _, _| {
+                needed.fetch_add(1, Ordering::Relaxed);
+            }))
+        ),
+        ResultCode::OK
+    );
+    let stmt = db
+        .prepare_v2(Some(b"SELECT x+1 FROM t GROUP BY x+1 HAVING (x+1) = 2"), -1)
+        .unwrap()
+        .statement
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+    assert_eq!(
+        db.with_statement(stmt, |stmt, host| stmt.column_int64(host, 0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Done);
+    db.finalize(stmt).unwrap();
+}
+
+#[test]
 fn indexed_predicates_resolve_transient_column_collations() {
     let mut db = memory();
     db.exec(

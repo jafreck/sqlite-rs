@@ -33,6 +33,8 @@ static int connect(sqlite3 *db, void *aux, int argc, const char *const *argv,
   (void)argc;
   (void)argv;
   (void)error;
+  assert(sqlite3_vtab_config(db, 0)==SQLITE_MISUSE);
+  assert(sqlite3_errcode(db)==SQLITE_MISUSE);
   rc = sqlite3_vtab_config(db, SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
   if( rc==SQLITE_OK ) rc = sqlite3_declare_vtab(db, "CREATE TABLE x(value)");
   if( rc==SQLITE_OK ) *table = &probe->base;

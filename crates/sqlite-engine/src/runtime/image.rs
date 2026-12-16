@@ -168,6 +168,7 @@ impl ConnectionRuntime {
             .expect("existing schema B-tree");
         let eponymous = if id == DbId::MAIN {
             // Eponymous tables still refer to the replaced main schema.
+            // As with schema reset, the next prepare drains queued disconnects.
             crate::vtab::sqlite3_vtab_eponymous_table_clear_all(self)
         } else {
             Ok(())
@@ -182,7 +183,7 @@ impl ConnectionRuntime {
         ) {
             super::super::report(&error);
         }
-        eponymous
+        eponymous.and_then(|()| self.configure_attached_database(id))
     }
 }
 
@@ -191,6 +192,49 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use storage::memdb::DeserializeFlags;
+
+    fn read_only_image(runtime: &mut ConnectionRuntime, schema: Option<&[u8]>) -> MemImage {
+        let mut size = -1;
+        let Some(SerializedBytes::Owned(bytes)) = runtime
+            .serialize(schema, SerializeMode::Copy, &mut size)
+            .unwrap()
+        else {
+            panic!("expected serialized database image");
+        };
+        MemImage::new(bytes, size, DeserializeFlags::READ_ONLY).unwrap()
+    }
+
+    #[test]
+    fn deserializing_attached_database_applies_connection_pager_defaults() {
+        let mut runtime = ConnectionRuntime::open(Some(b":memory:"))
+            .connection
+            .unwrap();
+        runtime
+            .exec(
+                Some(
+                    b"ATTACH ':memory:' AS aux; CREATE TABLE aux.payload(x);\
+                      PRAGMA aux.synchronous=OFF; PRAGMA main.secure_delete=FAST;\
+                      PRAGMA aux.secure_delete=OFF; PRAGMA locking_mode=EXCLUSIVE;",
+                ),
+                None,
+            )
+            .unwrap();
+        let image = read_only_image(&mut runtime, Some(b"aux"));
+        runtime.deserialize(Some(b"aux"), image).unwrap();
+
+        let mut rows = Vec::new();
+        runtime
+            .exec(
+                Some(b"PRAGMA aux.synchronous; PRAGMA aux.locking_mode; PRAGMA aux.secure_delete;"),
+                Some(&mut |_, _, row| {
+                    rows.push(row.unwrap()[0].clone().unwrap());
+                    false
+                }),
+            )
+            .unwrap();
+        assert_eq!(rows, [b"2".as_slice(), b"exclusive", b"2"]);
+        assert_eq!(runtime.close(), ResultCode::OK);
+    }
 
     #[test]
     fn deserializing_main_reconnects_eponymous_virtual_tables() {
@@ -203,13 +247,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut size = -1;
-        let Some(SerializedBytes::Owned(bytes)) = runtime
-            .serialize(None, SerializeMode::Copy, &mut size)
-            .unwrap()
-        else {
-            panic!("expected serialized database image");
-        };
+        let image = read_only_image(&mut runtime, None);
         runtime
             .exec(Some(b"UPDATE documents SET body = '[7]'"), None)
             .unwrap();
@@ -228,12 +266,7 @@ mod tests {
             rows
         };
         assert_eq!(read_values(&mut runtime), [b"7"]);
-        runtime
-            .deserialize(
-                None,
-                MemImage::new(bytes, size, DeserializeFlags::READ_ONLY).unwrap(),
-            )
-            .unwrap();
+        runtime.deserialize(None, image).unwrap();
         assert_eq!(read_values(&mut runtime), [b"42"]);
         assert_eq!(runtime.close(), ResultCode::OK);
     }

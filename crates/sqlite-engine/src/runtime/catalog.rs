@@ -386,6 +386,10 @@ impl SchemaCleanup for Catalog {
 }
 
 impl ConnectionRuntime {
+    pub(super) fn configure_attached_database(&mut self, db: DbId) -> DbResult<()> {
+        attach::configure_attached_database(&mut LiveAttachment(self), db)
+    }
+
     pub(super) fn invoke_attachment_function(
         &mut self,
         function: &FuncDef,
@@ -1089,6 +1093,10 @@ impl CompileHost for ConnectionRuntime {
 
     fn collations(&mut self) -> &mut dyn CollationHost {
         self
+    }
+
+    fn binary_collation_is_builtin(&self, resolved_encoding: Option<Encoding>) -> DbResult<bool> {
+        Ok(self.db.collations.binary_collation_is_builtin(resolved_encoding))
     }
 
     fn comparison_collation(

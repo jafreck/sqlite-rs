@@ -314,14 +314,15 @@ fn close_tree(host: &mut impl AttachmentHost, tree: Btree) {
     }
 }
 
-fn configure_tree(
+pub(crate) fn configure_attached_database(
     host: &mut impl AttachmentHost,
     db: DbId,
-    mode: LockingMode,
-    flags: ConnectionFlags,
-    encoding: Encoding,
 ) -> DbResult<()> {
+    let mode = host.attachment_options().locking_mode;
+    let view = host.attachment_view();
+    let (flags, encoding) = (view.flags, view.encoding);
     let slots = host.attachment_slots();
+    slots.databases[db.index()].safety_level = INITIAL_SAFETY_LEVEL;
     let tree = slots.trees[db.index()]
         .as_ref()
         .ok_or_else(|| internal("attachment has no B-tree"))?;
@@ -405,7 +406,6 @@ fn reopen_as_memdb(host: &mut impl AttachmentHost, db: DbId) -> DbResult<()> {
         let entry = &mut slots.databases[db.index()];
         entry.schema = new_schema;
         entry.btree = Some(BtreeId(new_schema.0));
-        entry.safety_level = INITIAL_SAFETY_LEVEL;
         slots.trees[db.index()]
             .replace(replacement)
             .expect("existing deserialize B-tree")
@@ -418,15 +418,7 @@ fn reopen_as_memdb(host: &mut impl AttachmentHost, db: DbId) -> DbResult<()> {
     };
     host.expire_attachment_statements_advisory();
     clear?;
-    let view = host.attachment_view();
-    let (flags, encoding) = (view.flags, view.encoding);
-    configure_tree(
-        host,
-        db,
-        host.attachment_options().locking_mode,
-        flags,
-        encoding,
-    )?;
+    configure_attached_database(host, db)?;
     host.invalidate_attachment_schema_cache();
     Ok(())
 }
@@ -476,14 +468,10 @@ fn attach_database(host: &mut impl AttachmentHost, filename: &[u8], name: &[u8])
             &[b"database ", name, b" is already in use"],
         ));
     }
-    let (connection_flags, encoding) = (view.flags, view.encoding);
+    let connection_flags = view.flags;
     let db = host.attachment_slots().reserve()?;
     let options = host.attachment_options();
-    let (mode, temp_in_memory, mmap_limit) = (
-        options.locking_mode,
-        options.temp_in_memory,
-        options.mmap_limit,
-    );
+    let (temp_in_memory, mmap_limit) = (options.temp_in_memory, options.mmap_limit);
     let mut flags = options.open_flags;
     let (vfs, path) = sqlite3_parse_uri(Some(options.vfs_name), filename, &mut flags).map_err(
         |error| match error.code {
@@ -540,7 +528,7 @@ fn attach_database(host: &mut impl AttachmentHost, filename: &[u8], name: &[u8])
             return Err(failed_attachment(host, None, filename, error));
         }
     }
-    let result = configure_tree(host, db, mode, connection_flags, encoding).and_then(|()| {
+    let result = configure_attached_database(host, db).and_then(|()| {
         host.invalidate_attachment_schema_cache();
         host.load_attachment_schemas()
     });
