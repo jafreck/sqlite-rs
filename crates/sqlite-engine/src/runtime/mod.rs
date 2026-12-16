@@ -18,6 +18,7 @@ use super::{
 };
 use crate::legacy::{copy_bytes, out_of_memory, sqlite3_exec, ExecCallback, ExecHost};
 use crate::main::part_01::sqlite3_wal_default_hook;
+use crate::main::part_02::{sqlite3_test_control, ExpirableStatement, ImposterHost, TestControl};
 use crate::prepare::{self, PrepareError, PrepareHost, Prepared};
 use crate::vdbeblob;
 use catalog::Catalog;
@@ -25,13 +26,13 @@ use core::malloc::AllocationMeasure;
 use core::mutex::MutexHandle;
 use core::printf::ErrorOffset;
 use core::sqliteint::{
-    Authorizer, BlobId, BlobMode, ConnectionFlags, DbError, DbId, DbMask, DbResult, Encoding, OpenState,
-    PrepareFlags, ResultCode, ScopedVtabSource, SqlHost, StatementId, StepOutcome, TraceEvent, Value,
-    VariableNumber, VirtualTableId,
+    Authorizer, BlobId, BlobMode, ConnectionFlags, Db, DbError, DbId, DbMask, DbResult, Encoding,
+    OpenState, PrepareFlags, ResultCode, SchemaInitInfo, ScopedVtabSource, SqlHost, StatementId,
+    StepOutcome, TraceEvent, Value, VariableNumber, VirtualTableId,
 };
 use core::status::{self, ConnectionStatus, LookasideEvent, PagerStatus};
 use core::util;
-use core::vdbemem::{Mem, ValueSettings};
+use core::vdbemem::{Mem, ValueFloatDigits, ValueSettings};
 use execution::{NativeVm, TreeScope};
 use extensions::Lifecycle;
 use fts3_fts4::fts3_tokenizer::TokenizerSqlHost;
@@ -344,6 +345,32 @@ impl ConnectionRuntime {
     /// the existing engine APIs. Close the runtime using its own close methods.
     pub fn connection_mut(&mut self) -> &mut Connection {
         &mut self.db
+    }
+
+    pub fn float_digits(&self) -> &ValueFloatDigits {
+        &self.db.value_float_digits
+    }
+
+    pub fn main_schema_cookie(&self) -> i32 {
+        self.catalog.main_schema_cookie()
+    }
+
+    fn expirable_statements(&mut self) -> impl Iterator<Item = ExpirableStatement<'_>> {
+        self.statements
+            .iter()
+            .zip(&mut self.db.statements)
+            .map(|(slot, state)| (slot.id, slot.databases, state))
+    }
+
+    pub fn test_expire_statements(&mut self, index: i32) -> DbResult<i32> {
+        self.admit(|runtime| {
+            let database_count = runtime.db.databases.len();
+            sqlite3_test_control(TestControl::ExpireStatements {
+                statements: &mut runtime.expirable_statements(),
+                database_count,
+                index,
+            })
+        })
     }
 
     pub fn db_status64(&mut self, op: i32, reset: bool) -> DbResult<(i64, i64)> {
@@ -1251,11 +1278,25 @@ fn invalid_blob() -> DbError {
     DbError::new(ResultCode::MISUSE, "invalid incremental BLOB handle")
 }
 
+impl ImposterHost for ConnectionRuntime {
+    fn databases(&self) -> &[Db] {
+        &self.db.databases
+    }
+
+    fn schema_init(&mut self) -> &mut SchemaInitInfo {
+        &mut self.db.schema_load
+    }
+
+    fn reset_all_schemas(&mut self) -> DbResult<()> {
+        self.request_schema_reset(None, None)
+    }
+}
+
 impl ConnectionRuntime {
     fn value_settings(&self) -> ValueSettings {
         ValueSettings {
             length_limit: self.db.limits[0] as usize,
-            ..ValueSettings::default()
+            float_digits: self.float_digits().get(),
         }
     }
 

@@ -369,7 +369,7 @@ impl CompilerActions {
                         match args.0.as_mut_slice() {
                             [] => {
                                 let mut constant = ast::expr_int32(i32::from(invert))?;
-                                if left.flags.contains(ExprFlags::HAS_FUNC) {
+                                let folded = if left.flags.contains(ExprFlags::HAS_FUNC) {
                                     self.binary(
                                         ctx,
                                         if invert { TK_OR } else { TK_AND },
@@ -382,7 +382,8 @@ impl CompilerActions {
                                     result?;
                                     constant.op2 = 1;
                                     constant
-                                }
+                                };
+                                return Ok(expression(folded));
                             }
                             [item] if item.expr.op == ExprOp::Token(TK_SELECT) => {
                                 let ExprArguments::Select(query) =
@@ -412,7 +413,7 @@ impl CompilerActions {
                             {
                                 let right = args.0.pop().expect("one RHS").expr;
                                 let right = self.node(ctx, TK_UPLUS, Some(right), None)?;
-                                self.binary(ctx, if invert { TK_NE } else { TK_EQ }, left, right)?
+                                self.binary(ctx, TK_EQ, left, right)?
                             }
                             _ => self.list_expression(ctx, TK_IN, Some(left), args)?,
                         }
@@ -435,7 +436,7 @@ impl CompilerActions {
                         self.query_expression(ctx, TK_IN, Some(left), query)?
                     }
                 };
-                if invert && expr.op == ExprOp::Token(TK_IN) {
+                if invert {
                     self.node(ctx, TK_NOT, Some(expr), None)?
                 } else {
                     expr

@@ -28,7 +28,7 @@ use vm::vdbeaux::part_01::{PreparedCode, VdbeBuilder};
 use vm::{Label, Opcode, SubProgram};
 
 use crate::alter::{AddColumnDraft, RenameDqsGuard};
-use crate::build::{tables::TableDraft, SchemaLoadRow};
+use crate::build::{sources_txn, tables::TableDraft, SchemaLoadRow};
 use crate::dispatch::{run_reductions, CompileActions};
 use crate::expr::analysis_subqueries::{SubqueryOutput, Subroutine};
 use crate::whereint::{ComparisonCollation, PlanningTable, VtabPlanAttempt};
@@ -642,24 +642,11 @@ impl<'scope, 'sql, 'draft> CompileContext<'scope, 'sql, 'draft> {
 
     /// Record schema verification in the shared parse for the VM epilogue.
     pub fn code_verify_schema(&mut self, db: DbId) -> DbResult<()> {
-        self.catalog_schema(db)?;
-        if db == DbId::TEMP && !self.with_parse(|parse| Ok(parse.cookie_mask.test(db)))? {
-            self.open_temp_database()?;
-            self.catalog_schema(db)?;
-        }
-        self.with_parse(|parse| {
-            parse.cookie_mask.set(db);
-            Ok(())
-        })
+        sources_txn::code_verify_schema(self, db)
     }
 
     pub fn begin_write_operation(&mut self, db: DbId, multi_write: bool) -> DbResult<()> {
-        self.code_verify_schema(db)?;
-        self.with_parse(|parse| {
-            parse.write_mask.set(db);
-            parse.multi_write |= multi_write;
-            Ok(())
-        })
+        sources_txn::begin_write_operation(self, multi_write, db)
     }
 
     /// A vtab that may access any schema must verify all attached databases.

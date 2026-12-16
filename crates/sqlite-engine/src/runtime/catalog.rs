@@ -21,6 +21,7 @@ use compiler::build::{
     SchemaLoadRow,
 };
 use compiler::expr::ast_affinity;
+use compiler::fkey::fk_clear_trigger_cache;
 use compiler::pragma::descriptors::invalidate_temp_storage;
 use compiler::trigger::unlink_and_delete_trigger;
 use compiler::whereint::{ComparisonCollation, VtabPlanAttempt};
@@ -272,6 +273,10 @@ impl Catalog {
         )
     }
 
+    pub(super) fn main_schema_cookie(&self) -> i32 {
+        self.main.cookie
+    }
+
     fn schema(&self, db: DbId) -> DbResult<&Schema> {
         match db {
             DbId::MAIN => Ok(&self.main),
@@ -491,9 +496,20 @@ impl ConnectionRuntime {
     }
 
     pub(super) fn set_schema_cookie(&mut self, db: DbId, cookie: i32) -> DbResult<()> {
-        self.catalog.schema_mut(db)?.cookie = cookie;
-        self.db.db_flags.insert(DbFlags::SCHEMA_CHANGE);
-        Ok(())
+        let flags = &mut self.db.db_flags;
+        self.catalog.with_schema_objects(db, |schema, catalog| {
+            schema.cookie = cookie;
+            flags.insert(DbFlags::SCHEMA_CHANGE);
+            for entry in schema.tables.iter() {
+                let table = catalog
+                    .tables
+                    .get_mut(entry.data().0 as usize)
+                    .and_then(Option::as_mut)
+                    .ok_or_else(stale)?;
+                fk_clear_trigger_cache([table], |id| catalog.triggers[id.0 as usize] = None);
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn set_schema_format(&mut self, db: DbId, format: u8) -> DbResult<()> {
@@ -557,11 +573,7 @@ impl ConnectionRuntime {
         max_page: Option<u32>,
     ) -> DbResult<usize> {
         if filter.is_none() {
-            for (slot, expiration) in self.statements.iter().zip(&mut self.db.statements) {
-                if slot.id != active && slot.databases.test(db) {
-                    *expiration = StatementExpiration::Immediate;
-                }
-            }
+            StatementExpiration::expire_using_schema(self.expirable_statements(), db, Some(active));
             self.clear_schema_slot(db)?;
             let result = prepare::sqlite3_init_one(self, db, u32::from(flags));
             self.db.db_flags.insert(DbFlags::SCHEMA_CHANGE);
@@ -643,11 +655,7 @@ impl ConnectionRuntime {
             }
             self.clear_schema_slot(db)?;
             self.catalog.schema_mut(db)?.flags.remove(SchemaFlags::RESET_WANTED);
-            for (slot, expiration) in self.statements.iter().zip(&mut self.db.statements) {
-                if Some(slot.id) != excluding && slot.databases.test(db) {
-                    *expiration = StatementExpiration::Immediate;
-                }
-            }
+            StatementExpiration::expire_using_schema(self.expirable_statements(), db, excluding);
         }
         Ok(())
     }
@@ -2645,5 +2653,47 @@ impl CollationHost for ConnectionRuntime {
             };
             expr = &first.expr;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cascade_rebinds_to_a_recreated_parents_primary_key() {
+        let mut runtime = ConnectionRuntime::open(Some(b":memory:")).connection.unwrap();
+        runtime.exec(
+            Some(b"PRAGMA foreign_keys=ON;
+                   CREATE TABLE p(old_id INTEGER PRIMARY KEY);
+                   CREATE TABLE c(pid REFERENCES p ON DELETE CASCADE);
+                   INSERT INTO p VALUES(1),(2);
+                   INSERT INTO c VALUES(1),(2);
+                   DELETE FROM p WHERE old_id=1;"),
+            None,
+        ).unwrap();
+        let db = DbId::MAIN;
+        let child = *runtime.schema(db).unwrap().schema.tables.find(b"c").unwrap();
+        let key = runtime.foreign_key_id(db, child, 0).unwrap();
+        let action = runtime.foreign_key(db, key).unwrap().action_triggers[0].unwrap();
+
+        runtime.exec(
+            Some(b"DROP TABLE p; CREATE TABLE p(new_id INTEGER PRIMARY KEY);
+                   INSERT INTO p VALUES(3),(4);
+                   INSERT INTO c VALUES(3),(4);
+                   DELETE FROM p WHERE new_id=3;"),
+            None,
+        ).unwrap();
+        let mut rows = Vec::new();
+        runtime.exec(
+            Some(b"SELECT pid FROM c ORDER BY pid"),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        ).unwrap();
+        assert_eq!(rows, [b"4"]);
+        assert!(runtime.foreign_key_action_trigger(db, action).is_err());
+        assert_eq!(runtime.close(), ResultCode::OK);
     }
 }

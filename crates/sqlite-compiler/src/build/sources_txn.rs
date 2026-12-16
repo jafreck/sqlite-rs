@@ -1549,26 +1549,29 @@ mod tests {
     #[test]
     fn temp_open_is_lazy_and_schema_verification_shares_write_flags() {
         let mut host = Host::default();
-        scoped(
-            &mut host,
-            ParseTail {
-                explain: 2,
-                ..ParseTail::default()
-            },
-            0,
-            |ctx| {
-                begin_write_operation(ctx, true, DbId::TEMP).unwrap();
-                begin_write_operation(ctx, false, DbId::MAIN).unwrap();
-                ctx.with_parse(|parse| {
-                    assert!(parse.cookie_mask.test(DbId::TEMP));
-                    assert!(parse.write_mask.test(DbId::TEMP));
-                    assert!(parse.write_mask.test(DbId::MAIN));
-                    assert!(parse.multi_write);
-                    Ok(())
-                })
-                .unwrap();
-            },
-        );
+        for explain in [1, 2] {
+            scoped(
+                &mut host,
+                ParseTail {
+                    explain,
+                    ..ParseTail::default()
+                },
+                0,
+                |ctx| {
+                    ctx.code_verify_schema(DbId::TEMP).unwrap();
+                    ctx.begin_write_operation(DbId::TEMP, true).unwrap();
+                    ctx.begin_write_operation(DbId::MAIN, false).unwrap();
+                    ctx.with_parse(|parse| {
+                        assert!(parse.cookie_mask.test(DbId::TEMP));
+                        assert!(parse.write_mask.test(DbId::TEMP));
+                        assert!(parse.write_mask.test(DbId::MAIN));
+                        assert!(parse.multi_write);
+                        Ok(())
+                    })
+                    .unwrap();
+                },
+            );
+        }
         assert_eq!(host.temp_opens, 0);
 
         scoped(&mut host, ParseTail::default(), 1, |ctx| {
@@ -1581,8 +1584,8 @@ mod tests {
             })
             .unwrap();
             code_verify_named_schema(ctx, None).unwrap();
-            code_verify_schema(ctx, DbId::TEMP).unwrap();
-            code_verify_schema(ctx, DbId::TEMP).unwrap();
+            ctx.code_verify_schema(DbId::TEMP).unwrap();
+            ctx.code_verify_schema(DbId::TEMP).unwrap();
             multi_write(ctx).unwrap();
             ctx.with_parse(|parse| {
                 assert!(parse.cookie_mask.test(DbId::MAIN));
@@ -1593,6 +1596,9 @@ mod tests {
             })
             .unwrap();
         });
+        scoped(&mut host, ParseTail::default(), 0, |ctx| {
+            ctx.code_verify_schema(DbId::TEMP).unwrap();
+        });
         assert_eq!(host.temp_opens, 1);
 
         let mut host = Host {
@@ -1601,7 +1607,7 @@ mod tests {
         };
         scoped(&mut host, ParseTail::default(), 0, |ctx| {
             assert_eq!(
-                begin_write_operation(ctx, false, DbId::TEMP)
+                ctx.begin_write_operation(DbId::TEMP, false)
                     .unwrap_err()
                     .code,
                 ResultCode::NOMEM

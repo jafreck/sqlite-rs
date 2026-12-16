@@ -40,6 +40,11 @@ unsafe fn get<'a>(mutex: *mut sqlite3_mutex) -> Option<&'a CMutex> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_mutex_alloc(kind: c_int) -> *mut sqlite3_mutex {
+    if kind <= mutex::SQLITE_MUTEX_RECURSIVE
+        && crate::library::sqlite3_initialize() != ResultCode::OK.0
+    {
+        return ptr::null_mut();
+    }
     allocate(kind, &PUBLIC_STATIC, || mutex::sqlite3_mutex_alloc(kind))
 }
 

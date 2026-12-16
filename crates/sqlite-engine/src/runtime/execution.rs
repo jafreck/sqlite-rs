@@ -558,10 +558,14 @@ impl Drop for NativeVm<'_, '_> {
 impl AlterRuntime for NativeVm<'_, '_> {
     fn with_authorizer_suspended_schema<T>(
         &mut self,
-        _lock_all: bool,
+        lock_all: bool,
         inspect: impl FnOnce(&mut dyn CompileHost) -> DbResult<T>,
     ) -> DbResult<T> {
-        // The native VM already holds admission for every attached B-tree.
+        let _all_trees = if lock_all {
+            Some(self.scope.admission.enter_all()?)
+        } else {
+            None
+        };
         self.runtime
             .with_schema_authorizer_disabled(|runtime| inspect(runtime))
     }
@@ -615,6 +619,7 @@ impl VmHost for NativeVm<'_, '_> {
             self.register_encoding(),
             self.runtime.db.value_length_limit.clone(),
         )
+        .with_live_float_digits(self.runtime.float_digits().clone())
         .with_memory(self.runtime.db.memory.memory())
     }
     fn register_encoding(&self) -> Encoding {
@@ -1695,8 +1700,8 @@ impl SorterHost for NativeVm<'_, '_> {
                 small_malloc: global.small_malloc,
                 core_mutex: global.core_mutex,
                 worker_threads: self.runtime.db.limits[11] as u32,
+                mmap_limit: self.runtime.db.sorter_mmap_limit.max(0) as u64,
                 spill_counter: Some(self.runtime.temp_spill.clone()),
-                ..Default::default()
             }
         };
         let mut collations = Vec::new();
@@ -1909,5 +1914,83 @@ impl SorterIndexSchemaHost for NativeVm<'_, '_> {
     }
     fn result_encoding(&self) -> Encoding {
         self.register_encoding()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::virtual_tables::{RuntimeVtabModule, RuntimeVtabTable};
+    use super::*;
+    use crate::vtab::{Constructor, VtabMethods, VtabRegistration};
+
+    struct RenameProbe(BtreeId);
+
+    const PROBE_ERROR: &str = "rename probe stopped schema inspection";
+
+    impl RuntimeVtabModule for RenameProbe {
+        fn construct(
+            &self,
+            runtime: &mut ConnectionRuntime,
+            _: VirtualTableId,
+            _: bool,
+            _: &[&[u8]],
+        ) -> DbResult<Arc<dyn RuntimeVtabTable>> {
+            assert!(runtime.db.locks.is_admitted(self.0)?);
+            Err(DbError::new(ResultCode::ERROR, PROBE_ERROR))
+        }
+    }
+
+    #[test]
+    fn rename_inspection_admits_an_unused_shared_tree_until_error() {
+        let flags = OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::URI;
+        let mut runtime = ConnectionRuntime::open_v2(Some(b":memory:"), flags.bits(), None)
+            .connection.unwrap();
+        runtime.exec(
+            Some(b"ATTACH 'file:rename-admission?mode=memory&cache=shared' AS aux;
+                   CREATE TABLE t(x);
+                   CREATE TEMP VIEW v AS SELECT x FROM t, rename_probe;"),
+            None,
+        ).unwrap();
+        let aux = DbId::new(2).unwrap();
+        let tree = runtime.tree(aux).unwrap();
+        assert!(mutation::is_sharable(tree));
+        let aux_id = tree.id();
+        runtime.register_virtual_table_module(
+            b"rename_probe",
+            Some(VtabRegistration {
+                callbacks: Arc::new(RenameProbe(aux_id)),
+                methods: VtabMethods {
+                    version: 1,
+                    constructor: Constructor::ConnectOnly,
+                    update: false,
+                    destroy: false,
+                    begin: false,
+                    sync: false,
+                    commit: false,
+                    rollback: false,
+                    savepoint: false,
+                    release: false,
+                    rollback_to: false,
+                },
+                destructor: None,
+            }),
+        ).unwrap();
+        // Call the rename scalar without ALTER's later OP_ParseSchema, which
+        // adds all shared attachments to the outer statement's lock mask.
+        runtime.db.db_flags.insert(DbFlags::INTERNAL_FUNC);
+        let stmt = runtime.prepare_v2(
+            Some(b"SELECT sqlite_rename_column(sql, type, name, 'main', 't', 0, 'y', 0, 1)
+                   FROM sqlite_temp_schema WHERE name='v'"),
+            -1,
+        )
+            .unwrap().statement.unwrap();
+        let program = runtime.statement(stmt).unwrap().code.vm.program();
+        assert!(!program.metadata().lock_mask.test(aux));
+        let error = runtime.step(stmt).unwrap_err();
+        assert_eq!(error.code, ResultCode::ERROR);
+        assert!(error.to_string().contains(PROBE_ERROR), "{error}");
+        assert!(!runtime.db.locks.is_admitted(aux_id).unwrap());
+        assert_eq!(runtime.finalize(stmt).unwrap_err().code, ResultCode::ERROR);
+        assert_eq!(runtime.close(), ResultCode::OK);
     }
 }

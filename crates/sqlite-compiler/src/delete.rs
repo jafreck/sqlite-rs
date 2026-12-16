@@ -850,11 +850,19 @@ fn scan_delete<S: DmlServices>(
             [Cursor(temporary), Operand::Label(done), ZERO],
         )?;
         loop_top = Some(context.with_vdbe(|vdbe| Ok(vdbe.code().next_pc()))?);
-        op(
-            context,
-            Opcode::RowData,
-            [Cursor(temporary), Reg(key), ZERO],
-        )?;
+        if instance.is_some() {
+            op(
+                context,
+                Opcode::Column,
+                [Cursor(temporary), ZERO, Reg(key)],
+            )?;
+        } else {
+            op(
+                context,
+                Opcode::RowData,
+                [Cursor(temporary), Reg(key), ZERO],
+            )?;
+        }
     } else {
         loop_top = Some(op(
             context,
@@ -2969,6 +2977,19 @@ pub(crate) mod tests {
                 run_program(runtime, seed, |_| panic!("unexpected row from setup"))?;
                 runtime.virtual_row = Some((instance, false));
                 run_program(runtime, update, |_| panic!("unexpected row from UPDATE"))?;
+                Ok(std::mem::take(&mut runtime.virtual_updates))
+            })
+        }
+
+        pub(crate) fn run_virtual_delete(
+            schema: &Schema,
+            instance: VirtualTableId,
+            program: Arc<Program>,
+        ) -> DbResult<Vec<Vec<Option<i64>>>> {
+            with_runtime(schema, &[], true, |runtime| {
+                runtime.virtual_row = Some((instance, false));
+                runtime.virtual_in = Some(VirtualInScan::default());
+                run_program(runtime, program, |_| panic!("unexpected row from DELETE"))?;
                 Ok(std::mem::take(&mut runtime.virtual_updates))
             })
         }

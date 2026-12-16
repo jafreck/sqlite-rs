@@ -27,6 +27,7 @@ cleanup() {
         "$scratch/native-vtab-parity" "$scratch/reference-vtab-parity" \
         "$scratch/native-deserialize-eponymous" "$scratch/reference-deserialize-eponymous" \
         "$scratch/native-vfs-sync" "$scratch/reference-vfs-sync" \
+        "$scratch/native-test-control" "$scratch/reference-test-control" \
         "$scratch/native-sync.db" "$scratch/native-sync.db-journal" \
         "$scratch/native-sync-aux.db" "$scratch/native-sync-aux.db-journal" \
         "$scratch/reference-sync.db" "$scratch/reference-sync.db-journal" \
@@ -64,6 +65,9 @@ trap cleanup EXIT
 "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
     "$tests_dir/vfs_sync_parity.c" "$target_dir/debug/libsqlite3_capi.a" "$@" -o "$scratch/native-vfs-sync"
 "$scratch/native-vfs-sync" "$scratch/native-sync.db" "$scratch/native-sync-aux.db"
+"${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
+    "$tests_dir/test_control_parity.c" "$target_dir/debug/libsqlite3_capi.a" "$@" -o "$scratch/native-test-control"
+"$scratch/native-test-control"
 if [ -n "$reference" ]; then
     "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root" \
         "$tests_dir/runtime_parity.c" "$reference" "$@" -lm -o "$scratch/reference-parity"
@@ -80,4 +84,7 @@ if [ -n "$reference" ]; then
     "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
         "$tests_dir/vfs_sync_parity.c" "$reference" "$@" -lm -o "$scratch/reference-vfs-sync"
     "$scratch/reference-vfs-sync" "$scratch/reference-sync.db" "$scratch/reference-sync-aux.db"
+    "${CC:-cc}" -std=c99 -Wall -Wextra -Werror -pthread -I"$header_root/generated" \
+        "$tests_dir/test_control_parity.c" "$reference" "$@" -lm -o "$scratch/reference-test-control"
+    "$scratch/reference-test-control"
 fi

@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use core::sqliteint::{
-    Affinity, ChangeOp, ColumnFlags, DbError, DbId, DbResult, Encoding, FuncDef, Index,
+    Affinity, ChangeOp, ColumnFlags, DbError, DbId, DbMask, DbResult, Encoding, FuncDef, Index,
     IndexedColumn, KeyCollation, KeyField, KeyInfo, NameFlags, PreUpdate, PreUpdateHook,
     PreUpdateValues, PrepareFlags, RecordPrefix, ResolvedCollation, ResultCode, SortFlags,
     StatementId, Table, UnpackedRecord, Value, OPFLAG_P2ISREG,
@@ -883,12 +883,12 @@ impl StatementExpiration {
     }
 
     pub fn expire_using_schema<'a>(
-        statements: impl IntoIterator<Item = (StatementId, &'a Program, &'a mut Self)>,
+        statements: impl IntoIterator<Item = (StatementId, DbMask, &'a mut Self)>,
         db: DbId,
         excluding: Option<StatementId>,
     ) {
-        for (id, program, state) in statements {
-            if Some(id) != excluding && program.metadata().databases.test(db) {
+        for (id, databases, state) in statements {
+            if Some(id) != excluding && databases.test(db) {
                 *state = Self::Immediate;
             }
         }
@@ -1787,7 +1787,9 @@ mod tests {
                 .iter_mut()
                 .enumerate()
                 .zip([&used, &used, &unused])
-                .map(|((index, state), program)| (StatementId(index as u32), program, state)),
+                .map(|((index, state), program)| {
+                    (StatementId(index as u32), program.metadata().databases, state)
+                }),
             DbId::TEMP,
             Some(StatementId(1)),
         );

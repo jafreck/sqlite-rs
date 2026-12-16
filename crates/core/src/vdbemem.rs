@@ -2332,6 +2332,11 @@ impl<Args: ArgumentSubtypes> FunctionContext for CallbackContext<'_, '_, '_, Arg
         self.publish_owned_result(value);
     }
 
+    fn result_int_real(&mut self) -> DbResult<()> {
+        self.out.retag_int_as_int_real();
+        Ok(())
+    }
+
     fn set_result_value(&mut self, value: FunctionValue<'_>) {
         let result = self.out.copy_from(value.0).and_then(|()| {
             if self.out.text {

@@ -120,6 +120,20 @@ unsafe fn context<'a>(ctx: *mut sqlite3_context) -> &'a mut Context<'a> {
     unsafe { &mut *ctx.cast() }
 }
 
+pub(super) unsafe fn test_result_int_real(ctx: *mut sqlite3_context) -> DbResult<i32> {
+    use engine::main::part_02::{sqlite3_test_control, TestControl};
+
+    if ctx.is_null() {
+        return Err(DbError::new(ResultCode::MISUSE, "RESULT_INTREAL requires a context"));
+    }
+    let ctx = unsafe { context(ctx) };
+    let rc = sqlite3_test_control(TestControl::ResultIntReal(ctx.native))?;
+    if let Ok(result) = &mut ctx.result {
+        result.retag_int_as_int_real();
+    }
+    Ok(rc)
+}
+
 pub(super) fn function_step(
     callback: unsafe extern "C" fn(*mut sqlite3_context, c_int, *mut *mut sqlite3_value),
     arg: CallbackArg,

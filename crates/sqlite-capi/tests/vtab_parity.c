@@ -24,6 +24,8 @@ typedef struct Probe {
   const char *message;
   int updated;
   int collation_checked;
+  int best_index_calls;
+  int saw_ne_constraint;
 } Probe;
 
 static int connect(sqlite3 *db, void *aux, int argc, const char *const *argv,
@@ -50,6 +52,56 @@ static int best_index(sqlite3_vtab *table, sqlite3_index_info *info){
 static int disconnect(sqlite3_vtab *table){
   (void)table;
   return SQLITE_OK;
+}
+
+static int not_in_best_index(sqlite3_vtab *table, sqlite3_index_info *info){
+  Probe *probe = (Probe *)table;
+  ++probe->best_index_calls;
+  for( int i=0; i<info->nConstraint; ++i ){
+    if( info->aConstraint[i].iColumn==0
+        && info->aConstraint[i].op==SQLITE_INDEX_CONSTRAINT_NE ){
+      probe->saw_ne_constraint = 1;
+    }
+  }
+  return SQLITE_OK;
+}
+
+static void check_singleton_not_in(sqlite3 *db){
+  static const sqlite3_module module = {
+    .iVersion = 1,
+    .xCreate = connect,
+    .xConnect = connect,
+    .xBestIndex = not_in_best_index,
+    .xDisconnect = disconnect,
+    .xDestroy = disconnect,
+  };
+  static const char *const queries[] = {
+    "SELECT value FROM not_in_vt WHERE value != 1",
+    "SELECT value FROM not_in_vt WHERE value NOT IN (1)",
+  };
+  const char *not_in = "SELECT 2 NOT IN (1)";
+  Probe probe = {0};
+  sqlite3_stmt *stmt = NULL;
+  int previous_limit = sqlite3_limit(db, SQLITE_LIMIT_EXPR_DEPTH, 3);
+  expect_text(db, "SELECT 2 IN (1)", "0");
+  assert(sqlite3_prepare_v2(db, not_in, -1, &stmt, NULL)==SQLITE_ERROR);
+  assert(strcmp(sqlite3_errmsg(db), "Expression tree is too large (maximum depth 3)")==0);
+  sqlite3_limit(db, SQLITE_LIMIT_EXPR_DEPTH, 4);
+  expect_text(db, not_in, "1");
+  sqlite3_limit(db, SQLITE_LIMIT_EXPR_DEPTH, previous_limit);
+
+  assert(sqlite3_create_module(db, "not_in_probe", &module, &probe)==SQLITE_OK);
+  exec(db, "CREATE VIRTUAL TABLE not_in_vt USING not_in_probe");
+  for( size_t i=0; i<sizeof(queries)/sizeof(queries[0]); ++i ){
+    probe.best_index_calls = 0;
+    probe.saw_ne_constraint = 0;
+    assert(sqlite3_prepare_v2(db, queries[i], -1, &stmt, NULL)==SQLITE_OK);
+    assert(probe.best_index_calls>0);
+    assert(probe.saw_ne_constraint==(i==0));
+    assert(sqlite3_finalize(stmt)==SQLITE_OK);
+  }
+  exec(db, "DROP TABLE not_in_vt");
+  assert(sqlite3_create_module(db, "not_in_probe", NULL, NULL)==SQLITE_OK);
 }
 
 static int update(sqlite3_vtab *table, int argc, sqlite3_value **argv, sqlite3_int64 *rowid){
@@ -141,6 +193,128 @@ static void check_best_index_collation(sqlite3 *db){
   assert(sqlite3_create_module(db, "coll_probe", NULL, NULL)==SQLITE_OK);
 }
 
+typedef struct KeyProbe {
+  sqlite3_vtab base;
+  sqlite3_int64 deleted[2];
+  int count;
+} KeyProbe;
+
+typedef struct KeyCursor {
+  sqlite3_vtab_cursor base;
+  int position;
+} KeyCursor;
+
+static int key_connect(sqlite3 *db, void *aux, int argc, const char *const *argv,
+                       sqlite3_vtab **table, char **error){
+  KeyProbe *probe = aux;
+  int rc;
+  (void)argc;
+  (void)argv;
+  (void)error;
+  rc = sqlite3_vtab_config(db, SQLITE_VTAB_USES_ALL_SCHEMAS);
+  if( rc==SQLITE_OK ){
+    rc = sqlite3_declare_vtab(db, "CREATE TABLE x(value INTEGER PRIMARY KEY) WITHOUT ROWID");
+  }
+  if( rc==SQLITE_OK ) *table = &probe->base;
+  return rc;
+}
+
+static int key_open(sqlite3_vtab *table, sqlite3_vtab_cursor **cursor){
+  KeyCursor *scan = sqlite3_malloc(sizeof(*scan));
+  if( !scan ) return SQLITE_NOMEM;
+  *scan = (KeyCursor){0};
+  scan->base.pVtab = table;
+  *cursor = &scan->base;
+  return SQLITE_OK;
+}
+
+static int key_close(sqlite3_vtab_cursor *cursor){
+  sqlite3_free(cursor);
+  return SQLITE_OK;
+}
+
+static int key_filter(sqlite3_vtab_cursor *cursor, int index, const char *detail,
+                      int argc, sqlite3_value **argv){
+  (void)index;
+  (void)detail;
+  (void)argv;
+  assert(argc==0);
+  ((KeyCursor *)cursor)->position = 0;
+  return SQLITE_OK;
+}
+
+static int key_next(sqlite3_vtab_cursor *cursor){
+  ++((KeyCursor *)cursor)->position;
+  return SQLITE_OK;
+}
+
+static int key_eof(sqlite3_vtab_cursor *cursor){
+  return ((KeyCursor *)cursor)->position==2;
+}
+
+static int key_column(sqlite3_vtab_cursor *cursor, sqlite3_context *context, int column){
+  const int keys[] = {9, 7};
+  assert(column==0 && !key_eof(cursor));
+  sqlite3_result_int(context, keys[((KeyCursor *)cursor)->position]);
+  return SQLITE_OK;
+}
+
+static int key_update(sqlite3_vtab *table, int argc, sqlite3_value **argv, sqlite3_int64 *rowid){
+  KeyProbe *probe = (KeyProbe *)table;
+  (void)rowid;
+  assert(argc==1 && sqlite3_value_type(argv[0])==SQLITE_INTEGER);
+  assert(probe->count<2);
+  probe->deleted[probe->count++] = sqlite3_value_int64(argv[0]);
+  return SQLITE_OK;
+}
+
+static int temp_is_open(sqlite3 *db){
+  sqlite3_stmt *stmt = NULL;
+  int open = 0;
+  int rc;
+  assert(sqlite3_prepare_v2(db, "PRAGMA database_list", -1, &stmt, NULL)==SQLITE_OK);
+  while( (rc = sqlite3_step(stmt))==SQLITE_ROW ){
+    if( strcmp((const char *)sqlite3_column_text(stmt, 1), "temp")==0 ) open = 1;
+  }
+  assert(rc==SQLITE_DONE);
+  assert(sqlite3_finalize(stmt)==SQLITE_OK);
+  return open;
+}
+
+static void check_without_rowid_delete_and_explain(sqlite3 *db){
+  static const sqlite3_module module = {
+    .iVersion = 1,
+    .xCreate = key_connect,
+    .xConnect = key_connect,
+    .xBestIndex = best_index,
+    .xDisconnect = disconnect,
+    .xDestroy = disconnect,
+    .xOpen = key_open,
+    .xClose = key_close,
+    .xFilter = key_filter,
+    .xNext = key_next,
+    .xEof = key_eof,
+    .xColumn = key_column,
+    .xUpdate = key_update,
+  };
+  KeyProbe probe = {0};
+  sqlite3_stmt *stmt = NULL;
+  assert(sqlite3_create_module(db, "key_probe", &module, &probe)==SQLITE_OK);
+  exec(db, "CREATE VIRTUAL TABLE key_vt USING key_probe");
+  assert(!temp_is_open(db));
+  exec(db, "EXPLAIN SELECT value FROM key_vt");
+  assert(!temp_is_open(db));
+  exec(db, "EXPLAIN QUERY PLAN SELECT value FROM key_vt");
+  assert(!temp_is_open(db));
+  assert(sqlite3_prepare_v2(db, "SELECT value FROM key_vt", -1, &stmt, NULL)==SQLITE_OK);
+  assert(temp_is_open(db));
+  assert(sqlite3_finalize(stmt)==SQLITE_OK);
+  exec(db, "DELETE FROM key_vt");
+  assert(probe.count==2 && probe.deleted[0]==7 && probe.deleted[1]==9);
+  exec(db, "DROP TABLE key_vt");
+  assert(sqlite3_create_module(db, "key_probe", NULL, NULL)==SQLITE_OK);
+}
+
 static void check_fts5(sqlite3 *db){
   const char *duplicate = "INSERT INTO docs(rowid, body) VALUES (1, 'duplicate')";
   exec(db, "CREATE VIRTUAL TABLE docs USING fts5(body);"
@@ -229,10 +403,12 @@ int main(void){
   assert(sqlite3_open(":memory:", &db)==SQLITE_OK);
   assert(sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 0, &defensive)==SQLITE_OK);
   assert(defensive==0);
+  check_without_rowid_delete_and_explain(db);
   check_fts5(db);
   check_update_diagnostic(db);
   check_best_index_collation(db);
   check_rtree_node_reads(db);
+  check_singleton_not_in(db);
   assert(sqlite3_close(db)==SQLITE_OK);
   return 0;
 }

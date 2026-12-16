@@ -21,8 +21,9 @@ use core::printf::{sqlite3_log, PrintfArg};
 use core::random::{prng_restore_state, prng_save_state, sqlite3_randomness};
 use core::sqliteint::{
     BtreeId, BusyHandler, CollSeq, ColumnFlags, ConflictAction, ConnectionFlags, ConnectionView, Db,
-    DbError, DbFlags, DbId, DbResult, Encoding, FaultHook, FuncDestructor, ImposterMode, IntegerParse,
-    LocaltimeHook, ResultCode, SchemaInitInfo, SchemaLoadState, StatementId, Table, TableFlags,
+    DbError, DbFlags, DbId, DbMask, DbResult, Encoding, FaultHook, FuncDestructor, FunctionContext,
+    ImposterMode, IntegerParse, LocaltimeHook, ResultCode, SchemaInitInfo, SchemaLoadState,
+    StatementId, Table, TableFlags,
     SQLITE_UTF16NATIVE,
 };
 use core::util::{
@@ -37,7 +38,6 @@ use storage::btree::{mutation, transaction, Btree};
 use storage::pager::{JournalFileIdentity, PagerFileIdentity, PagerFilenames};
 use vfs::os::{os_sleep, vfs_find, FileControl, Vfs};
 use vm::vdbeaux::part_02::StatementExpiration;
-use vm::Program;
 
 fn c_bytes(text: &[u8]) -> &[u8] {
     &text[..text.iter().position(|&b| b == 0).unwrap_or(text.len())]
@@ -822,7 +822,7 @@ pub trait ImposterHost {
     fn reset_all_schemas(&mut self) -> DbResult<()>;
 }
 
-pub type ExpirableStatement<'a> = (StatementId, &'a Program, &'a mut StatementExpiration);
+pub type ExpirableStatement<'a> = (StatementId, DbMask, &'a mut StatementExpiration);
 
 /// Typed arguments to `sqlite3_test_control`. The C adapter owns the numeric
 /// opcode dispatch and does not read variadic arguments for disabled controls.
@@ -854,11 +854,10 @@ pub enum TestControl<'a, 'operand> {
     Imposter {
         host: &'a mut dyn ImposterHost,
         schema: Option<&'a [u8]>,
-        mode: ImposterMode,
-        root: u32,
+        settings: &'a mut dyn FnMut() -> DbResult<(ImposterMode, u32)>,
     },
     ParserCoverage,
-    ResultIntReal(&'a mut Mem<'operand>),
+    ResultIntReal(&'a mut dyn FunctionContext),
     SeekCount(&'a mut u64),
     TraceFlags(i32, &'a mut u32),
     LogEst(f64, &'a mut i32, &'a mut u64, &'a mut i32),
@@ -889,7 +888,11 @@ pub fn sqlite3_test_control(control: TestControl<'_, '_>) -> DbResult<i32> {
                 .filter(|&cookie| cookie != 0)
                 .unwrap_or(seed) as u32;
             // SQLite's void reset leaves the seed installed even if initialization fails.
-            let _ = sqlite3_randomness(None, None);
+            if let Err(error) = super::part_01::sqlite3_initialize()
+                .and_then(|()| sqlite3_randomness(None, None))
+            {
+                super::part_01::report(&error);
+            }
         }
         TestControl::ForeignKeyNoAction(flags, true) => flags.insert(ConnectionFlags::FK_NO_ACTION),
         TestControl::ForeignKeyNoAction(flags, false) => {
@@ -968,14 +971,14 @@ pub fn sqlite3_test_control(control: TestControl<'_, '_>) -> DbResult<i32> {
         TestControl::Imposter {
             host,
             schema,
-            mode,
-            root,
+            settings,
         } => {
             if let Some(db) = schema
                 .and_then(|schema| find_db_name(host.databases(), schema))
                 .and_then(|index| u8::try_from(index).ok())
                 .and_then(DbId::new)
             {
+                let (mode, root) = settings()?;
                 let init = host.schema_init();
                 init.db = Some(db);
                 init.imposter_table = mode;
@@ -991,7 +994,7 @@ pub fn sqlite3_test_control(control: TestControl<'_, '_>) -> DbResult<i32> {
             }
         }
         TestControl::ResultIntReal(result) => {
-            result.retag_int_as_int_real();
+            result.result_int_real()?;
         }
         TestControl::SeekCount(output) => *output = 0, // Available only with SQLITE_DEBUG.
         TestControl::TraceFlags(op, value) => match op {
@@ -1743,8 +1746,7 @@ mod tests {
                 sqlite3_test_control(TestControl::Imposter {
                     host: &mut host,
                     schema: Some(b"MAIN"),
-                    mode,
-                    root,
+                    settings: &mut || Ok((mode, root)),
                 })
                 .unwrap(),
                 0
@@ -1821,8 +1823,8 @@ mod tests {
             |index, main_state: &mut StatementExpiration, temp_state: &mut StatementExpiration| {
                 sqlite3_test_control(TestControl::ExpireStatements {
                     statements: &mut [
-                        (StatementId(1), &main, main_state),
-                        (StatementId(2), &temp, temp_state),
+                        (StatementId(1), main.metadata().databases, main_state),
+                        (StatementId(2), temp.metadata().databases, temp_state),
                     ]
                     .into_iter(),
                     database_count: 2,

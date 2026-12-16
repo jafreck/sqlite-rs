@@ -51,7 +51,7 @@ use core::sqlitelimit::{
 };
 use core::utf::utf16_to_utf8;
 use core::util::{self, ConnectionError};
-use core::vdbemem::{ByteLength, ByteSource, Mem, ValueLengthLimit, ValueSettings};
+use core::vdbemem::{ByteLength, ByteSource, Mem, ValueFloatDigits, ValueLengthLimit, ValueSettings};
 use fts3_fts4::fts3::part_02::{fts3_init, Fts3ModuleRegistry};
 use fts3_fts4::fts3_tokenizer::TokenizerSqlHost;
 use fts5::table::callbacks::{sqlite3_fts5_init, Fts5InitHost, Fts5Registry};
@@ -746,11 +746,13 @@ pub struct Connection {
     pub schema_load: SchemaInitInfo,
     pub limits: [i32; SQLITE_N_LIMIT],
     pub(crate) value_length_limit: ValueLengthLimit,
+    pub(crate) value_float_digits: ValueFloatDigits,
     analysis_limit: u32,
     next_page_size: i32,
     next_auto_vacuum: Option<u8>,
     default_locking_mode: LockingMode,
     mmap_limit: i64,
+    pub sorter_mmap_limit: i32,
     pub disabled_optimizations: u64,
     pub open_flags: u32,
     pub auto_commit: bool,
@@ -853,11 +855,13 @@ impl Connection {
             schema_load: SchemaInitInfo::default(),
             limits,
             value_length_limit: ValueLengthLimit::new(limits[0] as usize),
+            value_float_digits: ValueFloatDigits::new(ValueSettings::default().float_digits),
             analysis_limit: 0,
             next_page_size: 0,
             next_auto_vacuum: None,
             default_locking_mode: LockingMode::Normal,
             mmap_limit,
+            sorter_mmap_limit: i32::MAX,
             disabled_optimizations: 0,
             open_flags,
             auto_commit: true,
@@ -938,7 +942,7 @@ impl Connection {
                 .vfs
                 .clone()
                 .ok_or_else(|| misuse("connection has no VFS"))?;
-            self.trees[index] = Some(transaction::open_with_options(
+            let tree = self.trees[index].insert(transaction::open_with_options(
                 &mut self.locks,
                 vfs,
                 None,
@@ -953,6 +957,14 @@ impl Connection {
             )?);
             let temp = &mut self.databases[index];
             temp.btree = Some(BtreeId(temp.schema.0));
+            let guard = tree.enter(&self.locks)?;
+            transaction::set_page_size(
+                tree,
+                &guard,
+                self.next_page_size.max(0) as u32,
+                Some(0),
+                false,
+            )?;
         }
         Ok(())
     }
@@ -2802,6 +2814,36 @@ mod tests {
         assert_eq!(db.step(setting).unwrap(), StepOutcome::Done);
         db.finalize(paused).unwrap();
         db.finalize(setting).unwrap();
+    }
+
+    #[test]
+    fn temp_database_uses_pending_page_size_on_first_use() {
+        if !isolated("temp_database_uses_pending_page_size_on_first_use") {
+            return;
+        }
+        let mut db = ConnectionRuntime::open(Some(b":memory:")).connection.unwrap();
+        let page_size = |db: &mut ConnectionRuntime| {
+            let mut rows = Vec::new();
+            db.exec(
+                Some(b"PRAGMA temp.page_size"),
+                Some(&mut |_, _, row| {
+                    rows.push(row.unwrap()[0].clone().unwrap());
+                    false
+                }),
+            )
+            .unwrap();
+            rows
+        };
+        db.exec(
+            Some(b"PRAGMA temp_store=MEMORY; PRAGMA page_size=8192; CREATE TEMP TABLE t(x)"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(page_size(&mut db), [b"8192"]);
+
+        db.exec(Some(b"PRAGMA page_size=2048; CREATE TEMP TABLE u(x)"), None)
+            .unwrap();
+        assert_eq!(page_size(&mut db), [b"8192"]);
     }
 
     #[test]

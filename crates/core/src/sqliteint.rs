@@ -1249,6 +1249,10 @@ pub trait FunctionContext {
 
     /// Transfer ownership of the value to the output cell.
     fn set_result(&mut self, value: Value);
+    /// Retag the live output cell's integer result without overwriting its metadata.
+    fn result_int_real(&mut self) -> DbResult<()> {
+        Err(function_host_unavailable())
+    }
     /// Forward a callback value with its subtype. A Mem-backed result aliases
     /// a pointer payload without extending the source's ownership.
     /// The default supports SQL values only and reports MISUSE for pointers.

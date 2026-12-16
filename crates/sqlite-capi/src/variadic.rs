@@ -9,15 +9,19 @@ use crate::library::{
 use crate::sqlite3::*;
 use core::malloc::{LookasideBacking, LookasideBuffer};
 use core::printf::{self, FormattedString, NativePrintfArguments, PrintfArg};
-use core::sqliteint::{DbError, DbResult, PageCacheBacking, ResultCode};
+use core::sqliteint::{
+    DbError, DbResult, FaultHook, ImposterMode, LocalTime, LocaltimeHook, PageCacheBacking, ResultCode,
+};
 use engine::main::{
     part_01 as main,
     part_02::{self, TestControl},
 };
 use std::arch::naked_asm;
 use std::cell::Cell;
-use std::ffi::{c_char, c_int, c_void};
-use std::{ptr, slice, sync::{Arc, Mutex}};
+use std::ffi::{c_char, c_int, c_long, c_void};
+use std::ptr::{self, NonNull};
+use std::slice;
+use std::sync::{Arc, Mutex};
 
 #[path = "page_cache.rs"]
 mod page_cache;
@@ -810,12 +814,86 @@ unsafe extern "C" fn db_config(db: *mut sqlite3, op: c_int, list: *mut RawVaList
 
 unsafe extern "C" fn test_control(op: c_int, list: *mut RawVaList) -> c_int {
     let mut args = unsafe { Arguments::new(list) };
+    match unsafe { run_test_control(op, &mut args) } {
+        Ok(result) => result,
+        Err(error) => {
+            log(error.code, error.message_bytes());
+            error.code.0
+        }
+    }
+}
+
+fn test_pointer<T>(pointer: *mut T) -> DbResult<NonNull<T>> {
+    NonNull::new(pointer)
+        .ok_or_else(|| DbError::new(ResultCode::MISUSE, "null sqlite3_test_control argument"))
+}
+
+unsafe fn run_test_control(op: c_int, args: &mut Arguments) -> DbResult<i32> {
+    type FaultCallback = unsafe extern "C" fn(c_int) -> c_int;
+    type BenignCallback = unsafe extern "C" fn();
+    let run = part_02::sqlite3_test_control;
     let control = match op {
         SQLITE_TESTCTRL_PRNG_SAVE => TestControl::PrngSave,
         SQLITE_TESTCTRL_PRNG_RESTORE => TestControl::PrngRestore,
+        SQLITE_TESTCTRL_PRNG_SEED => {
+            let seed = unsafe { args.next(false) };
+            let db = unsafe { Handle::get(args.next(false)) };
+            let main_schema_cookie = db.map(|db| db.lock().runtime.main_schema_cookie());
+            crate::library::initialize_platform()?;
+            TestControl::PrngSeed {
+                seed,
+                main_schema_cookie,
+            }
+        }
+        SQLITE_TESTCTRL_BITVEC_TEST => {
+            let size = unsafe { args.next(false) };
+            let program = test_pointer(unsafe { args.next::<*mut c_int>(false) })?.as_ptr();
+            // The C program has no length argument; a zero opcode terminates it.
+            let mut end = 0;
+            loop {
+                end += match unsafe { program.add(end).read() } {
+                    0 => break,
+                    1 | 2 | 5 => 4,
+                    6.. => 1,
+                    _ => 2,
+                };
+            }
+            return run(TestControl::BitvecTest(size, unsafe {
+                slice::from_raw_parts_mut(program, end + 1)
+            }));
+        }
+        SQLITE_TESTCTRL_FAULT_INSTALL => {
+            let callback: Option<FaultCallback> = unsafe { args.next(false) };
+            let hook = callback.map(|call| -> FaultHook {
+                Arc::new(move |id| ResultCode(unsafe { call(id) }))
+            });
+            TestControl::FaultInstall(hook)
+        }
+        SQLITE_TESTCTRL_BENIGN_MALLOC_HOOKS => {
+            let hook = |callback: Option<BenignCallback>| {
+                callback.map(|call| -> core::fault::BenignMallocHook {
+                    Arc::new(move || unsafe { call() })
+                })
+            };
+            TestControl::BenignMallocHooks(
+                hook(unsafe { args.next(false) }),
+                hook(unsafe { args.next(false) }),
+            )
+        }
         SQLITE_TESTCTRL_PENDING_BYTE => TestControl::PendingByte(unsafe { args.next(false) }),
+        SQLITE_TESTCTRL_ASSERT => TestControl::Assert,
+        SQLITE_TESTCTRL_ALWAYS => TestControl::Always(unsafe { args.next(false) }),
         SQLITE_TESTCTRL_BYTEORDER => TestControl::ByteOrder,
         SQLITE_TESTCTRL_ISINIT => TestControl::IsInitialized,
+        SQLITE_TESTCTRL_LOCALTIME_FAULT => {
+            let mode = unsafe { args.next(false) };
+            let hook = if mode == 2 {
+                localtime_hook(unsafe { args.next(false) })
+            } else {
+                None
+            };
+            TestControl::LocaltimeFault(mode, hook)
+        }
         SQLITE_TESTCTRL_NEVER_CORRUPT => {
             TestControl::NeverCorrupt(unsafe { args.next::<c_int>(false) } != 0)
         }
@@ -825,16 +903,184 @@ unsafe extern "C" fn test_control(op: c_int, list: *mut RawVaList) -> c_int {
         SQLITE_TESTCTRL_ONCE_RESET_THRESHOLD => {
             TestControl::OnceResetThreshold(unsafe { args.next(false) })
         }
-        _ if (SQLITE_TESTCTRL_FIRST..=SQLITE_TESTCTRL_LAST).contains(&op) => {
-            log(
-                ResultCode::ERROR,
-                b"unsupported sqlite3_test_control option",
-            );
-            return SQLITE_ERROR;
+        // These controls do not consume arguments in the default upstream profile.
+        SQLITE_TESTCTRL_VDBE_COVERAGE => TestControl::VdbeCoverage,
+        SQLITE_TESTCTRL_PARSER_COVERAGE => TestControl::ParserCoverage,
+        SQLITE_TESTCTRL_TUNE => TestControl::Tune,
+        SQLITE_TESTCTRL_JSON_SELFCHECK => TestControl::JsonSelfcheck,
+        SQLITE_TESTCTRL_FK_NO_ACTION
+        | SQLITE_TESTCTRL_OPTIMIZATIONS
+        | SQLITE_TESTCTRL_GETOPT
+        | SQLITE_TESTCTRL_INTERNAL_FUNCTIONS
+        | SQLITE_TESTCTRL_SORTER_MMAP
+        | SQLITE_TESTCTRL_IMPOSTER
+        | SQLITE_TESTCTRL_EXPIRE_STMTS => return unsafe { connection_test_control(op, args) },
+        SQLITE_TESTCTRL_RESULT_INTREAL => {
+            return unsafe { crate::functions::test_result_int_real(args.next(false)) };
+        }
+        SQLITE_TESTCTRL_SEEK_COUNT => {
+            let _: *mut sqlite3 = unsafe { args.next(false) };
+            let output = test_pointer(unsafe { args.next::<*mut u64>(false) })?;
+            let mut count = 0;
+            let rc = run(TestControl::SeekCount(&mut count))?;
+            unsafe { output.as_ptr().write(count) };
+            return Ok(rc);
+        }
+        SQLITE_TESTCTRL_TRACEFLAGS => {
+            let mode = unsafe { args.next(false) };
+            let ptr: *mut u32 = unsafe { args.next(false) };
+            if !(0..=3).contains(&mode) {
+                return run(TestControl::TraceFlags(mode, &mut 0));
+            }
+            let ptr = test_pointer(ptr)?.as_ptr();
+            let writing = mode & 1 != 0;
+            let mut value = if writing { unsafe { ptr.read() } } else { 0 };
+            let rc = run(TestControl::TraceFlags(mode, &mut value))?;
+            if !writing {
+                unsafe { ptr.write(value) };
+            }
+            return Ok(rc);
+        }
+        SQLITE_TESTCTRL_LOGEST => {
+            let value = unsafe { args.next(true) };
+            let estimate = test_pointer(unsafe { args.next::<*mut c_int>(false) })?;
+            let integer = test_pointer(unsafe { args.next::<*mut u64>(false) })?;
+            let round_trip = test_pointer(unsafe { args.next::<*mut c_int>(false) })?;
+            let (mut log, mut int, mut back) = (0, 0, 0);
+            let rc = run(TestControl::LogEst(value, &mut log, &mut int, &mut back))?;
+            unsafe {
+                estimate.as_ptr().write(log);
+                integer.as_ptr().write(int);
+                round_trip.as_ptr().write(back);
+            }
+            return Ok(rc);
+        }
+        SQLITE_TESTCTRL_ATOF => {
+            let text = unsafe { c_bytes(args.next(false)) }
+                .ok_or_else(|| DbError::new(ResultCode::MISUSE, "ATOF requires input text"))?;
+            let output = test_pointer(unsafe { args.next::<*mut f64>(false) })?;
+            let mut value = 0.0;
+            let rc = run(TestControl::Atof(text, &mut value))?;
+            unsafe { output.as_ptr().write(value) };
+            return Ok(rc);
+        }
+        SQLITE_TESTCTRL_FP_DIGITS => {
+            let db = unsafe { Handle::get(args.next(false)) };
+            let new = unsafe { args.next(false) };
+            let output: *mut c_int = unsafe { args.next(false) };
+            let state = db.map(Handle::lock);
+            let mut digits = 0;
+            let rc = run(TestControl::FloatDigits(
+                state.as_ref().map(|state| state.runtime.float_digits()),
+                new,
+                (!output.is_null()).then_some(&mut digits),
+            ))?;
+            if !output.is_null() {
+                unsafe { output.write(digits) };
+            }
+            return Ok(rc);
         }
         _ => TestControl::Unknown,
     };
-    part_02::sqlite3_test_control(control).unwrap_or_else(|error| error.code.0)
+    run(control)
+}
+
+unsafe fn connection_test_control(op: c_int, args: &mut Arguments) -> DbResult<i32> {
+    let db = unsafe { Handle::get(args.next(false)) }.ok_or_else(|| {
+        DbError::new(ResultCode::MISUSE, "sqlite3_test_control requires a connection")
+    })?;
+    let mut state = db.lock();
+    let runtime = &mut *state.runtime;
+    let run = part_02::sqlite3_test_control;
+    let control = match op {
+        SQLITE_TESTCTRL_FK_NO_ACTION => TestControl::ForeignKeyNoAction(
+            &mut runtime.connection_mut().flags,
+            unsafe { args.next::<c_int>(false) } != 0,
+        ),
+        SQLITE_TESTCTRL_OPTIMIZATIONS => TestControl::Optimizations(
+            &mut runtime.connection_mut().disabled_optimizations,
+            unsafe { args.next(false) },
+        ),
+        SQLITE_TESTCTRL_GETOPT => {
+            let output = test_pointer(unsafe { args.next::<*mut u64>(false) })?;
+            let mut flags = 0;
+            let rc = run(TestControl::GetOptimizations(
+                runtime.connection().disabled_optimizations,
+                &mut flags,
+            ))?;
+            unsafe { output.as_ptr().write(flags) };
+            return Ok(rc);
+        }
+        SQLITE_TESTCTRL_INTERNAL_FUNCTIONS => {
+            TestControl::InternalFunctions(&mut runtime.connection_mut().db_flags)
+        }
+        SQLITE_TESTCTRL_SORTER_MMAP => TestControl::SorterMmap(
+            &mut runtime.connection_mut().sorter_mmap_limit,
+            unsafe { args.next(false) },
+        ),
+        SQLITE_TESTCTRL_IMPOSTER => {
+            let schema = unsafe { c_bytes(args.next(false)) };
+            return run(TestControl::Imposter {
+                host: runtime,
+                schema,
+                settings: &mut || {
+                    let mode = match unsafe { args.next::<c_int>(false) } {
+                        0 => ImposterMode::Off,
+                        1 => ImposterMode::Writable,
+                        2 => ImposterMode::ReadOnly,
+                        _ => return Err(DbError::new(ResultCode::MISUSE, "invalid imposter mode")),
+                    };
+                    Ok((mode, unsafe { args.next::<c_int>(false) } as u32))
+                },
+            });
+        }
+        SQLITE_TESTCTRL_EXPIRE_STMTS => {
+            return runtime.test_expire_statements(unsafe { args.next(false) });
+        }
+        _ => unreachable!("not a connection test-control opcode"),
+    };
+    run(control)
+}
+
+type LocaltimeCallback = unsafe extern "C" fn(*const c_void, *mut c_void) -> c_int;
+
+fn localtime_hook(callback: Option<LocaltimeCallback>) -> Option<LocaltimeHook> {
+    // POSIX struct tm on the supported 64-bit Unix ABIs.
+    #[repr(C)]
+    struct Tm {
+        second: c_int,
+        minute: c_int,
+        hour: c_int,
+        day: c_int,
+        month: c_int,
+        year: c_int,
+        weekday: c_int,
+        yearday: c_int,
+        is_dst: c_int,
+        gmt_offset: c_long,
+        zone: *const c_char,
+    }
+
+    callback.map(|call| -> LocaltimeHook {
+        Arc::new(move |seconds| {
+            let time: c_long = seconds;
+            // Some callbacks only supply the six fields SQLite uses.
+            let mut tm: Tm = unsafe { std::mem::zeroed() };
+            let invalid = || DbError::new(ResultCode::ERROR, "local time unavailable");
+            if unsafe { call(ptr::from_ref(&time).cast(), ptr::from_mut(&mut tm).cast()) } != 0 {
+                return Err(invalid());
+            }
+            let to_byte = |value| u8::try_from(value).map_err(|_| invalid());
+            Ok(LocalTime {
+                year: tm.year.checked_add(1900).ok_or_else(invalid)?,
+                month: to_byte(tm.month.checked_add(1).ok_or_else(invalid)?)?,
+                day: to_byte(tm.day)?,
+                hour: to_byte(tm.hour)?,
+                minute: to_byte(tm.minute)?,
+                second: to_byte(tm.second)?,
+            })
+        })
+    })
 }
 
 #[cfg(test)]

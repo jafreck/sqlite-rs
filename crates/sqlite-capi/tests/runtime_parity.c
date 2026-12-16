@@ -31,6 +31,16 @@ static void check_integer_rows(sqlite3 *db, const char *sql, const int *values, 
     assert(sqlite3_finalize(stmt) == SQLITE_OK);
 }
 
+static void check_temp_page_size(void) {
+    sqlite3 *db = NULL;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    exec_ok(db, "PRAGMA temp_store=FILE; CREATE TABLE main.t(x); PRAGMA page_size=8192");
+    check_integer_rows(db, "PRAGMA temp.page_size", (int[]){8192}, 1);
+    exec_ok(db, "CREATE TEMP TABLE t(x); INSERT INTO temp.t VALUES(42); PRAGMA page_size=2048");
+    check_integer_rows(db, "PRAGMA temp.page_size", (int[]){8192}, 1);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
 static void check_select_rewrites(sqlite3 *db) {
     exec_ok(db, "CREATE TABLE unsorted(x,y); INSERT INTO unsorted VALUES(2,20),(1,10);"
                 "CREATE TABLE fire(x);"
@@ -311,6 +321,36 @@ static void check_drop_catalog_objects(sqlite3 *db) {
     exec_ok(db, "COMMIT; CREATE INDEX idx ON target(x)");
 }
 
+static void check_fk_cascade_after_parent_recreation(void) {
+    sqlite3 *db = NULL;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    exec_ok(db, "PRAGMA foreign_keys=ON;"
+                "CREATE TABLE p(old_id INTEGER PRIMARY KEY);"
+                "CREATE TABLE c(pid REFERENCES p ON DELETE CASCADE);"
+                "INSERT INTO p VALUES(1),(2); INSERT INTO c VALUES(1),(2);"
+                "DELETE FROM p WHERE old_id=1;"
+                "DROP TABLE p; CREATE TABLE p(new_id INTEGER PRIMARY KEY);"
+                "INSERT INTO p VALUES(3),(4); INSERT INTO c VALUES(3),(4);"
+                "DELETE FROM p WHERE new_id=3;");
+    const int expected[] = {4};
+    check_integer_rows(db, "SELECT pid FROM c ORDER BY pid", expected, 1);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
+static void check_rename_with_shared_attachment(void) {
+    sqlite3 *db = NULL;
+    const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI;
+    assert(sqlite3_open_v2(":memory:", &db, flags, NULL) == SQLITE_OK);
+    exec_ok(db, "ATTACH 'file:rename-parity?mode=memory&cache=shared' AS aux;"
+                "CREATE TABLE t(x); INSERT INTO t VALUES(7);"
+                "CREATE TABLE aux.side(y); INSERT INTO aux.side VALUES(11);"
+                "CREATE TEMP VIEW rename_view AS SELECT t.x + side.y FROM main.t, aux.side;"
+                "ALTER TABLE t RENAME COLUMN x TO new_x;");
+    const int expected[] = {18};
+    check_integer_rows(db, "SELECT * FROM rename_view", expected, 1);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
 static void check_once_reset_threshold(sqlite3 *db) {
     sqlite3_stmt *stmt = prepare(db, "SELECT (SELECT 1),2,3,4,5,6,7,8,9,10");
     assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 1);
@@ -333,6 +373,9 @@ int main(int argc, char **argv) {
     int schema_logs = 0;
     assert(sqlite3_config(SQLITE_CONFIG_LOG, count_schema_logs, &schema_logs) == SQLITE_OK);
     check_exec_misuse();
+    check_temp_page_size();
+    check_fk_cascade_after_parent_recreation();
+    check_rename_with_shared_attachment();
     assert(sqlite3_open(argv[1], &db) == SQLITE_OK);
     exec_ok(db, "CREATE TABLE t(x); INSERT INTO t VALUES(1), (2)");
 

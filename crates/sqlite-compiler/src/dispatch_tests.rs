@@ -126,6 +126,7 @@ struct Host {
     reentrant_prepares: usize,
     instance: Option<VirtualTableId>,
     vtab_calls: Vec<VtabCall>,
+    vtab_constraint_ops: Vec<u8>,
     vtab_risk: Option<DbResult<VtabRisk>>,
     vtab_writable: bool,
     vtab_rename: Option<DbResult<bool>>,
@@ -1013,6 +1014,23 @@ fn catalog_virtual_table() -> Host {
     host.schema.tables.insert(b"v".as_slice().into(), Some(TABLE)).unwrap();
     host.vtab_risk = Some(Ok(VtabRisk::Low));
     host
+}
+
+pub(crate) fn virtual_constraint_ops(sql: &[u8]) -> Vec<u8> {
+    let mut host = catalog_virtual_table();
+    host.ddl_collations = Some(Box::new(crate::delete::tests::Host::new()));
+    host.scoped_index = Some(|host, attempt| {
+        let constraints = attempt.request().constraints;
+        host.vtab_constraint_ops
+            .extend(constraints.iter().map(|constraint| constraint.op));
+        let mut plan = host.best_index(INSTANCE, empty_vtab_request())?;
+        plan.usage
+            .resize(constraints.len(), VtabConstraintUse::default());
+        Ok(plan)
+    });
+    program(prepare_first(sql, &mut host, options()));
+    assert_eq!(host.planned_instance, Some(INSTANCE));
+    host.vtab_constraint_ops
 }
 
 fn with_attached_schemas(mut host: Host) -> Host {
@@ -5864,6 +5882,47 @@ fn virtual_insert_uses_the_connected_instance_without_planning() {
     assert!(matches!(failed.result, Err(actual) if actual.error == error));
     assert_eq!(host.vtab_calls, [VtabCall::Connect(TABLE)]);
     assert!(host.planned_instance.is_none());
+}
+
+#[test]
+fn two_pass_virtual_delete_passes_unpacked_primary_keys_to_xupdate() {
+    let mut host = catalog_virtual_table();
+    host.instance = Some(INSTANCE);
+    host.vtab_writable = true;
+    host.databases[0].btree = Some(BtreeId(1));
+    host.ddl_collations = Some(Box::new(crate::delete::tests::Host::new()));
+    host.scoped_index = Some(|host, attempt| virtual_in_plan(host, attempt, true));
+
+    let (declared, primary) = parse_vtab_declaration(
+        b"CREATE TABLE v(value INTEGER PRIMARY KEY) WITHOUT ROWID",
+        &mut host,
+        options(),
+    )
+    .unwrap();
+    let table = host.table_mut(TABLE);
+    table.flags.insert(declared.flags);
+    table.columns = declared.columns;
+    table.non_virtual_columns = declared.non_virtual_columns;
+    table.indexes.push(INDEX);
+    let mut primary = primary.unwrap();
+    primary.table = TABLE;
+    primary.schema = SCHEMA;
+    host.index = Some(primary);
+
+    let code = program(prepare_first(
+        b"DELETE FROM v WHERE value IN (9, 7);",
+        &mut host,
+        options(),
+    ));
+    assert!(code
+        .program
+        .instructions()
+        .iter()
+        .any(|op| op.opcode == Opcode::IdxInsert));
+    let updates =
+        crate::delete::tests::execution::run_virtual_delete(&host.schema, INSTANCE, code.program)
+            .unwrap();
+    assert_eq!(updates, [vec![Some(7)], vec![Some(9)]]);
 }
 
 #[test]

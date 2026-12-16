@@ -6,10 +6,12 @@ version = 4
 name = "capi"
 version = "0.1.0"
 dependencies = [
+ "compiler",
  "core",
  "engine",
  "fts3-fts4",
  "fts5",
+ "functions",
  "rtree",
  "session",
  "storage",

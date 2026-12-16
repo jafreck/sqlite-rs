@@ -4,6 +4,7 @@ use syntax::tokenize::ParseOptions;
 use super::*;
 use crate::delete::tests::Host;
 use crate::dispatch::{prepare_first, run_reductions, CompileOptions};
+use crate::dispatch_tests::virtual_constraint_ops;
 use crate::spine::CompileState;
 
 #[derive(Default)]
@@ -152,6 +153,44 @@ fn empty_in_keeps_functions_but_unmaps_discarded_names() {
             .bytes,
         b"kept"
     );
+}
+
+#[test]
+fn singleton_not_in_wraps_equality_with_a_unary_plus_rhs() {
+    let negation = parse_result_expr(b"SELECT x NOT IN (1);");
+    assert_eq!(negation.op, ExprOp::Token(TK_NOT));
+    let equality = negation.left.unwrap();
+    assert_eq!(equality.op, ExprOp::Token(TK_EQ));
+    assert!(matches!(
+        equality.left.unwrap().literal,
+        ExprLiteral::Token(name) if name.as_ref() == b"x"
+    ));
+    let plus = equality.right.unwrap();
+    assert_eq!(plus.op, ExprOp::Token(TK_UPLUS));
+    assert!(matches!(plus.left.unwrap().literal, ExprLiteral::Integer(1)));
+}
+
+#[test]
+fn singleton_not_in_counts_the_negation_towards_the_depth_limit() {
+    let sql = b"SELECT 2 NOT IN (1);";
+    assert!(select(b"SELECT 2 IN (1);", 3, ParseMode::Normal).is_ok());
+    let Err(error) = select(sql, 3, ParseMode::Normal) else {
+        panic!("NOT IN accepted an expression exceeding the depth limit");
+    };
+    assert_eq!(error.error.code, ResultCode::ERROR);
+    assert_eq!(
+        error.error.message_bytes(),
+        b"Expression tree is too large (maximum depth 3)"
+    );
+    assert!(select(sql, 4, ParseMode::Normal).is_ok());
+}
+
+#[test]
+fn singleton_not_in_does_not_offer_an_inequality_constraint_to_best_index() {
+    const SQLITE_INDEX_CONSTRAINT_NE: u8 = 68;
+    assert!(virtual_constraint_ops(b"SELECT value FROM v WHERE value != 1;")
+        .contains(&SQLITE_INDEX_CONSTRAINT_NE));
+    assert!(virtual_constraint_ops(b"SELECT value FROM v WHERE value NOT IN (1);").is_empty());
 }
 
 #[test]
