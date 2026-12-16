@@ -1,5 +1,7 @@
 # SQLite in Rust
 
+> **Note:** This repository was migrated from C SQLite to Rust by [AAMF (Autonomous Agent Migration Framework)](https://github.com/jafreck/AAMF).
+
 This workspace rewrites SQLite 3.55.0 in native Rust for embedding. SQL preparation and execution, B-tree and pager storage, and built-in extensions run without linking the original C SQLite library. Rust callers can use `engine::ConnectionRuntime`; C callers use the `sqlite3_*` interface from the `capi` package. The workspace builds libraries, not a `sqlite3` shell.
 
 ## Build and test
