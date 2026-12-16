@@ -4,7 +4,7 @@ use std::{collections::HashMap, mem, num::NonZeroU32, sync::Arc};
 
 use core::sqliteint::{
     Affinity, AggInfo, AggInfoId, AggregateAnalysisMode, Bitmask, ColumnFlags, CompoundOp,
-    ConnectionFlags, CteUse, CursorId, DbError, DbId, DbResult, DistinctMode, Encoding, Expr,
+    ConnectionFlags, CteUse, CursorId, DbError, DbId, DbResult, DistinctMode, Expr,
     ExprArguments, ExprCodeListFlags, ExprDetail, ExprFlags, ExprList, ExprListItem, ExprListRef,
     ExprLiteral, ExprNameKind, ExprOp, ExprOrigin, FuncDef, JoinType, KeyCollation,
     KeyField, KeyInfo, Materialization, NameContextId, OnOrUsing, Optimization, Parse, ParseMode, Pc,
@@ -28,7 +28,7 @@ use crate::{
     build::sources_txn::subquery_detach,
     expr::{
         ast_affinity::key_collation,
-        emit::{expr_collation, ExprCodeState, ExprEmitServices, ExprEmitter},
+        emit::{default_function_collation, expr_collation, ExprCodeState, ExprEmitServices, ExprEmitter},
         matching_aggregates::{
             expr_analyze_agg_list, expr_analyze_aggregates, get_temp_range, get_temp_reg,
             release_temp_range, release_temp_reg, AggregateAst, AggregateScope,
@@ -2276,7 +2276,7 @@ fn emit_aggregate_step(
             }
             let collation = match collation {
                 Some(collation) => collation,
-                None => default_collation(compile)?,
+                None => default_function_collation(compile.connection().encoding),
             };
             let magnet = if info.accumulator_columns != 0 {
                 Reg(magnet_register(compile, hit)?)
@@ -2319,20 +2319,6 @@ fn magnet_register(
     }
 }
 
-fn default_collation(compile: &mut CompileContext<'_, '_, '_>) -> DbResult<P4> {
-    use core::sqliteint::{CollationLookup, CollationLookupMode};
-    let encoding: Encoding = compile.connection().encoding;
-    compile.with_collations(|_, host| {
-        match host.find_coll_seq(encoding, None, CollationLookupMode::Existing)? {
-            CollationLookup::Callable(seq) => Ok(P4::Collation {
-                name: Arc::from(seq.name),
-                encoding: seq.encoding,
-            }),
-            _ => Err(internal("default collation is unavailable")),
-        }
-    })
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2346,7 +2332,7 @@ pub(crate) mod tests {
     };
     use core::sqliteint::{
         AggInfoFunc, AuthorizerDecision, AuthorizerRequest, CollationHost, CollationLookup,
-        CollationLookupMode, ConnectionId, ConnectionView, DiagnosticHost, FunctionId,
+        CollationLookupMode, ConnectionId, ConnectionView, DiagnosticHost, Encoding, FunctionId,
         FunctionImplementation, FunctionResolution, IndexId, IndexSample, InterruptFlag, OpenState,
         ParseTail, RaiseAction, ResolvedCollation, SchemaInitInfo, SchemaLoadState, SqlHost,
         StatementId, Token, Trigger, TriggerId, TriggerOp, UnpackedRecord, Value, VirtualTableId,

@@ -15,13 +15,15 @@ use core::util::{log_est, log_est_to_int};
 use syntax::parse::{TK_AGG_COLUMN, TK_COLUMN, TK_IN, TK_RAISE, TK_REGISTER, TK_SELECT, TK_VECTOR};
 use vm::{Instruction, Opcode, Operand, ProgramBuilder, P4};
 
-use crate::expr::ast_affinity::{compare_affinity, index_affinity_ok, with_expr_collation_name};
+use crate::expr::ast_affinity::{
+    compare_affinity, index_affinity_ok, with_binary_comparison_collation_name,
+    with_expr_collation_name,
+};
 use crate::expr::emit::ExprEmitter;
 use crate::expr::matching_aggregates::{
     expr_compare_skip, get_temp_range, get_temp_reg, release_temp_range, release_temp_reg,
     ExprComparison,
 };
-use crate::host::CompileHost;
 use crate::spine::CompileContext;
 use crate::wherecode::{WhereCodeServices, WhereLowerer};
 use crate::whereint::*;
@@ -237,7 +239,7 @@ fn index_in_affinity_ok<T>(
     services: &mut impl WhereCodeServices,
     term: &WhereTerm,
     affinity: Affinity,
-    use_name: impl FnOnce(&[u8]) -> T,
+    mut use_name: impl FnMut(&[u8]) -> T,
 ) -> DbResult<Option<T>> {
     let expr = term.expr.as_ref();
     let lhs = expr
@@ -264,10 +266,8 @@ fn index_in_affinity_ok<T>(
         if !index_affinity_ok(term_affinity(context, services, lhs, Some(rhs))?, affinity) {
             return Ok(None);
         }
-        return context.with_collations(|parse, collations| {
-            Ok(Some(use_name(
-                collations.binary_compare_coll_seq(parse, lhs, rhs)?.name,
-            )))
+        return with_binary_comparison_collation_name(context, Some(lhs), Some(rhs), |name| {
+            Ok(Some(use_name(name)))
         });
     }
     if !index_affinity_ok(
@@ -280,13 +280,12 @@ fn index_in_affinity_ok<T>(
 }
 
 fn where_vector_term_coll_seq<T>(
-    parse: &mut core::sqliteint::Parse<'_>,
-    host: &mut dyn CompileHost,
+    context: &mut Context<'_, '_, '_>,
     expr: &Expr,
-    use_name: impl FnOnce(&[u8]) -> DbResult<T>,
+    mut use_name: impl FnMut(&[u8]) -> DbResult<T>,
 ) -> DbResult<T> {
     if opcode(expr) == TK_IN {
-        return use_name(host.comparison_collation(parse, expr)?.name);
+        return context.with_comparison_collation(expr, |collation| use_name(collation.name));
     }
     fn first(expr: Option<&Expr>) -> DbResult<&Expr> {
         let expr = expr.ok_or_else(|| internal("missing WHERE vector operand"))?;
@@ -300,11 +299,7 @@ fn where_vector_term_coll_seq<T>(
     if expr.flags.contains(ExprFlags::COMMUTED) {
         mem::swap(&mut lhs, &mut rhs);
     }
-    use_name(
-        host.collations()
-            .binary_compare_coll_seq(parse, lhs, rhs)?
-            .name,
-    )
+    with_binary_comparison_collation_name(context, Some(lhs), Some(rhs), use_name)
 }
 
 pub(super) fn where_scan_equiv_coll_ok(
@@ -442,10 +437,8 @@ impl WhereTermScan<'_, '_> {
                     return Ok(false);
                 }
                 if opcode(lhs) == TK_VECTOR {
-                    context.edit_parse(|parse, host| {
-                        where_vector_term_coll_seq(parse, host, expr, |collation| {
-                            Ok(collation.eq_ignore_ascii_case(name))
-                        })
+                    where_vector_term_coll_seq(context, expr, |collation| {
+                        Ok(collation.eq_ignore_ascii_case(name))
                     })
                 } else {
                     context.with_comparison_collation(expr, |collation| {
@@ -1722,19 +1715,27 @@ mod tests {
     #[test]
     fn scan_checks_each_vector_in_field_against_the_composite_index() {
         let cursor = CursorId(1);
-        let error = DbError::new(ResultCode::ERROR_MISSING_COLLSEQ, "IN collation unavailable");
+        let error = DbError::new(
+            ResultCode::ERROR_MISSING_COLLSEQ,
+            "no such collation sequence: NOCASE",
+        );
         for failed_collation in [false, true] {
             let mut host = Host::new();
-            host.binary_collation_error = failed_collation.then(|| error.clone());
+            host.unresolved_collation = failed_collation.then_some(b"NOCASE");
             let mut parse = Parse::default();
             let mut state = CompileState::new(&mut host, &mut parse, 1000);
             let mut context = Context::new(&mut state, Default::default(), Default::default(), 0);
+            let columns = [b"a", b"b", b"c"].map(|name| {
+                let mut field = column(name, Affinity::Text);
+                if name != b"c" {
+                    field.collation = Some(b"NOCASE".as_slice().into());
+                }
+                field
+            });
             let table = context
                 .store_transient_table(transient_table(
                     b"t".as_slice().into(),
-                    [b"a", b"b", b"c"]
-                        .map(|name| column(name, Affinity::Text))
-                        .to_vec(),
+                    columns.into(),
                     TableKind::View { select: Box::default() },
                 ))
                 .unwrap();
@@ -1743,8 +1744,8 @@ mod tests {
             index.key_columns = 3;
             index.columns = (0..3).map(IndexedColumn::Column).collect();
             index.collations = vec![
-                KeyCollation::IntrinsicBinary,
-                KeyCollation::IntrinsicBinary,
+                KeyCollation::Named(b"NOCASE".as_slice().into()),
+                KeyCollation::Named(b"NOCASE".as_slice().into()),
                 KeyCollation::Named(b"NOCASE".as_slice().into()),
             ];
             let mut lhs = ExprList::default();

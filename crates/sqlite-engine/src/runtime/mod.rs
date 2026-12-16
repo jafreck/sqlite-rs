@@ -21,13 +21,15 @@ use crate::main::part_01::sqlite3_wal_default_hook;
 use crate::prepare::{self, PrepareError, PrepareHost, Prepared};
 use crate::vdbeblob;
 use catalog::Catalog;
+use core::malloc::AllocationMeasure;
 use core::mutex::MutexHandle;
 use core::printf::ErrorOffset;
 use core::sqliteint::{
-    Authorizer, BlobId, BlobMode, ConnectionFlags, DbError, DbMask, DbResult, Encoding, OpenState,
+    Authorizer, BlobId, BlobMode, ConnectionFlags, DbError, DbId, DbMask, DbResult, Encoding, OpenState,
     PrepareFlags, ResultCode, ScopedVtabSource, SqlHost, StatementId, StepOutcome, TraceEvent, Value,
     VariableNumber, VirtualTableId,
 };
+use core::status::{self, ConnectionStatus, LookasideEvent, PagerStatus};
 use core::util;
 use core::vdbemem::{Mem, ValueSettings};
 use execution::{NativeVm, TreeScope};
@@ -35,10 +37,11 @@ use extensions::Lifecycle;
 use fts3_fts4::fts3_tokenizer::TokenizerSqlHost;
 pub use session::RuntimeSessionScope;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use storage::btmutex::BtreeLocks;
 use storage::btree::Btree;
-use storage::btree::transaction;
+use storage::btree::{mutation, transaction};
 use vm::vdbeapi::Statement;
 use vm::vdbeaux::part_01::PreparedCode;
 use vm::vdbeaux::part_02::StatementExpiration;
@@ -123,6 +126,8 @@ struct StatementSlot {
     databases: DbMask,
     active: bool,
     statement: Option<Statement>,
+    // Keep an estimate available while the VM is borrowed by an executing callback.
+    checked_out_memory: u32,
     sql_row: Option<Vec<Value>>,
     vtab_internal: bool,
     journal_deferred: Option<(i64, i64)>,
@@ -166,6 +171,7 @@ pub struct ConnectionRuntime {
     sql_blobs: blob::SqlBlobs,
     transient_locks: BtreeLocks,
     transient_trees: Vec<Btree>,
+    temp_spill: Arc<AtomicU64>,
 }
 
 impl ConnectionRuntime {
@@ -198,6 +204,7 @@ impl ConnectionRuntime {
                 sql_blobs: blob::SqlBlobs::default(),
                 transient_locks: BtreeLocks::default(),
                 transient_trees: Vec::new(),
+                temp_spill: Arc::default(),
             }),
         };
         if opened.code == ResultCode::OK {
@@ -329,6 +336,10 @@ impl ConnectionRuntime {
     /// the existing engine APIs. Close the runtime using its own close methods.
     pub fn connection_mut(&mut self) -> &mut Connection {
         &mut self.db
+    }
+
+    pub fn db_status64(&mut self, op: i32, reset: bool) -> DbResult<(i64, i64)> {
+        self.admit(|runtime| status::sqlite3_db_status64(runtime, op, reset))
     }
 
     pub fn set_authorizer(&mut self, callback: Option<Authorizer>) -> DbResult<()> {
@@ -559,6 +570,7 @@ impl ConnectionRuntime {
             databases: statement.code.vm.program().metadata().databases,
             active: false,
             statement: Some(statement),
+            checked_out_memory: 0,
             sql_row: None,
             vtab_internal: false,
             journal_deferred: None,
@@ -634,6 +646,7 @@ impl ConnectionRuntime {
                 .ok_or_else(invalid_stmt)?;
             merge_expiration(&mut statement.expiration, host.db.statements[i]);
             let program = statement.code.vm.program();
+            host.statements[i].checked_out_memory = statement.code.vm.statement_memory();
             let (journal, reader, writer, metadata) = (
                 statement.code.uses_statement_journal,
                 program.is_reader(),
@@ -641,7 +654,8 @@ impl ConnectionRuntime {
                 statement.code.metadata,
             );
             let was_active = statement.code.vm.is_active();
-            host.db.statements[i] = StatementExpiration::Current;
+            let expiration_on_entry = statement.expiration;
+            host.db.statements[i] = expiration_on_entry;
             let mut context = NativeVm::new(host, scope, id, journal, reader, writer, metadata);
             if let Some((_, source)) = &mut source {
                 context.scoped_source = Some(&mut **source);
@@ -654,10 +668,17 @@ impl ConnectionRuntime {
                     .then(|| (vm.program().is_reader(), !vm.program().read_only()))
             });
             context.account_continuation(active_flags);
+            let metadata = context.metadata;
             drop(context);
             let i = host.slot(id).expect("active continuation retains its slot");
             if let Some(mut statement) = restored {
+                if statement.expiration == expiration_on_entry {
+                    // The running program may have explicitly cleared expiry (VRename).
+                    statement.expiration = host.db.statements[i];
+                }
                 merge_expiration(&mut statement.expiration, host.db.statements[i]);
+                host.db.statements[i] = statement.expiration;
+                statement.code.metadata = metadata;
                 host.statements[i].databases = statement.code.vm.program().metadata().databases;
                 host.statements[i].statement = Some(statement);
             } else if retire_on_finalize {
@@ -914,6 +935,63 @@ fn invalid_column() -> DbError {
 
 fn unsupported(effect: &'static str) -> DbError {
     DbError::new(ResultCode::ERROR, effect)
+}
+
+impl ConnectionStatus for ConnectionRuntime {
+    fn lookaside_status(&mut self, reset: bool) -> (u32, u32) {
+        self.db.memory().lookaside_status(reset)
+    }
+
+    fn lookaside_event(&mut self, event: LookasideEvent, reset: bool) -> u32 {
+        self.db.memory().lookaside_event(event, reset)
+    }
+
+    fn visit_pagers(
+        &mut self,
+        temp_only: bool,
+        mut visit: impl FnMut(&mut dyn PagerStatus),
+    ) -> DbResult<()> {
+        let admission = self.db.locks.admission_handle();
+        let guard = admission.enter_all()?;
+        let trees = if temp_only {
+            let temp = DbId::TEMP.index();
+            self.db.trees.get(temp..=temp).unwrap_or_default()
+        } else {
+            self.db.trees.as_slice()
+        };
+        for tree in trees.iter().flatten() {
+            mutation::with_pager_status(tree, &guard, &mut visit)?;
+        }
+        Ok(())
+    }
+
+    fn schema_allocations(&self, measure: &mut AllocationMeasure<'_>) -> DbResult<()> {
+        let admission = self.db.locks.admission_handle();
+        let _guard = admission.enter_all()?;
+        self.catalog.measure_allocations(measure);
+        Ok(())
+    }
+
+    fn statement_allocations(&self, measure: &mut AllocationMeasure<'_>) {
+        for slot in &self.statements {
+            let bytes = slot.statement.as_ref().map_or(slot.checked_out_memory, |statement| {
+                statement.code.vm.statement_memory()
+            });
+            measure.add_bytes(bytes as i32);
+        }
+    }
+
+    fn deferred_fk_counts(&self) -> (i64, i64) {
+        (self.db.deferred_constraints, self.db.deferred_immediate_constraints)
+    }
+
+    fn temp_spill_bytes(&mut self, reset: bool) -> u64 {
+        if reset {
+            self.temp_spill.swap(0, Relaxed)
+        } else {
+            self.temp_spill.load(Relaxed)
+        }
+    }
 }
 
 impl ExecHost for ConnectionRuntime {

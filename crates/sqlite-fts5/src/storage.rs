@@ -344,16 +344,17 @@ fn complete_write(host: &mut dyn SqlHost, stmt: StatementId) -> DbResult<()> {
 
 fn exec_printf(host: &mut dyn SqlHost, format: &[u8], args: &[PrintfArg<'_>]) -> DbResult<()> {
     let sql = fts5_mprintf(format, args)?;
-    let stmt = prepare(host, sql.as_ref(), PrepareFlags::default())?;
+    execute_sql(host, &sql)
+}
+
+fn execute_sql(host: &mut dyn SqlHost, sql: &[u8]) -> DbResult<()> {
+    let stmt = prepare(host, sql, PrepareFlags::default())?;
     while matches!(host.step(stmt), Ok(StepOutcome::Row)) {}
     // sqlite3_exec takes the terminal status from finalization, even on success.
     host.finalize(stmt)
 }
 
-fn shadow_suffixes(
-    config: &Fts5Config,
-    state: &Fts5ConfigState,
-) -> impl Iterator<Item = &'static [u8]> {
+fn shadow_suffixes(config: &Fts5Config, state: &Fts5ConfigState) -> [Option<&'static [u8]>; 5] {
     [
         Some(b"data".as_slice()),
         Some(b"idx".as_slice()),
@@ -361,8 +362,6 @@ fn shadow_suffixes(
         config.column_size.then_some(b"docsize".as_slice()),
         (stores_content(config) || state.contentless_unindexed).then_some(b"content".as_slice()),
     ]
-    .into_iter()
-    .flatten()
 }
 
 pub fn sqlite3_fts5_create_table(
@@ -404,42 +403,63 @@ pub fn sqlite3_fts5_create_table(
     })
 }
 
-pub fn sqlite3_fts5_drop_all(
-    host: &mut dyn SqlHost,
-    config: &Fts5Config,
-    state: &Fts5ConfigState,
-) -> DbResult<()> {
-    for suffix in shadow_suffixes(config, state) {
-        exec_printf(
-            host,
-            b"DROP TABLE IF EXISTS %Q.'%q_%s';",
-            &[
-                Text(Some(&config.database)),
-                Text(Some(&config.table)),
-                Text(Some(suffix)),
-            ],
-        )?;
-    }
-    Ok(())
-}
+/// Shadow DDL can invoke virtual-table savepoints. Own the SQL so the host can
+/// execute it without borrowing the live FTS5 table.
+pub struct Fts5ShadowDdl(Vec<FormattedString>);
 
-fn rename_one(
-    host: &mut dyn SqlHost,
-    config: &Fts5Config,
-    suffix: &[u8],
-    name: &[u8],
-) -> DbResult<()> {
-    exec_printf(
-        host,
-        b"ALTER TABLE %Q.'%q_%s' RENAME TO '%q_%s';",
-        &[
-            Text(Some(&config.database)),
-            Text(Some(&config.table)),
-            Text(Some(suffix)),
-            Text(Some(name)),
-            Text(Some(suffix)),
-        ],
-    )
+impl Fts5ShadowDdl {
+    pub(crate) fn drop_all(config: &Fts5Config, state: &Fts5ConfigState) -> DbResult<Self> {
+        Self::build(config, state, |suffix| {
+            fts5_mprintf(
+                b"DROP TABLE IF EXISTS %Q.'%q_%s';",
+                &[
+                    Text(Some(&config.database)),
+                    Text(Some(&config.table)),
+                    Text(Some(suffix)),
+                ],
+            )
+        })
+    }
+
+    pub(crate) fn rename(
+        config: &Fts5Config,
+        state: &Fts5ConfigState,
+        name: &[u8],
+    ) -> DbResult<Self> {
+        Self::build(config, state, |suffix| {
+            fts5_mprintf(
+                b"ALTER TABLE %Q.'%q_%s' RENAME TO '%q_%s';",
+                &[
+                    Text(Some(&config.database)),
+                    Text(Some(&config.table)),
+                    Text(Some(suffix)),
+                    Text(Some(name)),
+                    Text(Some(suffix)),
+                ],
+            )
+        })
+    }
+
+    fn build(
+        config: &Fts5Config,
+        state: &Fts5ConfigState,
+        mut statement: impl FnMut(&[u8]) -> DbResult<FormattedString>,
+    ) -> DbResult<Self> {
+        let mut statements = Vec::new();
+        let suffixes = shadow_suffixes(config, state);
+        statements.try_reserve_exact(suffixes.len())?;
+        for suffix in suffixes.into_iter().flatten() {
+            statements.push(statement(suffix)?);
+        }
+        Ok(Self(statements))
+    }
+
+    pub fn execute(self, host: &mut dyn SqlHost) -> DbResult<()> {
+        for sql in self.0 {
+            execute_sql(host, &sql)?;
+        }
+        Ok(())
+    }
 }
 
 impl Fts5Storage {
@@ -510,21 +530,6 @@ impl Fts5Storage {
             result = result.and(host.finalize(stmt));
         }
         result
-    }
-
-    /// Rename the shadow tables after flushing. The virtual-table owner changes
-    /// the table declaration (and reopens caches) separately.
-    pub fn rename(
-        &mut self,
-        ctx: &mut Fts5StorageContext<'_>,
-        index: &mut impl Fts5StorageIndex,
-        name: &[u8],
-    ) -> DbResult<()> {
-        self.sync(index, ctx.config, ctx.host)?;
-        for suffix in shadow_suffixes(ctx.config, ctx.state) {
-            rename_one(ctx.host, ctx.config, suffix, name)?;
-        }
-        Ok(())
     }
 
     fn get_stmt(

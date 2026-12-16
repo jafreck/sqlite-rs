@@ -246,8 +246,14 @@ impl RuntimeVtabTable for Table {
     }
 
     fn rename(&self, host: &mut ConnectionRuntime, name: &[u8]) -> DbResult<()> {
-        self.state
-            .with(|table| (FTS3_MODULE.rename)(host, table, name))
+        let rename = self
+            .state
+            .with(|table| (FTS3_MODULE.prepare_rename)(host, table, name))?;
+        let result = rename.execute(host);
+        self.state.with(|table| {
+            rename.finish(table);
+            result
+        })
     }
 
     fn supports_integrity(&self) -> bool {

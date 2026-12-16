@@ -2,8 +2,9 @@
 
 use std::{mem, num::NonZeroU32, rc::Rc, sync::Arc};
 
+use core::global::SQLITE3_STR_BINARY;
 use core::sqliteint::{
-    Affinity, AggInfo, AggInfoId, CollationLookup, CollationLookupMode, Column, ColumnFlags,
+    Affinity, AggInfo, AggInfoId, Column, ColumnFlags,
     ConflictAction, ConnectionFlags, CursorId, DbError, DbFlags, DbId, DbResult, Encoding, Expr,
     ExprArguments, ExprCodeListFlags, ExprDetail, ExprFlags, ExprList, ExprListItem, ExprListRef,
     ExprLiteral, ExprNameKind, ExprOp, FuncDef, FunctionImplementation, Index, IndexedColumn,
@@ -2464,25 +2465,8 @@ impl ExprEmitter<'_, '_, '_, '_> {
             }
         }
         if function.flags & SQLITE_FUNC_NEEDCOLL != 0 {
-            let p4 = if let Some(p4) = coll {
-                p4
-            } else {
-                let enc = self.context.connection().encoding;
-                self.context.with_collations(|_, host| {
-                    let CollationLookup::Callable(col) =
-                        host.find_coll_seq(enc, None, CollationLookupMode::Existing)?
-                    else {
-                        return Err(DbError::new(
-                            ResultCode::ERROR_MISSING_COLLSEQ,
-                            "default collation is unavailable",
-                        ));
-                    };
-                    Ok(P4::Collation {
-                        name: Arc::from(col.name),
-                        encoding: col.encoding,
-                    })
-                })?
-            };
+            let p4 = coll
+                .unwrap_or_else(|| default_function_collation(self.context.connection().encoding));
             self.emit_full(Opcode::CollSeq, [Int(0); 3], p4, 0)?;
         }
         self.context.with_vdbe(|v| {
@@ -2600,6 +2584,13 @@ impl ExprEmitter<'_, '_, '_, '_> {
     }
 }
 
+pub(crate) fn default_function_collation(encoding: Encoding) -> P4 {
+    P4::Collation {
+        name: Arc::from(SQLITE3_STR_BINARY.as_slice()),
+        encoding,
+    }
+}
+
 use Operand::{Cursor as Cur, Int, Label as Lab, Register as Reg};
 
 #[cfg(test)]
@@ -2609,7 +2600,8 @@ mod tests {
     use crate::spine::CompileState;
     use core::printf::{sqlite3_record_error_offset_of_expr, ErrorOffset};
     use core::sqliteint::{
-        AuthorizerDecision, AuthorizerRequest, CollationHost, ConnectionId, ConnectionView,
+        AuthorizerDecision, AuthorizerRequest, CollationHost, CollationLookup, CollationLookupMode,
+        ConnectionId, ConnectionView,
         DiagnosticHost, ExprOrigin, FunctionResolution, IndexId, IndexSample, InterruptFlag,
         OpenState, Parse, ParseTail, ResolvedCollation, Schema, SchemaId, SchemaInitInfo,
         SchemaRoot, SelectId, SqlHost, StatementId, Token, Trigger, TriggerId, VirtualTableId,

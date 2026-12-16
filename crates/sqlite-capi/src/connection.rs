@@ -401,7 +401,7 @@ impl Handle {
 
         let status = FileControlStatus {
             counters: std::array::from_fn(|op| {
-                db_status(runtime.connection_mut(), op as c_int, false)
+                runtime.db_status64(op as c_int, false)
             }),
             config_flags,
         };
@@ -1050,48 +1050,6 @@ pub unsafe extern "C" fn sqlite3_db_release_memory(db: *mut sqlite3) -> c_int {
     code(main::sqlite3_db_release_memory(handle.lock().runtime.connection()))
 }
 
-fn db_status(db: &main::Connection, op: c_int, reset: bool) -> DbResult<(i64, i64)> {
-    use core::status::{self, LookasideEvent};
-    use storage::btree::mutation;
-
-    match op {
-        status::SQLITE_DBSTATUS_LOOKASIDE_USED => {
-            let (current, highwater) = db.memory().lookaside_status(reset);
-            Ok((current.into(), highwater.into()))
-        }
-        status::SQLITE_DBSTATUS_LOOKASIDE_HIT..=status::SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL => {
-            let event = match op {
-                status::SQLITE_DBSTATUS_LOOKASIDE_HIT => LookasideEvent::Hit,
-                status::SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE => LookasideEvent::MissSize,
-                _ => LookasideEvent::MissFull,
-            };
-            Ok((0, db.memory().lookaside_event(event, reset).into()))
-        }
-        status::SQLITE_DBSTATUS_CACHE_USED | status::SQLITE_DBSTATUS_CACHE_USED_SHARED => {
-            let guard = db.locks.enter_all();
-            let mut total = 0;
-            for tree in db.databases().iter().filter_map(|slot| db.btree(slot.btree?)) {
-                let bytes = i64::from(mutation::pager_diagnostics(tree, &guard)?.memory_used);
-                total += if op == status::SQLITE_DBSTATUS_CACHE_USED_SHARED {
-                    bytes / mutation::connection_count(tree) as i64
-                } else {
-                    bytes
-                };
-            }
-            Ok((total, 0))
-        }
-        status::SQLITE_DBSTATUS_DEFERRED_FKS => Ok((
-            i64::from(db.deferred_constraints > 0 || db.deferred_immediate_constraints > 0),
-            0,
-        )),
-        _ if (0..=status::SQLITE_DBSTATUS_MAX).contains(&op) => Err(DbError::new(
-            ResultCode::ERROR,
-            "connection status counter is not exposed by the native runtime",
-        )),
-        _ => Err(DbError::new(ResultCode::ERROR, "invalid connection status ID")),
-    }
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_db_status64(
     db: *mut sqlite3,
@@ -1117,8 +1075,7 @@ pub unsafe extern "C" fn sqlite3_db_status64(
             .cloned()
             .unwrap_or_else(|| Err(DbError::new(ResultCode::ERROR, "invalid connection status ID")))
     } else {
-        let state = db.lock();
-        db_status(state.runtime.connection(), op, reset != 0)
+        db.lock().runtime.db_status64(op, reset != 0)
     };
     match result {
         Ok((value, peak)) => {

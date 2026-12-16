@@ -75,6 +75,7 @@ pub trait StatementHost: VmFinalizationHost {
         bindings: &[Mem<'static>],
         explain: Option<ExplainMode>,
     ) -> DbResult<PreparedCode>;
+    fn program_replaced(&mut self, _: &ReadyStatement) {}
     fn display_p4(&mut self, operand: &P4) -> DbResult<Option<Vec<u8>>>;
     /// Transfer OOM to the statement at API exit and clear connection OOM
     /// when the admission scope permits it.
@@ -331,6 +332,7 @@ impl Statement {
                 let error = report_reprepare_error(host, error);
                 return Err(error);
             }
+            host.program_replaced(&self.code);
             self.code.explain = mode;
             self.expiration = StatementExpiration::Current;
             self.have_eqp = matches!(mode, Some(ExplainMode::QueryPlan { .. }));
@@ -509,6 +511,7 @@ impl Statement {
                         self.api_error = Some(error.clone());
                         return Err(error);
                     }
+                    host.program_replaced(&self.code);
                     self.expiration = StatementExpiration::Current;
                     self.have_eqp =
                         matches!(self.code.explain, Some(ExplainMode::QueryPlan { .. }));

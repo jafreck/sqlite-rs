@@ -31,7 +31,8 @@ use super::matching_aggregates::{
     expr_compare, expr_list_compare, ExprComparison, ExprListComparison,
 };
 use crate::select::output::select_new;
-use crate::spine::{select_row::Materialization, CompileContext};
+use crate::spine::{lookup_transient_table, select_row::Materialization, CompileContext};
+use crate::CompileHost;
 
 pub(crate) const FUNCTION_ARG_LIMIT: usize = 6;
 
@@ -339,24 +340,32 @@ pub(crate) fn with_expr_collation<T>(
     expr: &Expr,
     inspect: impl FnOnce(Option<ResolvedCollation<'_>>) -> DbResult<T>,
 ) -> DbResult<T> {
-    // The host can resolve catalog expressions, but cannot see statement-local tables.
-    let local = match collation_source(Some(expr))? {
-        Some(CollationSource::Column(id, index)) if CompileContext::is_transient_table_id(id) => {
-            Some(column_collation_name(ctx.transient_table(id)?, index)?)
-        }
-        _ => None,
-    };
-    let encoding = ctx.connection().encoding;
-    ctx.with_collations(|parse, host| {
-        let collation = match local {
-            Some(name) if collation_exists(host, encoding, &name)? => {
-                Some(resolve_collation(parse, host, encoding, &name)?)
-            }
-            Some(_) => None,
-            None => host.expr_coll_seq(parse, expr)?,
-        };
-        inspect(collation)
+    ctx.edit_parse_with_transient_tables(|parse, host, tables| {
+        inspect(resolve_expr_collation(parse, host, tables, expr)?)
     })
+}
+
+fn resolve_expr_collation<'h>(
+    parse: &mut Parse<'_>,
+    host: &'h mut dyn CompileHost,
+    tables: &[Option<Table>],
+    expr: &Expr,
+) -> DbResult<Option<ResolvedCollation<'h>>> {
+    // The host can resolve catalog expressions, but cannot see statement-local tables.
+    let (id, index) = match collation_source(Some(expr))? {
+        Some(CollationSource::Column(id, index)) if CompileContext::is_transient_table_id(id) => {
+            (id, index)
+        }
+        _ => return host.collations().expr_coll_seq(parse, expr),
+    };
+    let name = column_collation_name(lookup_transient_table(tables, id)?, index)?;
+    let encoding = host.connection().encoding;
+    let host = host.collations();
+    if collation_exists(host, encoding, &name)? {
+        resolve_collation(parse, host, encoding, &name).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 pub(crate) fn key_collation(
@@ -616,10 +625,35 @@ pub(crate) fn with_binary_comparison_collation<T>(
     ctx: &mut CompileContext<'_, '_, '_>,
     left: Option<&Expr>,
     right: Option<&Expr>,
+    inspect: impl FnMut(ResolvedCollation<'_>) -> DbResult<T>,
+) -> DbResult<Option<T>> {
+    ctx.edit_parse_with_transient_tables(|parse, host, tables| {
+        with_binary_comparison_collation_scoped(parse, host, tables, left, right, inspect)
+    })
+}
+
+pub(crate) fn with_binary_comparison_collation_name<T>(
+    ctx: &mut CompileContext<'_, '_, '_>,
+    left: Option<&Expr>,
+    right: Option<&Expr>,
+    mut inspect: impl FnMut(&[u8]) -> DbResult<T>,
+) -> DbResult<T> {
+    with_binary_comparison_collation(ctx, left, right, |seq| inspect(seq.name))?
+        .map_or_else(|| inspect(SQLITE3_STR_BINARY), Ok)
+}
+
+pub(crate) fn with_binary_comparison_collation_scoped<T>(
+    parse: &mut Parse<'_>,
+    host: &mut dyn CompileHost,
+    tables: &[Option<Table>],
+    left: Option<&Expr>,
+    right: Option<&Expr>,
     mut inspect: impl FnMut(ResolvedCollation<'_>) -> DbResult<T>,
 ) -> DbResult<Option<T>> {
     resolve_comparison(left, right, |expr| {
-        with_expr_collation(ctx, expr, |seq| seq.map(&mut inspect).transpose())
+        resolve_expr_collation(parse, host, tables, expr)?
+            .map(&mut inspect)
+            .transpose()
     })
 }
 

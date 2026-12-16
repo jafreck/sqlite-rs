@@ -828,7 +828,7 @@ impl<H: SqlHost> Rtree<H> {
         self.node_blob_reset(host);
     }
 
-    pub fn rename(&mut self, host: &mut H, new_name: &[u8]) -> DbResult<()> {
+    pub fn prepare_rename(&mut self, host: &mut H, new_name: &[u8]) -> DbResult<Vec<u8>> {
         let mut statement = Vec::new();
         for suffix in [b"_node".as_slice(), b"_parent", b"_rowid"] {
             append(&mut statement, b"ALTER TABLE ")?;
@@ -841,11 +841,10 @@ impl<H: SqlHost> Rtree<H> {
             append(&mut statement, b";")?;
         }
         self.node_blob_reset(host);
-        // SQLite reconnects the virtual table after a schema rename.
-        host.execute_batch(&statement)
+        Ok(statement)
     }
 
-    pub fn destroy(&mut self, host: &mut H) -> DbResult<()> {
+    pub fn prepare_destroy(&mut self, host: &mut H) -> DbResult<Vec<u8>> {
         let mut statement = Vec::new();
         for suffix in [b"_node".as_slice(), b"_rowid", b"_parent"] {
             append(&mut statement, b"DROP TABLE ")?;
@@ -856,9 +855,7 @@ impl<H: SqlHost> Rtree<H> {
             append(&mut statement, b";")?;
         }
         self.node_blob_reset(host);
-        host.execute_batch(&statement)?;
-        self.disconnect(host);
-        Ok(())
+        Ok(statement)
     }
 
     pub fn disconnect(&mut self, host: &mut H) {
@@ -3672,10 +3669,10 @@ mod tests {
         tree.close(&mut host, &mut cursor).unwrap();
         assert_eq!(host.blobs, 1);
 
-        tree.rename(&mut host, b"new\"tree").unwrap();
+        let sql = tree.prepare_rename(&mut host, b"new\"tree").unwrap();
         assert_eq!(host.blobs, 0);
         assert_eq!(
-            host.batches.last().unwrap(),
+            sql,
             concat!(
                 "ALTER TABLE \"odd\"\"schema\".\"old\"\"tree_node\" RENAME TO \"new\"\"tree_node\";",
                 "ALTER TABLE \"odd\"\"schema\".\"old\"\"tree_parent\" RENAME TO \"new\"\"tree_parent\";",

@@ -976,7 +976,12 @@ impl<'scope, 'sql, 'draft> CompileContext<'scope, 'sql, 'draft> {
         instance: VirtualTableId,
         request: VtabPlanRequest<'_>,
         rhs_expr: impl Fn(usize) -> DbResult<Option<&'expr Expr>>,
-        resolve_collation: impl Fn(usize, &mut Parse<'_>, &mut dyn CompileHost) -> DbResult<Box<[u8]>>,
+        resolve_collation: impl Fn(
+            usize,
+            &mut Parse<'_>,
+            &mut dyn CompileHost,
+            &[Option<Table>],
+        ) -> DbResult<Box<[u8]>>,
     ) -> DbResult<VtabPlan> {
         self.catalog_schema(db)?;
         self.validate_planning_catalog()?;
@@ -991,13 +996,13 @@ impl<'scope, 'sql, 'draft> CompileContext<'scope, 'sql, 'draft> {
             value_from_expr(&settings, rhs_expr(constraint)?, encoding, Affinity::Blob)
                 .map(|value| value.map(|value| Mem::from_value(value, settings)))
         };
-        let (plan, all_schemas) = self.edit_parse(|parse, host| {
+        let (plan, all_schemas) = self.edit_parse_with_transient_tables(|parse, host, tables| {
             let parse = RefCell::new(parse);
             let load_collation = |constraint, host: &mut dyn CompileHost| {
                 let mut parse = parse.try_borrow_mut().map_err(|_| {
                     DbError::new(ResultCode::MISUSE, "reentrant xBestIndex collation lookup")
                 })?;
-                resolve_collation(constraint, &mut parse, host)
+                resolve_collation(constraint, &mut parse, host, tables)
             };
             let attempt = VtabPlanAttempt::new(request, &load_rhs, &load_collation)?;
             let mut plan = host.best_index_scoped(instance, &attempt);
@@ -1266,11 +1271,7 @@ impl<'scope, 'sql, 'draft> CompileContext<'scope, 'sql, 'draft> {
     }
 
     pub fn transient_table(&self, id: TableId) -> DbResult<&Table> {
-        self.state
-            .transient_tables
-            .get(transient_table_index(id)?)
-            .and_then(Option::as_ref)
-            .ok_or_else(unknown_transient_table)
+        lookup_transient_table(&self.state.transient_tables, id)
     }
 
     pub fn transient_table_mut(&mut self, id: TableId) -> DbResult<&mut Table> {
@@ -1475,6 +1476,13 @@ impl<'scope, 'sql, 'draft> CompileContext<'scope, 'sql, 'draft> {
         &mut self,
         edit: impl FnOnce(&mut Parse<'sql>, &mut dyn CompileHost) -> DbResult<T>,
     ) -> DbResult<T> {
+        self.edit_parse_with_transient_tables(|parse, host, _| edit(parse, host))
+    }
+
+    pub(crate) fn edit_parse_with_transient_tables<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Parse<'sql>, &mut dyn CompileHost, &[Option<Table>]) -> DbResult<T>,
+    ) -> DbResult<T> {
         let shared = CompileState::parse_mut(&mut self.state.draft)?;
         let mut local = Parse {
             tail: mem::take(&mut self.tail),
@@ -1482,7 +1490,7 @@ impl<'scope, 'sql, 'draft> CompileContext<'scope, 'sql, 'draft> {
         };
         swap_shared_parse(shared, &mut local);
         local.nested = self.depth;
-        let result = edit(&mut local, self.state.host);
+        let result = edit(&mut local, self.state.host, &self.state.transient_tables);
         local.nested = 0;
         swap_shared_parse(shared, &mut local);
         self.tail = local.tail;
@@ -2124,6 +2132,13 @@ fn unknown_expr() -> DbError {
 fn transient_table_index(id: TableId) -> DbResult<usize> {
     id.0.checked_sub(TRANSIENT_TABLE_BIT)
         .map(|index| index as usize)
+        .ok_or_else(unknown_transient_table)
+}
+
+pub(crate) fn lookup_transient_table(tables: &[Option<Table>], id: TableId) -> DbResult<&Table> {
+    tables
+        .get(transient_table_index(id)?)
+        .and_then(Option::as_ref)
         .ok_or_else(unknown_transient_table)
 }
 

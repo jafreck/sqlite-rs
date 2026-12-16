@@ -5637,7 +5637,7 @@ fn scoped_best_index_reads_rhs_lazily_and_resets_in_choices_per_callback() {
                         reads.borrow_mut().push(index);
                         Ok(rhs.get(index))
                     },
-                    |_, _, _| panic!("reading RHS must not resolve a collation"),
+                    |_, _, _, _| panic!("reading RHS must not resolve a collation"),
                 )
             };
             let first = run(1)?;
@@ -5699,7 +5699,7 @@ fn virtual_callback_metadata_preserves_constraint_ordinals_and_loads_collations_
                         ..empty_vtab_request()
                     },
                     |_| panic!("reading metadata must not evaluate an RHS"),
-                    |index, parse, _| {
+                    |index, parse, _, _| {
                         assert_eq!(parse.registers, 1);
                         reads.borrow_mut().push(index);
                         if columns_used == 1 {
@@ -5756,7 +5756,7 @@ fn owned_planning_descriptors_outlive_callbacks_but_reject_stale_generations() {
                 instance,
                 empty_vtab_request(),
                 |_| Ok(None),
-                |_, _, _| panic!("no constraints"),
+                |_, _, _, _| panic!("no constraints"),
             )?;
             panic!("must not retry with outdated catalog data");
         }),
@@ -5784,7 +5784,7 @@ fn planner_schema_intent_verifies_temp_once_and_propagates_only_existing_writes(
                 instance,
                 empty_vtab_request(),
                 |_| Ok(None),
-                |_, _, _| panic!("no constraints"),
+                |_, _, _, _| panic!("no constraints"),
             )?;
             context.with_parse(|parse| {
                 assert!(parse.cookie_mask.test(attached));

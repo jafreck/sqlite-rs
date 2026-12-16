@@ -1,0 +1,182 @@
+/* Run the same public-API regressions against the native and upstream builds. */
+#include "generated/sqlite3.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void exec_ok(sqlite3 *db, const char *sql) {
+    int rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+    if (rc != SQLITE_OK) fprintf(stderr, "%s: %s\n", sql, sqlite3_errmsg(db));
+    assert(rc == SQLITE_OK);
+}
+
+static sqlite3_stmt *prepare(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) fprintf(stderr, "%s: %s\n", sql, sqlite3_errmsg(db));
+    assert(rc == SQLITE_OK);
+    return stmt;
+}
+
+static sqlite3_int64 current(sqlite3 *db, int op, int reset) {
+    sqlite3_int64 value = -1, peak = -1;
+    assert(sqlite3_db_status64(db, op, &value, &peak, reset) == SQLITE_OK);
+    assert(peak == 0);
+    return value;
+}
+
+static int has_module(sqlite3 *db, const char *name) {
+    sqlite3_stmt *stmt = prepare(db, "PRAGMA module_list");
+    int found = 0, rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        found |= strcmp((const char *)sqlite3_column_text(stmt, 0), name) == 0;
+    }
+    assert(rc == SQLITE_DONE);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    return found;
+}
+
+static void fail_returning(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    (void)argv;
+    sqlite3_result_error(ctx, "abort", -1);
+}
+
+static void active_stmt_bytes(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    (void)argv;
+    sqlite3_result_int64(ctx, current(sqlite3_context_db_handle(ctx), SQLITE_DBSTATUS_STMT_USED, 0));
+}
+
+static void check_transient_predicate_collations(sqlite3 *db) {
+    exec_ok(db, "CREATE TABLE collated(a TEXT COLLATE NOCASE, b TEXT COLLATE NOCASE);"
+                "CREATE INDEX collated_ab ON collated(a,b);"
+                "CREATE INDEX collated_expr ON collated((a||'') COLLATE NOCASE);"
+                "INSERT INTO collated VALUES ('A','C'), ('A','a'), ('A','B'), ('a','b'), ('z','a');");
+
+    sqlite3_stmt *stmt = prepare(db,
+        "WITH c(x,y) AS MATERIALIZED (SELECT 'a' COLLATE NOCASE, 'b' COLLATE NOCASE)"
+        " SELECT t.rowid FROM c CROSS JOIN collated AS t INDEXED BY collated_ab"
+        " WHERE (c.x,c.y) < (t.a,t.b) ORDER BY t.rowid");
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 1);
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 5);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+
+    stmt = prepare(db,
+        "WITH c(x) AS MATERIALIZED (SELECT 'a' COLLATE NOCASE)"
+        " SELECT t.rowid FROM collated AS t INDEXED BY collated_expr"
+        " WHERE (t.a||'') IN (SELECT c.x FROM c) ORDER BY t.rowid");
+    for (int rowid = 1; rowid <= 4; ++rowid) {
+        assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == rowid);
+    }
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+
+    exec_ok(db, "CREATE TABLE case_sensitive(x TEXT COLLATE BINARY, y NUMERIC);"
+                "INSERT INTO case_sensitive VALUES ('a',2), ('a',3);"
+                "CREATE INDEX case_sensitive_xy ON case_sensitive(x COLLATE NOCASE,y);");
+    stmt = prepare(db,
+        "WITH c(x,y) AS MATERIALIZED (SELECT 'A' COLLATE NOCASE, 2)"
+        " SELECT t.y FROM c CROSS JOIN case_sensitive AS t INDEXED BY case_sensitive_xy"
+        " WHERE (c.x,c.y) < (t.x,t.y) ORDER BY t.y");
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 3);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+}
+
+int main(int argc, char **argv) {
+    sqlite3 *db = NULL, *peer = NULL;
+    sqlite3_stmt *stmt = NULL;
+    assert(argc == 2);
+    assert(sqlite3_open(argv[1], &db) == SQLITE_OK);
+    exec_ok(db, "CREATE TABLE t(x); INSERT INTO t VALUES(1), (2)");
+
+    for (int op = 0; op <= SQLITE_DBSTATUS_MAX; ++op) {
+        int value, peak;
+        sqlite3_int64 wide, wide_peak;
+        assert(sqlite3_db_status(db, op, &value, &peak, 0) == SQLITE_OK);
+        assert(sqlite3_db_status64(db, op, &wide, &wide_peak, 0) == SQLITE_OK);
+    }
+    assert(current(db, SQLITE_DBSTATUS_SCHEMA_USED, 1) > 0);
+    assert(current(db, SQLITE_DBSTATUS_CACHE_HIT, 1) > 0);
+    assert(current(db, SQLITE_DBSTATUS_CACHE_HIT, 0) == 0);
+    assert(current(db, SQLITE_DBSTATUS_CACHE_WRITE, 1) > 0);
+    assert(current(db, SQLITE_DBSTATUS_CACHE_WRITE, 0) == 0);
+    assert(current(db, SQLITE_DBSTATUS_STMT_USED, 0) == 0);
+    stmt = prepare(db, "SELECT x FROM t UNION ALL SELECT x FROM t");
+    assert(sqlite3_extended_result_codes(db, 1) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(current(db, SQLITE_DBSTATUS_STMT_USED, 1) > 0);
+    int dqs;
+    assert(sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, -1, &dqs) == SQLITE_OK);
+    assert(sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, !dqs, NULL) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ABORT_ROLLBACK);
+    assert(sqlite3_finalize(stmt) == SQLITE_ABORT_ROLLBACK);
+    assert(current(db, SQLITE_DBSTATUS_STMT_USED, 0) == 0);
+
+    assert(sqlite3_create_function(db, "active_stmt_bytes", 0, SQLITE_UTF8, NULL,
+                                   active_stmt_bytes, NULL, NULL) == SQLITE_OK);
+    stmt = prepare(db, "SELECT active_stmt_bytes()");
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_column_int64(stmt, 0) > 0);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+
+    assert(sqlite3_prepare(db, "INSERT INTO t VALUES(3)", -1, &stmt, NULL) == SQLITE_OK);
+    assert(sqlite3_open(argv[1], &peer) == SQLITE_OK);
+    exec_ok(peer, "CREATE TABLE another(y)");
+    assert(sqlite3_step(stmt) == SQLITE_ERROR);
+    assert(sqlite3_changes64(db) == 2);
+    assert(sqlite3_finalize(stmt) == SQLITE_SCHEMA);
+    assert(sqlite3_close(peer) == SQLITE_OK);
+
+    assert(sqlite3_create_function(db, "fail_returning", 0, SQLITE_UTF8, NULL,
+                                   fail_returning, NULL, NULL) == SQLITE_OK);
+    exec_ok(db, "BEGIN");
+    stmt = prepare(db, "INSERT INTO t VALUES(3) RETURNING fail_returning()");
+    assert(sqlite3_step(stmt) == SQLITE_ERROR);
+    assert(sqlite3_changes64(db) == 0);
+    assert(sqlite3_total_changes64(db) == 2);
+    assert(sqlite3_finalize(stmt) == SQLITE_ERROR);
+    exec_ok(db, "ROLLBACK");
+
+    exec_ok(db, "CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES('one');"
+                "SAVEPOINT outer_sp; SAVEPOINT inner_sp; ALTER TABLE docs RENAME TO renamed;"
+                "INSERT INTO renamed VALUES('two'); ROLLBACK TO inner_sp;"
+                "RELEASE inner_sp; RELEASE outer_sp");
+    stmt = prepare(db, "SELECT count(*) FROM docs");
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 1);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+
+    exec_ok(db, "PRAGMA temp_store=FILE; PRAGMA temp.cache_size=5; CREATE TEMP TABLE tmp(x);"
+                "WITH r(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM r WHERE i<32)"
+                "INSERT INTO tmp SELECT zeroblob(3500) FROM r");
+    assert(current(db, SQLITE_DBSTATUS_TEMPBUF_SPILL, 1) > 0);
+    assert(current(db, SQLITE_DBSTATUS_TEMPBUF_SPILL, 0) == 0);
+
+    assert(has_module(db, "fts3tokenize"));
+    const char *keep[] = {"fts4", NULL};
+    assert(sqlite3_drop_modules(db, keep) == SQLITE_OK);
+    assert(has_module(db, "fts4") && !has_module(db, "fts3tokenize"));
+    assert(sqlite3_prepare_v2(db, "SELECT * FROM fts3tokenize", -1, &stmt, NULL) == SQLITE_ERROR);
+    assert(strcmp(sqlite3_errmsg(db), "no such table: fts3tokenize") == 0);
+    assert(sqlite3_close(db) == SQLITE_OK);
+
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    check_transient_predicate_collations(db);
+    exec_ok(db, "CREATE TABLE t(x); INSERT INTO t VALUES(3), (4)");
+    assert(sqlite3_create_collation(db, "BINARY", SQLITE_UTF8, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_create_collation(db, "BINARY", SQLITE_UTF16LE, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_create_collation(db, "BINARY", SQLITE_UTF16BE, NULL, NULL) == SQLITE_OK);
+    stmt = prepare(db, "SELECT max(1,2), nullif(1,2), (SELECT max(x+0) FROM t)");
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_column_int(stmt, 0) == 2);
+    assert(sqlite3_column_int(stmt, 1) == 1);
+    assert(sqlite3_column_int(stmt, 2) == 4);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK);
+    assert(sqlite3_close(db) == SQLITE_OK);
+    return 0;
+}

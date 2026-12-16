@@ -799,7 +799,8 @@ unsafe extern "C" fn db_config(db: *mut sqlite3, op: c_int, list: *mut RawVaList
                 },
             )
         }
-        SQLITE_DBCONFIG_FP_DIGITS => Ok(()), // Upstream deliberately ignores this option.
+        // Upstream removed this option to avoid stale indexes.
+        SQLITE_DBCONFIG_FP_DIGITS => return SQLITE_ERROR,
         _ => Err(DbError::new(
             ResultCode::ERROR,
             "unsupported database configuration option",
@@ -834,4 +835,28 @@ unsafe extern "C" fn test_control(op: c_int, list: *mut RawVaList) -> c_int {
         _ => TestControl::Unknown,
     };
     part_02::sqlite3_test_control(control).unwrap_or_else(|error| error.code.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::{sqlite3_close, sqlite3_open};
+
+    #[test]
+    fn db_config_fp_digits_returns_error_without_writing_output() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let mut digits: c_int = -1;
+            let result = crate::sqlite3::sqlite3_db_config(
+                db,
+                SQLITE_DBCONFIG_FP_DIGITS,
+                17,
+                ptr::from_mut(&mut digits),
+            );
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(result, SQLITE_ERROR);
+            assert_eq!(digits, -1);
+        }
+    }
 }

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use core::global::SQLITE3_PENDING_BYTE;
+use core::status::PagerEvent;
 use core::sqliteint::{
     BackupObserver, BusyHandler, CheckpointMode, CheckpointOutcome, DbError, DbResult, FileName,
     InterruptFlag, ResultCode, SavepointOp,
@@ -363,6 +364,7 @@ pub(crate) trait Pager: Send {
     fn is_readonly(&self) -> bool;
     fn data_version(&self) -> u32;
     fn memory_used(&self) -> i32;
+    fn cache_stat(&mut self, event: PagerEvent, reset: bool) -> u32;
     fn filename(&self, null_if_memdb: bool) -> Option<&FileName>;
     /// Alternate pager implementations may not support shared filenames.
     fn filename_handle(&self) -> Option<Arc<PagerFilenames>> {

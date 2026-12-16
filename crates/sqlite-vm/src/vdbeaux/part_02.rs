@@ -982,6 +982,10 @@ impl StatementMetadata {
         self.count_changes = true;
     }
 
+    pub fn clear_count_changes(&mut self) {
+        self.count_changes = false;
+    }
+
     /// Call at completed finalization, after the outcome of commit/rollback
     /// is known. `None` preserves both counters; `Some(0)` publishes a zero
     /// last-statement count, including when counted changes were rolled back.

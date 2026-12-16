@@ -232,14 +232,14 @@ pub trait PagerStatus {
 /// The host lends its live state under connection admission. No schema, pager
 /// or statement is destroyed just to measure it.
 pub trait ConnectionStatus {
-    type Pager: PagerStatus;
-
     fn lookaside_status(&mut self, reset: bool) -> (u32, u32);
     fn lookaside_event(&mut self, event: LookasideEvent, reset: bool) -> u32;
-    fn with_btrees_locked<T>(&mut self, with: impl FnOnce(&mut Self) -> T) -> T;
-    fn pagers(&mut self) -> impl Iterator<Item = &mut Self::Pager>;
-    fn temp_pager(&mut self) -> Option<&mut Self::Pager>;
-    fn schema_allocations(&self, measure: &mut AllocationMeasure<'_>);
+    fn visit_pagers(
+        &mut self,
+        temp_only: bool,
+        visit: impl FnMut(&mut dyn PagerStatus),
+    ) -> DbResult<()>;
+    fn schema_allocations(&self, measure: &mut AllocationMeasure<'_>) -> DbResult<()>;
     fn statement_allocations(&self, measure: &mut AllocationMeasure<'_>);
     fn deferred_fk_counts(&self) -> (i64, i64);
     fn temp_spill_bytes(&mut self, reset: bool) -> u64;
@@ -281,24 +281,22 @@ pub fn sqlite3_db_status64(
             return Ok((0, db.lookaside_event(event, reset).into()));
         }
         SQLITE_DBSTATUS_CACHE_USED | SQLITE_DBSTATUS_CACHE_USED_SHARED => {
-            db.with_btrees_locked(|db| {
-                db.pagers()
-                    .map(|pager| {
-                        let bytes = pager.memory_used();
-                        i64::from(if op == SQLITE_DBSTATUS_CACHE_USED_SHARED {
-                            bytes / pager.connection_count().get()
-                        } else {
-                            bytes
-                        })
-                    })
-                    .sum()
-            })
+            let mut total = 0;
+            db.visit_pagers(false, |pager| {
+                let bytes = pager.memory_used();
+                total += i64::from(if op == SQLITE_DBSTATUS_CACHE_USED_SHARED {
+                    bytes / pager.connection_count().get()
+                } else {
+                    bytes
+                });
+            })?;
+            total
         }
-        SQLITE_DBSTATUS_SCHEMA_USED => db.with_btrees_locked(|db| {
+        SQLITE_DBSTATUS_SCHEMA_USED => {
             let mut measure = AllocationMeasure::new(global_heap());
-            db.schema_allocations(&mut measure);
+            db.schema_allocations(&mut measure)?;
             i64::from(measure.bytes())
-        }),
+        }
         SQLITE_DBSTATUS_STMT_USED => {
             let mut measure = AllocationMeasure::new(global_heap());
             db.statement_allocations(&mut measure);
@@ -311,14 +309,18 @@ pub fn sqlite3_db_status64(
                 SQLITE_DBSTATUS_CACHE_WRITE => PagerEvent::Write,
                 _ => PagerEvent::Spill,
             };
-            db.pagers().fold(0u64, |total, pager| {
-                total.wrapping_add(u64::from(pager.cache_stat(event, reset)))
-            }) as i64
+            let mut total = 0u64;
+            db.visit_pagers(false, |pager| {
+                total = total.wrapping_add(u64::from(pager.cache_stat(event, reset)));
+            })?;
+            total as i64
         }
         SQLITE_DBSTATUS_TEMPBUF_SPILL => {
-            let temp = db.temp_pager().map_or(0, |pager| {
-                u64::from(pager.cache_stat(PagerEvent::Write, reset)) * u64::from(pager.page_size())
-            });
+            let mut temp = 0;
+            db.visit_pagers(true, |pager| {
+                temp = u64::from(pager.cache_stat(PagerEvent::Write, reset))
+                    * u64::from(pager.page_size());
+            })?;
             temp.wrapping_add(db.temp_spill_bytes(reset)) as i64
         }
         SQLITE_DBSTATUS_DEFERRED_FKS => {
@@ -515,31 +517,29 @@ mod tests {
         pagers: [Pager; 2],
         lookaside: Lookaside,
         spill: u64,
-        lock_entries: u32,
     }
 
     impl ConnectionStatus for Db {
-        type Pager = Pager;
-
         fn lookaside_status(&mut self, reset: bool) -> (u32, u32) {
             lookaside_status(&mut self.lookaside, reset)
         }
         fn lookaside_event(&mut self, event: LookasideEvent, reset: bool) -> u32 {
             lookaside_event(&mut self.lookaside, event, reset)
         }
-        fn with_btrees_locked<T>(&mut self, with: impl FnOnce(&mut Self) -> T) -> T {
-            self.lock_entries += 1;
-            with(self)
+        fn visit_pagers(
+            &mut self,
+            temp_only: bool,
+            mut visit: impl FnMut(&mut dyn PagerStatus),
+        ) -> DbResult<()> {
+            for pager in &mut self.pagers[usize::from(temp_only)..] {
+                visit(pager);
+            }
+            Ok(())
         }
-        fn pagers(&mut self) -> impl Iterator<Item = &mut Pager> {
-            self.pagers.iter_mut()
-        }
-        fn temp_pager(&mut self) -> Option<&mut Pager> {
-            self.pagers.get_mut(1)
-        }
-        fn schema_allocations(&self, measure: &mut AllocationMeasure<'_>) {
+        fn schema_allocations(&self, measure: &mut AllocationMeasure<'_>) -> DbResult<()> {
             measure.add_hash_entries(2, 9);
             measure.add_bytes(16);
+            Ok(())
         }
         fn statement_allocations(&self, measure: &mut AllocationMeasure<'_>) {
             measure.add_bytes(24);
@@ -575,7 +575,6 @@ mod tests {
             ],
             lookaside: Lookaside::default(),
             spill: 0x8000_0000 + 7,
-            lock_entries: 0,
         };
         assert_eq!(
             sqlite3_db_status64(&mut db, SQLITE_DBSTATUS_CACHE_USED_SHARED, true).unwrap(),
@@ -593,7 +592,6 @@ mod tests {
             sqlite3_db_status64(&mut db, SQLITE_DBSTATUS_STMT_USED, false).unwrap(),
             (24, 0)
         );
-        assert_eq!(db.lock_entries, 3);
         assert_eq!(
             sqlite3_db_status(&mut db, SQLITE_DBSTATUS_TEMPBUF_SPILL, true).unwrap(),
             (8199, 0)

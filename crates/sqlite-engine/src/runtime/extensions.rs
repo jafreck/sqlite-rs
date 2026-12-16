@@ -43,12 +43,6 @@ impl Lifecycle {
         }
     }
 
-    pub(super) fn module_names(&self) -> impl Iterator<Item = &[u8]> {
-        self.modules
-            .iter()
-            .map(|registration| registration.name.as_ref())
-    }
-
     pub(super) fn fts3_registry(&self, name: &[u8]) -> Option<Fts3SharedRegistry> {
         self.modules
             .iter()

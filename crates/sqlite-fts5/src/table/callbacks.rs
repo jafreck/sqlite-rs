@@ -13,7 +13,7 @@ use crate::spine::{
     Fts5Token, Fts5TokenCallback, Fts5TokenizeInput, Fts5TokenizeMode, Fts5Tokenizer,
     Fts5TokenizerFactory, Fts5TransactionOp,
 };
-use crate::storage::{Fts5Storage, Fts5StorageContext};
+use crate::storage::{Fts5ShadowDdl, Fts5Storage, Fts5StorageContext, Fts5StorageTokenizerLoader};
 use crate::tokenize::{is_trigram_tokenizer, pattern_for_tokenizer, tokenizer_init};
 use crate::types::{
     fts5_pos2column, fts5_pos2offset, Fts5Api, Fts5AuxiliaryRegistration, Fts5Buffer,
@@ -900,21 +900,33 @@ impl Fts5CallbackTable<'_> {
         &mut self,
         work: impl FnOnce(&mut Fts5StorageContext<'_>, &mut Fts5Index, &mut Fts5Storage) -> DbResult<T>,
     ) -> DbResult<T> {
+        let registry = self.registry;
+        self.with_storage_loader(&mut |name, args| registry.load_tokenizer(name, args), work)
+    }
+
+    pub(super) fn with_storage_loader<T>(
+        &mut self,
+        load_tokenizer: &mut Fts5StorageTokenizerLoader<'_>,
+        work: impl FnOnce(&mut Fts5StorageContext<'_>, &mut Fts5Index, &mut Fts5Storage) -> DbResult<T>,
+    ) -> DbResult<T> {
         work(
             &mut Fts5StorageContext {
                 host: self.host,
                 config: &mut self.table.config,
                 state: self.state,
                 locale_header: self.registry.locale_header(),
-                load_tokenizer: &mut |name, args| self.registry.load_tokenizer(name, args),
+                load_tokenizer,
             },
             &mut self.table.index,
             &mut self.table.storage,
         )
     }
 
-    pub fn rename(&mut self, name: &[u8]) -> DbResult<()> {
-        self.with_storage(|ctx, index, storage| storage.rename(ctx, index, name))
+    pub fn prepare_rename(&mut self, name: &[u8]) -> DbResult<Fts5ShadowDdl> {
+        self.table
+            .storage
+            .sync(&mut self.table.index, &mut self.table.config, self.host)?;
+        Fts5ShadowDdl::rename(&self.table.config, self.state, name)
     }
 
     /// An integrity report may be returned with SQLITE_OK. Non-corruption
@@ -2859,7 +2871,7 @@ mod tests {
 
     #[test]
     fn rejected_update_trips_private_phrase_scans_on_the_same_table_only() {
-        use crate::table::cursor::fts5_update;
+        use crate::table::cursor::{fts5_update, Fts5UpdateError};
         use core::sqliteint::ConflictAction;
 
         let registry = registry(0);
@@ -2885,7 +2897,11 @@ mod tests {
         );
         let n = null.callback_value();
         let args = [n, n, n, command.callback_value(), n];
-        let error = fts5_update(&mut table, &args, ConflictAction::Abort, []).unwrap_err();
+        let Fts5UpdateError::Diagnostic(error) =
+            fts5_update(&mut table, &args, ConflictAction::Abort, []).unwrap_err()
+        else {
+            panic!("expected an FTS5 diagnostic");
+        };
         assert_eq!(error.code, ResultCode::ERROR);
         assert_eq!(
             error.message_bytes(),

@@ -5,12 +5,12 @@ use std::{mem, num::NonZeroU32, ops::Range, rc::Rc};
 
 use core::global::SQLITE3_CONFIG;
 use core::sqliteint::{
-    Affinity, Bitmask, CollationHost, ConflictAction, ConnectionFlags, CursorId, DbError, DbId,
-    DbResult, Expr, ExprArguments, ExprDetail, ExprFlags, ExprList, ExprLiteral, ExprOp,
-    ExprOrigin, FrameBound, Index, IndexId, IndexKind, IndexedColumn, IndexedExpr, JoinType,
-    KeyCollation, LogEst, Optimization, Parse, ResultCode, Select, SelectFlags, SortFlags,
-    SourceArguments, SourceBinding, SrcItem, TableFlags, TableId, VirtualTableId, WalkControl,
-    WhereFlags, Window, TOPBIT, XN_EXPR, XN_ROWID,
+    Affinity, Bitmask, ConflictAction, ConnectionFlags, CursorId, DbError, DbId, DbResult, Expr,
+    ExprArguments, ExprDetail, ExprFlags, ExprList, ExprLiteral, ExprOp, ExprOrigin, FrameBound,
+    Index, IndexId, IndexKind, IndexedColumn, IndexedExpr, JoinType, KeyCollation, LogEst,
+    Optimization, Parse, ResultCode, Select, SelectFlags, SortFlags, SourceArguments,
+    SourceBinding, SrcItem, Table, TableFlags, TableId, VirtualTableId, WalkControl, WhereFlags,
+    Window, TOPBIT, XN_EXPR, XN_ROWID,
 };
 use core::util::{log_est, log_est_add, log_est_from_double};
 use core::vdbemem::{ValueEnvironment, ValueRef, ValueSettings};
@@ -21,7 +21,8 @@ use syntax::parse::{
 };
 
 use crate::expr::ast_affinity::{
-    comparison_collation_for_transient_table, expr_vector_size, original_opcode,
+    expr_vector_size, original_opcode, with_binary_comparison_collation_name,
+    with_binary_comparison_collation_scoped,
 };
 use crate::expr::emit::ExprEmitServices;
 use crate::expr::matching_aggregates::{
@@ -979,74 +980,54 @@ fn vector_field(expr: &Expr, field: usize) -> Option<&Expr> {
     }
 }
 
-fn binary_collation<'expr, T>(
+fn binary_collation<T>(
     context: &mut CompileContext<'_, '_, '_>,
-    lhs: Option<&'expr Expr>,
-    rhs: Option<&'expr Expr>,
+    lhs: Option<&Expr>,
+    rhs: Option<&Expr>,
     commuted: bool,
-    output: impl FnOnce(&[u8]) -> DbResult<T>,
+    output: impl FnMut(&[u8]) -> DbResult<T>,
 ) -> DbResult<T> {
-    context.with_collations(|parse, host| {
-        resolve_binary_collation(parse, host, lhs, rhs, commuted, output)
-    })
-}
-
-fn resolve_binary_collation<'expr, T>(
-    parse: &mut Parse<'_>,
-    host: &mut dyn CollationHost,
-    mut lhs: Option<&'expr Expr>,
-    mut rhs: Option<&'expr Expr>,
-    commuted: bool,
-    output: impl FnOnce(&[u8]) -> DbResult<T>,
-) -> DbResult<T> {
-    if commuted {
-        mem::swap(&mut lhs, &mut rhs);
-    }
-    match (lhs, rhs) {
-        (Some(lhs), Some(rhs)) => output(host.binary_compare_coll_seq(parse, lhs, rhs)?.name),
-        (Some(expr), None) | (None, Some(expr)) => output(
-            host.expr_coll_seq(parse, expr)?
-                .map_or(BINARY, |seq| seq.name),
-        ),
-        (None, None) => output(BINARY),
-    }
+    let (lhs, rhs) = if commuted { (rhs, lhs) } else { (lhs, rhs) };
+    with_binary_comparison_collation_name(context, lhs, rhs, output)
 }
 
 fn term_collation<T>(
     context: &mut CompileContext<'_, '_, '_>,
     expr: &Expr,
-    output: impl FnOnce(&[u8]) -> DbResult<T>,
+    output: impl FnMut(&[u8]) -> DbResult<T>,
 ) -> DbResult<T> {
-    let local = comparison_collation_for_transient_table(context, expr)?;
-    context.edit_parse(|parse, host| {
-        resolve_term_collation(parse, host, local.as_ref().unwrap_or(expr), output)
+    context.edit_parse_with_transient_tables(|parse, host, tables| {
+        resolve_term_collation(parse, host, tables, expr, output)
     })
 }
 
 fn resolve_term_collation<T>(
     parse: &mut Parse<'_>,
     host: &mut dyn CompileHost,
+    tables: &[Option<Table>],
     expr: &Expr,
-    output: impl FnOnce(&[u8]) -> DbResult<T>,
+    mut output: impl FnMut(&[u8]) -> DbResult<T>,
 ) -> DbResult<T> {
-    let lhs = expr.left.as_deref();
-    if lhs.is_none() {
+    let Some(lhs) = expr.left.as_deref() else {
         return output(BINARY);
-    }
-    if lhs.is_some_and(|lhs| original_opcode(lhs) == TK_VECTOR) && opcode(expr) != TK_IN {
-        return resolve_binary_collation(
-            parse,
-            host.collations(),
-            lhs.and_then(|e| vector_field(e, 0)),
-            expr.right
-                .as_deref()
-                .filter(|e| original_opcode(e) != TK_SELECT)
+    };
+    let rhs = expr.right.as_deref();
+    let (lhs, rhs) = if original_opcode(lhs) == TK_VECTOR && opcode(expr) != TK_IN {
+        (
+            vector_field(lhs, 0),
+            rhs.filter(|e| original_opcode(e) != TK_SELECT)
                 .and_then(|e| vector_field(e, 0)),
-            expr.flags.contains(ExprFlags::COMMUTED),
-            output,
-        );
-    }
-    output(host.collations().expr_compare_coll_seq(parse, expr)?.name)
+        )
+    } else {
+        (Some(lhs), rhs)
+    };
+    let (lhs, rhs) = if expr.flags.contains(ExprFlags::COMMUTED) {
+        (rhs, lhs)
+    } else {
+        (lhs, rhs)
+    };
+    with_binary_comparison_collation_scoped(parse, host, tables, lhs, rhs, |seq| output(seq.name))?
+        .map_or_else(|| output(BINARY), Ok)
 }
 
 fn key_collation(index: &Index, slot: usize) -> DbResult<&[u8]> {
@@ -2655,7 +2636,9 @@ impl Enumeration<'_, '_, '_, '_, '_> {
             input.instance,
             request,
             |index| Ok(expr(index)?.right.as_deref()),
-            |index, parse, host| resolve_term_collation(parse, host, expr(index)?, copy_bytes),
+            |index, parse, host, tables| {
+                resolve_term_collation(parse, host, tables, expr(index)?, copy_bytes)
+            },
         );
         let reply = match plan {
             Ok(plan) => virtual_plan(scan, input, constraints, plan)?,

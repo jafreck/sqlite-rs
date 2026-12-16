@@ -1,7 +1,7 @@
 //! Storage and iteration contract for SQLite's case-insensitive schema hash.
 
 use crate::fault::with_benign_malloc;
-use crate::malloc::{global_heap, Allocation};
+use crate::malloc::{global_heap, Allocation, AllocationMeasure};
 use crate::sqliteint::{DbError, SQLITE_MALLOC_SOFT_LIMIT};
 use crate::util::{str_i_cmp, terminated};
 
@@ -70,6 +70,16 @@ impl<T> Hash<T> {
 
     pub fn iter(&self) -> impl Iterator<Item = &HashElem<T>> {
         std::iter::successors(self.first(), |elem| self.next(elem))
+    }
+
+    pub fn measure_allocations(&self, measure: &mut AllocationMeasure<'_>) {
+        if let Some(buckets) = &self.bucket_allocation {
+            measure.add(buckets);
+        }
+        for entry in self.iter() {
+            measure.add(&entry.allocation);
+            measure.add_bytes(entry.key.len() as i32);
+        }
     }
 
     fn element_mut(&mut self, id: HashElemId) -> &mut HashElem<T> {

@@ -34,10 +34,11 @@ use core::sqliteint::{
     KeyInfo, ResultCode, Schema, UnpackedRecord, Value,
 };
 use core::util::put_varint;
+use core::status::{PagerEvent, PagerStatus};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt::{self, Write};
-use std::num::NonZeroU32;
+use std::num::{NonZeroI32, NonZeroU32};
 use std::sync::Arc;
 
 fn misuse(message: &'static str) -> DbError {
@@ -564,6 +565,46 @@ pub fn pager_diagnostics(tree: &Btree, guard: &BtreeGuard<'_>) -> DbResult<Pager
             is_readonly: pager.is_readonly(),
             is_memdb: pager.is_memdb(),
         })
+    })
+}
+
+struct BtreePagerStatus<'a> {
+    pager: &'a mut dyn crate::pager::Pager,
+    connections: NonZeroI32,
+    page_size: u32,
+}
+
+impl PagerStatus for BtreePagerStatus<'_> {
+    fn memory_used(&self) -> i32 {
+        self.pager.memory_used()
+    }
+
+    fn connection_count(&self) -> NonZeroI32 {
+        self.connections
+    }
+
+    fn page_size(&self) -> u32 {
+        self.page_size
+    }
+
+    fn cache_stat(&mut self, event: PagerEvent, reset: bool) -> u32 {
+        self.pager.cache_stat(event, reset)
+    }
+}
+
+pub fn with_pager_status(
+    tree: &Btree,
+    guard: &BtreeGuard<'_>,
+    visit: impl FnOnce(&mut dyn PagerStatus),
+) -> DbResult<()> {
+    with_tree(tree, guard, |shared| {
+        visit(&mut BtreePagerStatus {
+            pager: shared.pager.as_mut(),
+            connections: NonZeroI32::new(i32::try_from(connection_count(tree)).unwrap_or(i32::MAX))
+                .expect("an attached B-tree has a connection"),
+            page_size: shared.geometry.page_size().get(),
+        });
+        Ok(())
     })
 }
 

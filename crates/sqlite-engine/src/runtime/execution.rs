@@ -39,7 +39,7 @@ use vm::vdbe::{
 };
 use vm::vdbeapi::StatementHost;
 use vm::vdbeaux::part_01::{
-    self as vdbeaux, CommitDatabase, CommitServices, PreparedCode, SuperJournalCollision,
+    self as vdbeaux, CommitDatabase, CommitServices, PreparedCode, ReadyStatement, SuperJournalCollision,
     SuperJournalFile,
 };
 use vm::vdbeaux::part_02::{
@@ -55,7 +55,7 @@ pub(super) struct NativeVm<'a, 'guard> {
     journal: bool,
     reader: bool,
     writer: bool,
-    metadata: StatementMetadata,
+    pub(super) metadata: StatementMetadata,
     pub(super) was_active: bool,
     entering: bool,
     transaction: Option<TransactionState>,
@@ -960,11 +960,11 @@ impl VmHost for NativeVm<'_, '_> {
                     closed_savepoints = true;
                     rolled_back = true;
                 }
-                rolled_back |= rollback_statement;
             } else if let Some(slot) = self.runtime.slot(self.id) {
                 self.runtime.statements[slot].journal_deferred = None;
             }
         }
+        rolled_back |= rollback_statement;
         if !closed_savepoints {
             if let Some(change) = autocommit_change {
                 change.finish(
@@ -1011,13 +1011,8 @@ impl VmHost for NativeVm<'_, '_> {
                 registry,
                 mut context,
             } = CollationContextParts::new(db);
-            let resolved = registry.sqlite3_get_coll_seq(
-                &mut Parse::default(),
-                &mut context,
-                encoding,
-                name,
-            )?;
-            return Ok((Some(resolved), None, clock));
+            let resolved = registry.function_collation(&mut context, encoding, name)?;
+            return Ok((resolved, None, clock));
         }
         Ok((None, Some(db as &mut dyn FunctionHost), clock))
     }
@@ -1123,6 +1118,7 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn virtual_rename(&mut self, id: VirtualTableId, name: &[u8]) -> DbResult<()> {
+        self.sync_transaction();
         let instance = self.runtime.vtab_instance(id)?;
         // Shadow-table DDL can drain schema disconnects while xRename still owns the instance state.
         vtab::sqlite3_vtab_lock(self.runtime, id)?;
@@ -1140,6 +1136,7 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn virtual_integrity(&mut self, _: DbId, table: TableId, flags: i32) -> DbResult<Option<Vec<u8>>> {
+        self.sync_transaction();
         let Some(id) = vtab::sqlite3_get_vtable(self.runtime, table) else {
             return Ok(None);
         };
@@ -1183,6 +1180,7 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn virtual_filter(&mut self, id: VirtualCursorId, index: i32, plan: Option<&[u8]>, args: &mut [Mem<'static>]) -> DbResult<()> {
+        self.sync_transaction();
         if self.scoped_cursor(id).is_some() {
             let source = self.scoped_source.as_deref_mut().ok_or_else(super::invalid_stmt)?;
             let step = self.runtime.with_vtab_callback(|runtime| source.rewind(runtime))?;
@@ -1200,6 +1198,7 @@ impl VmHost for NativeVm<'_, '_> {
         args: &mut [Mem<'static>],
         read: &mut VirtualInRun<'_>,
     ) -> DbResult<()> {
+        self.sync_transaction();
         let mut cursor = self.runtime.take_vtab_cursor(id)?;
         let result =
             cursor.filter_with_in(&mut VtabFilterScope { host: self, read }, index, plan, args);
@@ -1208,6 +1207,7 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn virtual_next(&mut self, id: VirtualCursorId) -> DbResult<()> {
+        self.sync_transaction();
         if self.scoped_cursor(id).is_some() {
             let source = self.scoped_source.as_deref_mut().ok_or_else(super::invalid_stmt)?;
             let step = self.runtime.with_vtab_callback(|runtime| source.next(runtime))?;
@@ -1218,6 +1218,7 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn virtual_eof(&mut self, id: VirtualCursorId) -> DbResult<bool> {
+        self.sync_transaction();
         if let Some(eof) = self.scoped_cursor(id) {
             return Ok(eof);
         }
@@ -1225,6 +1226,7 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn virtual_rowid(&mut self, id: VirtualCursorId) -> DbResult<i64> {
+        self.sync_transaction();
         if self.scoped_cursor(id).is_some() {
             return self.scoped_source.as_deref().ok_or_else(super::invalid_stmt)?.rowid();
         }
@@ -1232,6 +1234,7 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn virtual_column(&mut self, id: VirtualCursorId, column: i32, no_change: bool, output: &mut Mem<'static>) -> DbResult<()> {
+        self.sync_transaction();
         if self.scoped_cursor(id).is_some() {
             let column = usize::try_from(column).map_err(|_| super::invalid_column())?;
             let source = self.scoped_source.as_deref_mut().ok_or_else(super::invalid_stmt)?;
@@ -1243,6 +1246,7 @@ impl VmHost for NativeVm<'_, '_> {
     }
 
     fn close_virtual_cursor_with_status(&mut self, id: VirtualCursorId) -> DbResult<ResultCode> {
+        self.sync_transaction();
         if self.scoped_cursor(id).is_some() {
             let source = self.scoped_source.as_deref_mut().ok_or_else(super::invalid_stmt)?;
             let i = self.runtime.slot(self.id).expect("executing statement");
@@ -1429,17 +1433,22 @@ impl StatementHost for NativeVm<'_, '_> {
         let guard = TreeScope::selected(self.scope.admission, self.runtime, mask)?;
         self.scope.guard = Some(guard);
         self.scope.mask = mask;
+        Ok(compiled)
+    }
+
+    fn program_replaced(&mut self, code: &ReadyStatement) {
+        let program = code.vm.program();
         if let Some(i) = self.runtime.slot(self.id) {
             self.runtime.db.statements[i] = StatementExpiration::Current;
-            self.runtime.statements[i].databases = compiled.program.metadata().databases;
+            self.runtime.statements[i].databases = program.metadata().databases;
+            self.runtime.statements[i].checked_out_memory = code.vm.statement_memory();
         }
         // Retire the halted program's counts before using the replacement's flags.
         self.account_continuation(None);
-        self.reader = compiled.program.is_reader();
-        self.writer = !compiled.program.read_only();
-        self.metadata = compiled.metadata;
-        self.journal = compiled.uses_statement_journal;
-        Ok(compiled)
+        self.reader = program.is_reader();
+        self.writer = !program.read_only();
+        self.metadata = code.metadata;
+        self.journal = code.uses_statement_journal;
     }
     fn display_p4(&mut self, operand: &P4) -> DbResult<Option<Vec<u8>>> {
         match operand {
@@ -1524,6 +1533,7 @@ impl TransactionCursorServices for NativeVm<'_, '_> {
             Some(&mut cookie),
             transaction::BeginOptions {
                 savepoints,
+                journal_in_memory: super::super::sqlite3_temp_in_memory(connection.temp_store),
                 reset_database: connection.flags.contains(ConnectionFlags::RESET_DATABASE),
                 writable_schema: connection.flags.contains(ConnectionFlags::WRITE_SCHEMA),
                 busy: Some(&mut connection.busy),
@@ -1563,6 +1573,7 @@ impl TransactionCursorServices for NativeVm<'_, '_> {
             .is_some_and(|i| self.runtime.db.statements[i] == StatementExpiration::Immediate)
     }
     fn expire_on_schema_mismatch(&mut self) {
+        self.metadata.clear_count_changes();
         if let Err(error) = self.expire_statements(true, false) {
             report(&error);
         }
@@ -1674,6 +1685,7 @@ impl SorterHost for NativeVm<'_, '_> {
                 small_malloc: global.small_malloc,
                 core_mutex: global.core_mutex,
                 worker_threads: self.runtime.db.limits[11] as u32,
+                spill_counter: Some(self.runtime.temp_spill.clone()),
                 ..Default::default()
             }
         };

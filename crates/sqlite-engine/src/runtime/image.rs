@@ -166,6 +166,12 @@ impl ConnectionRuntime {
         let old = self.db.trees[id.index()]
             .replace(replacement)
             .expect("existing schema B-tree");
+        let eponymous = if id == DbId::MAIN {
+            // Eponymous tables still refer to the replaced main schema.
+            crate::vtab::sqlite3_vtab_eponymous_table_clear_all(self)
+        } else {
+            Ok(())
+        };
         StatementExpiration::expire_all(&mut self.db.statements, true);
         if let Err(error) = close_btree_with_schema(
             &mut self.db.locks,
@@ -176,7 +182,7 @@ impl ConnectionRuntime {
         ) {
             super::super::report(&error);
         }
-        Ok(())
+        eponymous
     }
 }
 
@@ -184,6 +190,53 @@ impl ConnectionRuntime {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use storage::memdb::DeserializeFlags;
+
+    #[test]
+    fn deserializing_main_reconnects_eponymous_virtual_tables() {
+        let mut runtime = ConnectionRuntime::open(Some(b":memory:"))
+            .connection
+            .unwrap();
+        runtime
+            .exec(
+                Some(b"CREATE TABLE documents(body); INSERT INTO documents VALUES('[42]');"),
+                None,
+            )
+            .unwrap();
+        let mut size = -1;
+        let Some(SerializedBytes::Owned(bytes)) = runtime
+            .serialize(None, SerializeMode::Copy, &mut size)
+            .unwrap()
+        else {
+            panic!("expected serialized database image");
+        };
+        runtime
+            .exec(Some(b"UPDATE documents SET body = '[7]'"), None)
+            .unwrap();
+
+        let read_values = |runtime: &mut ConnectionRuntime| {
+            let mut rows = Vec::new();
+            runtime
+                .exec(
+                    Some(b"SELECT j.value FROM documents AS d, json_each(d.body) AS j"),
+                    Some(&mut |_, _, row| {
+                        rows.push(row.unwrap()[0].clone().unwrap());
+                        false
+                    }),
+                )
+                .unwrap();
+            rows
+        };
+        assert_eq!(read_values(&mut runtime), [b"7"]);
+        runtime
+            .deserialize(
+                None,
+                MemImage::new(bytes, size, DeserializeFlags::READ_ONLY).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(read_values(&mut runtime), [b"42"]);
+        assert_eq!(runtime.close(), ResultCode::OK);
+    }
 
     #[test]
     fn serialization_obeys_the_page_count_pragma_authorizer() {

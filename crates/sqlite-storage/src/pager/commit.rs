@@ -15,7 +15,6 @@ use core::sqliteint::{
     InterruptFlag, ResultCode, SavepointOp,
 };
 use core::sqlitelimit::SQLITE_MAX_PAGE_SIZE;
-#[cfg(test)]
 use core::status::PagerEvent;
 use core::util::fault_sim;
 use std::ffi::OsStr;
@@ -691,17 +690,17 @@ impl PagerAccess {
         i32::try_from(total).unwrap_or(i32::MAX)
     }
 
-    #[cfg(test)]
-    pub fn cache_stat(&mut self, event: PagerEvent, reset: bool, total: &mut u64) {
+    pub fn cache_stat(&mut self, event: PagerEvent, reset: bool) -> u32 {
         let counter = match event {
             PagerEvent::Hit => &mut self.hits,
             PagerEvent::Miss => &mut self.misses,
             PagerEvent::Write => &mut self.writes,
             PagerEvent::Spill => &mut self.spills,
         };
-        *total = total.wrapping_add(u64::from(*counter as u32));
         if reset {
-            *counter = 0;
+            std::mem::take(counter) as u32
+        } else {
+            *counter as u32
         }
     }
 }
@@ -1015,9 +1014,9 @@ mod tests {
     }
 
     #[test]
-    fn cache_stat_wraps_before_accumulating_and_resets_only_the_requested_counter() {
+    fn cache_stat_wraps_to_u32_and_resets_only_the_requested_counter() {
         if !isolated_cache_test(
-            "cache_stat_wraps_before_accumulating_and_resets_only_the_requested_counter",
+            "cache_stat_wraps_to_u32_and_resets_only_the_requested_counter",
         ) {
             return;
         }
@@ -1025,15 +1024,11 @@ mod tests {
         let mut pager = open(&name(b":memory:"), PAGER_MEMORY, &mut ops);
         pager.hits = u64::from(u32::MAX) + 1;
         pager.spills = pager.hits + 3;
-        let mut total = 91;
-        pager.cache_stat(PagerEvent::Hit, false, &mut total);
-        assert_eq!(total, 91);
-        pager.cache_stat(PagerEvent::Spill, true, &mut total);
-        assert_eq!(total, 94);
-        pager.cache_stat(PagerEvent::Spill, false, &mut total);
-        assert_eq!(total, 94);
+        assert_eq!(pager.cache_stat(PagerEvent::Hit, false), 0);
+        assert_eq!(pager.cache_stat(PagerEvent::Spill, true), 3);
+        assert_eq!(pager.cache_stat(PagerEvent::Spill, false), 0);
         assert_eq!(pager.hits, u64::from(u32::MAX) + 1);
-        pager.cache_stat(PagerEvent::Hit, true, &mut total);
+        assert_eq!(pager.cache_stat(PagerEvent::Hit, true), 0);
         assert_eq!(pager.hits, 0);
     }
 

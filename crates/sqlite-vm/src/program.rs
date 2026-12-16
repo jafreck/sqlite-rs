@@ -1,4 +1,4 @@
-use std::{mem, num::NonZeroU16, ops::RangeInclusive, sync::Arc};
+use std::{mem, num::NonZeroU16, ops::RangeInclusive, sync::{Arc, OnceLock}};
 
 use core::sqliteint::{
     Affinity, DbError, DbId, DbMask, DbResult, Encoding, Expr, FuncDef, IndexId, KeyInfo, LogEst,
@@ -208,6 +208,7 @@ pub struct Program {
     linked_root: bool,
     read_only: bool,
     is_reader: bool,
+    statement_memory: OnceLock<usize>,
 }
 
 impl Program {
@@ -240,12 +241,11 @@ impl Program {
     }
 
     pub(crate) fn statement_memory(&self) -> usize {
-        self.metadata
-            .subprograms
-            .iter()
-            .fold(self.local_memory(), |bytes, child| {
+        *self.statement_memory.get_or_init(|| {
+            self.metadata.subprograms.iter().fold(self.local_memory(), |bytes, child| {
                 bytes.saturating_add(child.program.local_memory())
             })
+        })
     }
 
     fn local_memory(&self) -> usize {
@@ -656,6 +656,7 @@ impl ProgramBuilder {
             linked_root: false,
             read_only,
             is_reader,
+            statement_memory: OnceLock::new(),
         })
     }
 }

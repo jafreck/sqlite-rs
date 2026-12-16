@@ -22,7 +22,7 @@ use compiler::pragma::descriptors::invalidate_temp_storage;
 use compiler::whereint::{ComparisonCollation, VtabPlanAttempt};
 use compiler::{CatalogSchema, CompileHost, SchemaObject};
 use core::global::SQLITE3_CONFIG;
-use core::malloc::ConnectionMemory;
+use core::malloc::{AllocationMeasure, ConnectionMemory};
 use core::printf::ErrorOffset;
 use core::sqliteint::*;
 use core::sqlitelimit::SQLITE_LIMIT_WORKER_THREADS;
@@ -108,6 +108,81 @@ impl Catalog {
         Self {
             memory: Some(memory),
             ..Self::default()
+        }
+    }
+
+    /// Estimate live schema objects without clearing the catalog or charging
+    /// unused arena slots to objects that have already been dropped.
+    pub(super) fn measure_allocations(&self, measure: &mut AllocationMeasure<'_>) {
+        fn buffer<T>(items: &Vec<T>) -> i32 {
+            (items.capacity() * size_of::<T>()) as i32
+        }
+
+        for schema in [&self.main, &self.temp]
+            .into_iter()
+            .chain(self.attached.iter().map(|(_, schema)| schema))
+        {
+            schema.tables.measure_allocations(measure);
+            schema.indexes.measure_allocations(measure);
+            schema.triggers.measure_allocations(measure);
+            schema.foreign_keys.measure_allocations(measure);
+            for entry in schema.foreign_keys.iter() {
+                measure.add_bytes(buffer(&entry.data));
+            }
+        }
+        for table in self.tables.iter().flatten() {
+            measure.add_bytes(size_of::<Table>() as i32);
+            measure.add_bytes(table.name.len() as i32);
+            measure.add_bytes(buffer(&table.columns));
+            measure.add_bytes(buffer(&table.indexes));
+            measure.add_bytes(buffer(&table.affinities));
+            measure.add_bytes(buffer(&table.triggers));
+            measure.add_bytes(buffer(&table.checks_or_view_column_names.0));
+            for column in &table.columns {
+                for bytes in [Some(&column.name), column.declared_type.as_ref(), column.collation.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    measure.add_bytes(bytes.len() as i32);
+                }
+            }
+            match &table.kind {
+                TableKind::Ordinary { foreign_keys, defaults, .. } => {
+                    measure.add_bytes(buffer(foreign_keys));
+                    measure.add_bytes(buffer(&defaults.0));
+                    for key in foreign_keys {
+                        measure.add_bytes(key.parent_name.len() as i32);
+                        measure.add_bytes(buffer(&key.columns));
+                    }
+                }
+                TableKind::Virtual { arguments } => {
+                    measure.add_bytes(buffer(arguments));
+                    for argument in arguments {
+                        measure.add_bytes(argument.len() as i32);
+                    }
+                }
+                TableKind::View { .. } => measure.add_bytes(size_of::<Select>() as i32),
+            }
+        }
+        for index in self.indexes.iter().flatten() {
+            measure.add_bytes(size_of::<Index>() as i32);
+            measure.add_bytes(index.name.len() as i32);
+            measure.add_bytes(buffer(&index.columns));
+            measure.add_bytes(buffer(&index.row_estimates));
+            measure.add_bytes(buffer(&index.affinities));
+            measure.add_bytes(buffer(&index.sort_orders));
+            measure.add_bytes(buffer(&index.collations));
+            measure.add_bytes(buffer(&index.expressions.0));
+        }
+        for trigger in self.triggers.iter().flatten() {
+            measure.add_bytes(size_of::<Trigger>() as i32);
+            measure.add_bytes(trigger.name.len() as i32);
+            measure.add_bytes(trigger.table.len() as i32);
+            measure.add_bytes(buffer(&trigger.steps));
+            for step in &trigger.steps {
+                measure.add_bytes(step.span.len() as i32);
+                measure.add_bytes(step.target.as_ref().map_or(0, |name| name.len()) as i32);
+            }
         }
     }
 
@@ -1061,17 +1136,7 @@ impl CompileHost for ConnectionRuntime {
             return vtab::sqlite3_vtab_eponymous_table_init(self, name)
                 .map(|table| table.map(|table| (DbId::MAIN, table)));
         }
-        if self
-            .lifecycle
-            .module_names()
-            .any(|module| module.eq_ignore_ascii_case(name))
-        {
-            Err(unsupported(
-                "virtual-table dispatch is not available in the native runtime",
-            ))
-        } else {
-            Ok(None)
-        }
+        Ok(None)
     }
     fn best_index(
         &mut self,
@@ -1545,9 +1610,7 @@ impl CompileHost for ConnectionRuntime {
     }
 
     fn visit_pragma_modules(&self, visit: &mut dyn FnMut(&[u8]) -> DbResult<()>) -> DbResult<()> {
-        self.vtabs.registry.module_names().chain(
-            self.lifecycle.module_names().filter(|name| self.vtabs.registry.module_callbacks(name).is_none()),
-        ).try_for_each(visit)
+        self.vtabs.registry.module_names().try_for_each(visit)
     }
 
     fn sql_host(&mut self) -> &mut dyn SqlHost {

@@ -23,6 +23,7 @@ use core::sqliteint::{
     FileName, InterruptFlag, ResultCode, SavepointOp,
 };
 use core::sqlitelimit::SQLITE_MAX_PAGE_SIZE;
+use core::status::PagerEvent;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use vfs::os::{
@@ -1165,6 +1166,10 @@ impl Pager for JournalPager {
 
     fn memory_used(&self) -> i32 {
         self.access.memory_used()
+    }
+
+    fn cache_stat(&mut self, event: PagerEvent, reset: bool) -> u32 {
+        self.access.cache_stat(event, reset)
     }
 
     fn filename(&self, null_if_memdb: bool) -> Option<&FileName> {

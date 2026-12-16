@@ -1009,6 +1009,10 @@ fn quote_id(id: &[u8]) -> DbResult<FormattedString> {
 fn db_exec(host: &mut dyn Fts3SqlHost, format: &[u8], args: &[PrintfArg<'_>]) -> DbResult<()> {
     let sql = format_sql(format, args)?;
     let stmt = host.prepare_from_ddl(&sql, PrepareLifetime::Transient, PrepareVtabs::Allow)?;
+    exec_prepared(host, stmt)
+}
+
+fn exec_prepared(host: &mut dyn Fts3SqlHost, stmt: StatementId) -> DbResult<()> {
     let result = (|| {
         while host.step(stmt)? == Fts3Step::Row {}
         Ok(())
@@ -1970,40 +1974,61 @@ pub fn fts3_rollback_method(table: &mut Fts3Table) {
     write::fts3_pending_terms_clear(table);
 }
 
-pub fn fts3_rename_method(
+/// Shadow DDL must run with the table available for reentrant savepoint callbacks.
+pub struct Fts3Rename {
+    statements: Vec<FormattedString>,
+    previous_ignore_savepoint: bool,
+}
+
+impl Fts3Rename {
+    pub fn execute(&self, host: &mut dyn Fts3VtabHost) -> DbResult<()> {
+        for sql in &self.statements {
+            // Like upstream fts3DbExec, this is direct SQL, not stored schema SQL.
+            let stmt = host.prepare_plain(sql)?;
+            exec_prepared(host, stmt)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(self, table: &mut Fts3Table) {
+        table.ignore_savepoint = self.previous_ignore_savepoint;
+    }
+}
+
+pub fn fts3_prepare_rename(
     host: &mut dyn Fts3VtabHost,
     table: &mut Fts3Table,
     name: &[u8],
-) -> DbResult<()> {
+) -> DbResult<Fts3Rename> {
     set_has_stat(host, table)?;
     write::fts3_pending_terms_flush(host, table)?;
-    let previous = std::mem::replace(&mut table.ignore_savepoint, true);
-    let result = (|| {
-        for (rename, suffix) in [
-            (table.content_table.is_none(), b"content".as_slice()),
-            (table.has_docsize, b"docsize"),
-            (table.stat_table == StatTable::Present, b"stat"),
-            (true, b"segments"),
-            (true, b"segdir"),
-        ] {
-            if rename {
-                db_exec(
-                    host,
-                    b"ALTER TABLE %Q.'%q_%s' RENAME TO '%q_%s';",
-                    &[
-                        text(&table.database),
-                        text(&table.name),
-                        text(suffix),
-                        text(name),
-                        text(suffix),
-                    ],
-                )?;
-            }
+    let shadows = [
+        (table.content_table.is_none(), b"content".as_slice()),
+        (table.has_docsize, b"docsize"),
+        (table.stat_table == StatTable::Present, b"stat"),
+        (true, b"segments"),
+        (true, b"segdir"),
+    ];
+    let mut statements = Vec::new();
+    statements.try_reserve_exact(shadows.len())?;
+    for (rename, suffix) in shadows {
+        if rename {
+            statements.push(format_sql(
+                b"ALTER TABLE %Q.'%q_%s' RENAME TO '%q_%s';",
+                &[
+                    text(&table.database),
+                    text(&table.name),
+                    text(suffix),
+                    text(name),
+                    text(suffix),
+                ],
+            )?);
         }
-        Ok(())
-    })();
-    table.ignore_savepoint = previous;
-    result
+    }
+    Ok(Fts3Rename {
+        statements,
+        previous_ignore_savepoint: std::mem::replace(&mut table.ignore_savepoint, true),
+    })
 }
 
 /// If pending terms must be flushed, return the SQL to run with the table
@@ -2364,7 +2389,7 @@ pub struct Fts3Module {
     pub commit: fn(),
     pub rollback: fn(&mut Fts3Table),
     pub find_function: fn(&[u8]) -> Option<Fts3Function>,
-    pub rename: fn(&mut dyn Fts3VtabHost, &mut Fts3Table, &[u8]) -> DbResult<()>,
+    pub prepare_rename: fn(&mut dyn Fts3VtabHost, &mut Fts3Table, &[u8]) -> DbResult<Fts3Rename>,
     pub prepare_savepoint: fn(&mut Fts3Table, i32) -> DbResult<Option<FormattedString>>,
     pub finish_savepoint: fn(&mut Fts3Table, i32, DbResult<()>) -> DbResult<()>,
     pub release: fn(&mut Fts3Table, i32),
@@ -2393,7 +2418,7 @@ pub const FTS3_MODULE: Fts3Module = Fts3Module {
     commit: fts3_commit_method,
     rollback: fts3_rollback_method,
     find_function: fts3_find_function_method,
-    rename: fts3_rename_method,
+    prepare_rename: fts3_prepare_rename,
     prepare_savepoint: fts3_prepare_savepoint,
     finish_savepoint: fts3_finish_savepoint,
     release: fts3_release_method,
@@ -3768,17 +3793,35 @@ mod tests {
         assert!(!fts3_cursor_seek(&mut host, &mut table, &mut cursor).unwrap());
         assert!(!cursor.eof);
         fts3_close_method(&mut host, &mut table, cursor).unwrap();
+    }
 
-        fts3_begin_method(&mut host, &mut table).unwrap();
+    #[test]
+    fn failed_shadow_rename_restores_savepoint_handling() {
+        let mut host = TestHost {
+            fail: Some((b"ALTER TABLE 'main'.'terms_segments'", ResultCode::BUSY)),
+            ..Default::default()
+        };
+        let mut table =
+            (FTS3_MODULE.connect)(&mut host, &registry(), args(&[b"fts3", b"main", b"terms"]))
+                .unwrap();
+        (FTS3_MODULE.begin)(&mut host, &mut table).unwrap();
         assert_eq!(host.checked_stat, [b"terms_stat"]);
-        host.fail = Some((b"ALTER TABLE", ResultCode::BUSY));
+        let rename = (FTS3_MODULE.prepare_rename)(&mut host, &mut table, b"new").unwrap();
+        savepoint(&mut host, &mut table, 0).unwrap();
+        assert_eq!(table.savepoint, 0);
+        let result = rename.execute(&mut host);
+        rename.finish(&mut table);
+        assert_eq!(result.unwrap_err().code, ResultCode::BUSY);
         assert_eq!(
-            fts3_rename_method(&mut host, &mut table, b"new")
-                .unwrap_err()
-                .code,
-            ResultCode::BUSY
+            host.plain_sql,
+            [
+                b"ALTER TABLE 'main'.'terms_content' RENAME TO 'new_content';".as_slice(),
+                b"ALTER TABLE 'main'.'terms_stat' RENAME TO 'new_stat';",
+                b"ALTER TABLE 'main'.'terms_segments' RENAME TO 'new_segments';",
+            ]
         );
-        assert!(!table.ignore_savepoint);
+        savepoint(&mut host, &mut table, 0).unwrap();
+        assert_eq!(table.savepoint, 1);
         assert_eq!(table.name, b"terms");
     }
 

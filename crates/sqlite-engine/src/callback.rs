@@ -287,6 +287,31 @@ impl ConnectionCollations {
         encoding: Encoding,
         name: &[u8],
     ) -> DbResult<(ResolvedCollation<'_>, bool)> {
+        self.resolve_coll_seq(parse, context, encoding, name, false)
+            .map(|sequence| sequence.expect("required collation resolved"))
+    }
+
+    pub(crate) fn function_collation(
+        &mut self,
+        context: &mut CollationContext<'_>,
+        encoding: Encoding,
+        name: &[u8],
+    ) -> DbResult<Option<ResolvedCollation<'_>>> {
+        // The implicit default for NEEDCOLL need not have a comparator to
+        // compare non-text values. Still try the collation factory and aliases.
+        let optional = name.eq_ignore_ascii_case(SQLITE3_STR_BINARY);
+        self.resolve_coll_seq(&mut Parse::default(), context, encoding, name, optional)
+            .map(|sequence| sequence.map(|(resolved, _)| resolved))
+    }
+
+    fn resolve_coll_seq(
+        &mut self,
+        parse: &mut Parse<'_>,
+        context: &mut CollationContext<'_>,
+        encoding: Encoding,
+        name: &[u8],
+        optional: bool,
+    ) -> DbResult<Option<(ResolvedCollation<'_>, bool)>> {
         let existing =
             self.registry
                 .find_coll_seq(encoding, name, CollationLookupMode::Existing)?;
@@ -311,6 +336,9 @@ impl ConnectionCollations {
         // Even if preparing the callback's name failed, resolve any fallback
         // and record a missing-collation diagnostic before returning the error.
         let lookup = self.registry.get_coll_seq(name, encoding, |_, _, _| Ok(()));
+        if optional && lookup.as_ref().is_err_and(|error| error.code == ResultCode::ERROR_MISSING_COLLSEQ) {
+            return preparation.map(|()| None);
+        }
         let lookup = lookup.map_err(|error| {
             if error.code == ResultCode::ERROR_MISSING_COLLSEQ {
                 context.missing_collation(parse, error)
@@ -326,7 +354,7 @@ impl ConnectionCollations {
             && self.comparators.iter().any(|entry| {
                 entry.encoding == sequence.encoding && entry.builtin_binary
             });
-        Ok((sequence, builtin_binary))
+        Ok(Some((sequence, builtin_binary)))
     }
 
     pub fn sqlite3_check_coll_seq(

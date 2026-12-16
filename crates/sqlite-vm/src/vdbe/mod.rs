@@ -488,7 +488,7 @@ impl VmState {
 
     /// Estimate program, frame and materialized binding storage without
     /// measuring opaque runtime state or allocator bookkeeping.
-    fn statement_memory(&self) -> u32 {
+    pub fn statement_memory(&self) -> u32 {
         let program = self.program();
         let original_sql = self.saved_sql.as_ref().map_or(0, |sql| {
             if program

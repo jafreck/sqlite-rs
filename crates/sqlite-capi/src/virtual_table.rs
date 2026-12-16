@@ -472,7 +472,14 @@ impl RuntimeVtabTable for Table {
                 &mut rowid,
             )
         });
-        self.finish(rc)?;
+        let message = self.take_message();
+        if rc != SQLITE_OK {
+            let code = ResultCode(rc);
+            return Err(match message.copy()? {
+                Some(message) => AbortError::Diagnostic(DbError::from_bytes(code, message)),
+                None => AbortError::Code(code),
+            });
+        }
         Ok(rowid)
     }
 
@@ -1147,35 +1154,119 @@ mod tests {
         INTEGRITY_CODE.get()
     }
 
+    const SCAN_MODULE: sqlite3_module = sqlite3_module {
+        iVersion: 4,
+        xCreate: Some(connect),
+        xConnect: Some(connect),
+        xBestIndex: Some(best_index),
+        xDisconnect: Some(disconnect),
+        xDestroy: Some(disconnect),
+        xOpen: Some(open),
+        xClose: Some(close),
+        xFilter: Some(filter),
+        xNext: Some(next),
+        xEof: Some(eof),
+        xColumn: Some(column),
+        xRowid: None,
+        xUpdate: None,
+        xBegin: None,
+        xSync: None,
+        xCommit: None,
+        xRollback: None,
+        xFindFunction: None,
+        xRename: None,
+        xSavepoint: None,
+        xRelease: None,
+        xRollbackTo: None,
+        xShadowName: None,
+        xIntegrity: Some(integrity),
+    };
+
+    unsafe extern "C" fn nocase_best_index(
+        _: *mut sqlite3_vtab,
+        info: *mut sqlite3_index_info,
+    ) -> c_int {
+        unsafe {
+            for index in 0..(*info).nConstraint {
+                let constraint = &*(*info).aConstraint.add(index as usize);
+                if constraint.op != SQLITE_INDEX_CONSTRAINT_EQ as u8 || constraint.usable == 0 {
+                    continue;
+                }
+                if c_bytes(SQLITE3_APIS.vtab_collation.unwrap()(info, index))
+                    != Some(b"NOCASE".as_slice())
+                {
+                    return SQLITE_ERROR;
+                }
+                (*info).aConstraintUsage.add(index as usize).write(
+                    sqlite3_index_constraint_usage {
+                        argvIndex: 1,
+                        omit: 0,
+                    },
+                );
+                (*info).idxNum = 1;
+                (*info).estimatedCost = 1.0;
+                (*info).estimatedRows = 1;
+                return SQLITE_OK;
+            }
+        }
+        SQLITE_CONSTRAINT
+    }
+
+    #[test]
+    fn xbestindex_resolves_transient_column_collations() {
+        let module = sqlite3_module {
+            xBestIndex: Some(nocase_best_index),
+            ..SCAN_MODULE
+        };
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                SQLITE3_APIS.create_module_v2.unwrap()(
+                    db,
+                    c"c_scan".as_ptr(),
+                    &module,
+                    ptr::null_mut(),
+                    None,
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"CREATE TABLE stored(x COLLATE NOCASE); INSERT INTO stored VALUES(37)"
+                        .as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            for query in [
+                c"SELECT v FROM stored CROSS JOIN c_scan ON stored.x = c_scan.v",
+                c"WITH c(x) AS MATERIALIZED (SELECT 37 COLLATE NOCASE)
+                  SELECT v FROM c CROSS JOIN c_scan ON c.x = c_scan.v",
+            ] {
+                let mut stmt = ptr::null_mut();
+                let rc = sqlite3_prepare_v2(db, query.as_ptr(), -1, &mut stmt, ptr::null_mut());
+                assert_eq!(
+                    rc,
+                    SQLITE_OK,
+                    "{query:?}: {:?}",
+                    c_bytes(sqlite3_errmsg(db))
+                );
+                assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+                assert_eq!(sqlite3_column_int64(stmt, 0), 37);
+                assert_eq!(sqlite3_step(stmt), SQLITE_DONE);
+                assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            }
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
     #[test]
     fn c_module_negotiates_constraints_and_executes_through_extension_slots() {
-        let module = sqlite3_module {
-            iVersion: 4,
-            xCreate: Some(connect),
-            xConnect: Some(connect),
-            xBestIndex: Some(best_index),
-            xDisconnect: Some(disconnect),
-            xDestroy: Some(disconnect),
-            xOpen: Some(open),
-            xClose: Some(close),
-            xFilter: Some(filter),
-            xNext: Some(next),
-            xEof: Some(eof),
-            xColumn: Some(column),
-            xRowid: None,
-            xUpdate: None,
-            xBegin: None,
-            xSync: None,
-            xCommit: None,
-            xRollback: None,
-            xFindFunction: None,
-            xRename: None,
-            xSavepoint: None,
-            xRelease: None,
-            xRollbackTo: None,
-            xShadowName: None,
-            xIntegrity: Some(integrity),
-        };
+        let module = SCAN_MODULE;
         unsafe {
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);

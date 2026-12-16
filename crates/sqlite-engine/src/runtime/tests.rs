@@ -293,6 +293,15 @@ impl crate::virtual_tables::RuntimeVtabTable for TransactionProbe {
         )
     }
 
+    fn supports_rename(&self) -> bool {
+        true
+    }
+
+    fn rename(&self, db: &mut ConnectionRuntime, _: &[u8]) -> DbResult<()> {
+        assert_eq!(db.connection().savepoints.len(), 2);
+        db.exec(Some(b"INSERT INTO shadow VALUES(2), (3)"), None)
+    }
+
     fn update(
         &self,
         _: &mut ConnectionRuntime,
@@ -337,6 +346,22 @@ fn transaction_probe(db: &mut ConnectionRuntime) -> TransactionProbe {
     db.exec(Some(b"CREATE VIRTUAL TABLE probe USING tx_probe"), None).unwrap();
     probe.calls.lock().unwrap().clear();
     probe
+}
+
+#[test]
+fn live_vtab_rename_shares_user_savepoints_with_nested_sql() {
+    let mut db = memory();
+    transaction_probe(&mut db);
+    db.exec(
+        Some(b"CREATE TABLE shadow(x); SAVEPOINT outer_sp; INSERT INTO shadow VALUES(1);
+               SAVEPOINT inner_sp; ALTER TABLE probe RENAME TO renamed;"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(live_pragma_rows(&mut db, b"SELECT count(*) FROM shadow"), [[b"3"]]);
+    db.exec(Some(b"ROLLBACK TO inner_sp; RELEASE inner_sp; RELEASE outer_sp"), None)
+        .unwrap();
+    assert_eq!(live_pragma_rows(&mut db, b"SELECT x FROM shadow"), [[b"1"]]);
 }
 
 #[test]
@@ -764,6 +789,66 @@ fn live_expression_index_fallback_uses_current_schema_metadata() {
 }
 
 #[test]
+fn live_commuted_vector_range_uses_cte_collation() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE seed(x TEXT COLLATE NOCASE, y NUMERIC);
+              INSERT INTO seed VALUES ('A',2);
+              CREATE TABLE t(a TEXT COLLATE BINARY, b NUMERIC);
+              INSERT INTO t VALUES ('A',4),('A',1),('B',1),('a',2),('a',3);
+              CREATE INDEX t_ab ON t(a COLLATE NOCASE,b);",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(
+            b"WITH c AS MATERIALIZED (SELECT x,y FROM seed)
+              SELECT t.b FROM c CROSS JOIN t INDEXED BY t_ab
+              WHERE (c.x,c.y) < (t.a,t.b) ORDER BY t.b;",
+        ),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"1", b"3", b"4"]);
+}
+
+#[test]
+fn live_expression_index_in_uses_cte_collation() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE seed(x TEXT COLLATE NOCASE);
+              INSERT INTO seed VALUES ('A');
+              CREATE TABLE t(a TEXT, b TEXT);
+              INSERT INTO t VALUES ('A','yes'),('B','no');
+              CREATE INDEX t_lower ON t(lower(a) COLLATE NOCASE);",
+        ),
+        None,
+    )
+    .unwrap();
+    let mut rows = Vec::new();
+    db.exec(
+        Some(
+            b"WITH c AS MATERIALIZED (SELECT x FROM seed)
+              SELECT t.b FROM t INDEXED BY t_lower
+              WHERE lower(t.a) IN (SELECT c.x FROM c);",
+        ),
+        Some(&mut |_, _, row| {
+            rows.push(row.unwrap()[0].clone().unwrap());
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows, [b"yes"]);
+}
+
+#[test]
 fn live_corrupt_filesystem_logs_before_statement_abort() {
     use core::global::SQLITE3_CONFIG;
     use core::sqliteint::{FileName, LogSink};
@@ -1059,54 +1144,90 @@ fn recursive_cte_star_preserves_anchor_diagnostic_unless_width_differs() {
     }
 }
 
+struct SpillProbe {
+    base: Arc<dyn vfs::os::Vfs>,
+    observed_flags: OpenFlags,
+    opens: std::sync::atomic::AtomicUsize,
+}
+
+impl vfs::os::Vfs for SpillProbe {
+    fn name(&self) -> &[u8] {
+        b"runtime-spill-probe"
+    }
+    fn max_pathname(&self) -> usize {
+        self.base.max_pathname()
+    }
+    fn open(
+        &self,
+        name: Option<&core::sqliteint::FileName>,
+        flags: OpenFlags,
+    ) -> DbResult<(Box<dyn vfs::os::VfsFile>, OpenFlags)> {
+        if flags.contains(self.observed_flags) {
+            self.opens.fetch_add(1, Relaxed);
+        }
+        self.base.open(name, flags)
+    }
+    fn delete(&self, path: &std::path::Path, sync_directory: bool) -> DbResult<()> {
+        self.base.delete(path, sync_directory)
+    }
+    fn access(&self, path: &std::path::Path, mode: vfs::os::Access) -> DbResult<bool> {
+        self.base.access(path, mode)
+    }
+    fn full_pathname(&self, path: &std::path::Path, capacity: usize) -> DbResult<vfs::os::FullPath> {
+        self.base.full_pathname(path, capacity)
+    }
+    fn randomness(&self, output: &mut [u8]) -> DbResult<usize> {
+        self.base.randomness(output)
+    }
+    fn sleep(&self, duration: std::time::Duration) -> std::time::Duration {
+        self.base.sleep(duration)
+    }
+    fn current_time(&self) -> DbResult<f64> {
+        self.base.current_time()
+    }
+}
+
+#[test]
+fn live_write_transaction_respects_temp_store_for_subjournals() {
+    use std::os::unix::ffi::OsStrExt;
+    use vfs::os;
+
+    super::super::sqlite3_initialize().unwrap();
+    let probe = Arc::new(SpillProbe {
+        base: os::vfs_find(None).unwrap().unwrap(),
+        observed_flags: OpenFlags::SUBJOURNAL,
+        opens: Default::default(),
+    });
+    for (name, temp_store, spills) in [
+        ("file-subjournal", b"PRAGMA temp_store=FILE".as_slice(), true),
+        ("memory-subjournal", b"PRAGMA temp_store=MEMORY", false),
+    ] {
+        let file = RuntimeTestFile::new(name);
+        let vfs: Arc<dyn os::Vfs> = probe.clone();
+        os::vfs_register(vfs.clone(), false).unwrap();
+        let opened = ConnectionRuntime::open_v2(Some(file.0.as_os_str().as_bytes()), 6, Some(vfs.name()));
+        os::vfs_unregister(&vfs).unwrap();
+        assert_eq!(opened.code, ResultCode::OK);
+        let mut db = opened.connection.unwrap();
+        db.exec(Some(temp_store), None).unwrap();
+        db.exec(
+            Some(b"PRAGMA page_size=4096; CREATE TABLE t(x);
+                   WITH r(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM r WHERE i<32)
+                   INSERT INTO t SELECT zeroblob(3500) FROM r;
+                   BEGIN; UPDATE t SET x=zeroblob(3501); SAVEPOINT sp;
+                   UPDATE t SET x=zeroblob(3502); ROLLBACK TO sp; RELEASE sp; COMMIT;"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(live_pragma_rows(&mut db, b"SELECT count(*) FROM t WHERE length(x)=3501"), [[b"32"]]);
+        assert_eq!(probe.opens.swap(0, Relaxed) > 0, spills);
+        assert_eq!(db.close(), ResultCode::OK);
+    }
+}
+
 #[test]
 fn live_sorter_spills_using_the_main_cache_size_and_temp_store() {
-    use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
-    use vfs::os::{Access, FullPath, Vfs, VfsFile};
-
-    struct SpillProbe {
-        base: Arc<dyn Vfs>,
-        opens: AtomicUsize,
-    }
-
-    impl Vfs for SpillProbe {
-        fn name(&self) -> &[u8] {
-            self.base.name()
-        }
-        fn max_pathname(&self) -> usize {
-            self.base.max_pathname()
-        }
-        fn open(
-            &self,
-            name: Option<&core::sqliteint::FileName>,
-            flags: OpenFlags,
-        ) -> DbResult<(Box<dyn VfsFile>, OpenFlags)> {
-            if flags.contains(OpenFlags::TEMP_JOURNAL) {
-                self.opens.fetch_add(1, Ordering::Relaxed);
-            }
-            self.base.open(name, flags)
-        }
-        fn delete(&self, path: &Path, sync_directory: bool) -> DbResult<()> {
-            self.base.delete(path, sync_directory)
-        }
-        fn access(&self, path: &Path, mode: Access) -> DbResult<bool> {
-            self.base.access(path, mode)
-        }
-        fn full_pathname(&self, path: &Path, capacity: usize) -> DbResult<FullPath> {
-            self.base.full_pathname(path, capacity)
-        }
-        fn randomness(&self, output: &mut [u8]) -> DbResult<usize> {
-            self.base.randomness(output)
-        }
-        fn sleep(&self, duration: Duration) -> Duration {
-            self.base.sleep(duration)
-        }
-        fn current_time(&self) -> DbResult<f64> {
-            self.base.current_time()
-        }
-    }
+    use core::status::SQLITE_DBSTATUS_TEMPBUF_SPILL;
 
     let mut db = memory();
     db.exec(
@@ -1120,7 +1241,8 @@ fn live_sorter_spills_using_the_main_cache_size_and_temp_store() {
     .unwrap();
     let probe = Arc::new(SpillProbe {
         base: db.db.vfs.clone().unwrap(),
-        opens: AtomicUsize::new(0),
+        observed_flags: OpenFlags::TEMP_JOURNAL,
+        opens: Default::default(),
     });
     db.db.vfs = Some(probe.clone());
     for (pragmas, spills) in [
@@ -1147,7 +1269,11 @@ fn live_sorter_spills_using_the_main_cache_size_and_temp_store() {
         .unwrap();
         let group = (b"256".to_vec(), b"256000".to_vec());
         assert_eq!(rows, vec![group; 4]);
-        assert_eq!(probe.opens.swap(0, Ordering::Relaxed) != 0, spills);
+        assert_eq!(probe.opens.swap(0, Relaxed) != 0, spills);
+        let (bytes, highwater) = db.db_status64(SQLITE_DBSTATUS_TEMPBUF_SPILL, true).unwrap();
+        assert_eq!(highwater, 0);
+        assert_eq!(bytes > 0, spills);
+        assert_eq!(db.db_status64(SQLITE_DBSTATUS_TEMPBUF_SPILL, false).unwrap(), (0, 0));
     }
 }
 
@@ -1450,6 +1576,79 @@ fn minmax_functions_resolve_collation_on_statement_local_values_columns() {
     )
     .unwrap();
     assert_eq!(rows, [b"1", b"2", b"3", b"4", b"5", b"6", b"B"]);
+}
+
+#[test]
+fn needcoll_numeric_functions_do_not_require_a_registered_binary_comparator() {
+    use crate::main::part_01::sqlite3_create_collation;
+
+    let mut db = memory();
+    db.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(3), (4)"), None).unwrap();
+    for encoding in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be] {
+        assert_eq!(
+            sqlite3_create_collation(db.connection_mut(), b"BINARY", encoding as i32, None),
+            ResultCode::OK
+        );
+    }
+    assert_eq!(
+        live_pragma_rows(
+            &mut db,
+            b"SELECT max(1,2), nullif(1,2); SELECT max(x+0) FROM t",
+        ),
+        [vec![b"2".to_vec(), b"1".to_vec()], vec![b"4".to_vec()]]
+    );
+    assert_eq!(
+        sqlite3_create_collation(
+            db.connection_mut(),
+            b"BINARY",
+            Encoding::Utf16Be as i32,
+            Some(Box::new(|left, right| right.cmp(left))),
+        ),
+        ResultCode::OK
+    );
+    assert_eq!(live_pragma_rows(&mut db, b"SELECT max('a','z')"), [[b"a"]]);
+}
+
+#[test]
+fn indexed_predicates_resolve_transient_column_collations() {
+    let mut db = memory();
+    db.exec(
+        Some(
+            b"CREATE TABLE t(a TEXT COLLATE NOCASE, b TEXT COLLATE NOCASE);
+              CREATE INDEX t_ab ON t(a,b);
+              CREATE INDEX t_expr ON t((a||'') COLLATE NOCASE);
+              INSERT INTO t VALUES ('A','C'), ('A','a'), ('A','B'), ('a','b'), ('z','a');",
+        ),
+        None,
+    )
+    .unwrap();
+
+    for (sql, expected) in [
+        (
+            b"WITH c(x,y) AS MATERIALIZED (SELECT 'a' COLLATE NOCASE, 'b' COLLATE NOCASE)
+              SELECT t.rowid FROM c CROSS JOIN t INDEXED BY t_ab
+              WHERE (c.x,c.y) < (t.a,t.b) ORDER BY t.rowid"
+                .as_slice(),
+            &[b"1", b"5"][..],
+        ),
+        (
+            b"WITH c(x) AS MATERIALIZED (SELECT 'a' COLLATE NOCASE)
+              SELECT t.rowid FROM t INDEXED BY t_expr
+              WHERE (t.a||'') IN (SELECT c.x FROM c) ORDER BY t.rowid",
+            &[b"1", b"2", b"3", b"4"][..],
+        ),
+    ] {
+        let mut rows = Vec::new();
+        db.exec(
+            Some(sql),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap_or_else(|error| panic!("{error:?}: {}", String::from_utf8_lossy(sql)));
+        assert_eq!(rows, expected);
+    }
 }
 
 #[test]
@@ -2264,6 +2463,22 @@ fn live_pragma_rows(db: &mut ConnectionRuntime, sql: &[u8]) -> Vec<Vec<Vec<u8>>>
     }))
     .unwrap();
     rows
+}
+
+#[test]
+fn live_dropped_builtin_module_disappears_from_lookup_and_module_list() {
+    let mut db = memory();
+    let before = live_pragma_rows(&mut db, b"PRAGMA module_list");
+    for name in [b"fts3".as_slice(), b"fts5", b"rtree", b"fts3tokenize"] {
+        assert!(before.contains(&vec![name.to_vec()]));
+        db.register_virtual_table_module(name, None).unwrap();
+    }
+    let after = live_pragma_rows(&mut db, b"PRAGMA module_list");
+    assert!(after.contains(&vec![b"fts4".to_vec()]));
+    assert_eq!(after.len(), before.len() - 4);
+    let error = db.exec(Some(b"SELECT * FROM fts3tokenize"), None).unwrap_err();
+    assert_eq!(error.code, ResultCode::ERROR);
+    assert_eq!(error.message_bytes(), b"no such table: fts3tokenize");
 }
 
 #[test]
@@ -3442,6 +3657,7 @@ fn live_strict_typecheck_rejects_immediate_but_not_advisory_expiry() {
             } else {
                 StatementExpiration::expire_all(&mut db.db.statements, true);
             }
+
             invoke()
         });
         // Legacy prepare exposes the original execution error at finalize,
@@ -3466,6 +3682,72 @@ fn live_strict_typecheck_rejects_immediate_but_not_advisory_expiry() {
         assert_eq!(db.step(select).unwrap(), StepOutcome::Done);
         db.finalize(select).unwrap();
     }
+}
+
+#[test]
+fn live_expired_active_statement_cannot_open_another_cursor() {
+    use crate::main::part_01::{sqlite3_db_config, DbConfig};
+
+    let mut db = memory();
+    db.db.extended_results = true;
+    db.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(1)"), None).unwrap();
+    let stmt = db.prepare_v2(Some(b"SELECT x FROM t UNION ALL SELECT x FROM t"), -1)
+        .unwrap().statement.unwrap();
+    assert_eq!(db.step(stmt).unwrap(), StepOutcome::Row);
+    let enabled = db.db.flags.contains(ConnectionFlags::DQS_DML);
+    sqlite3_db_config(db.connection_mut(), DbConfig::Flag {
+        op: 1013, on: i32::from(!enabled), result: None,
+    }).unwrap();
+    let abort_rollback = ResultCode(ResultCode::ABORT.0 | (2 << 8));
+    assert_eq!(db.step(stmt).unwrap_err().code, abort_rollback);
+    assert_eq!(db.finalize(stmt).unwrap_err().code, abort_rollback);
+}
+
+#[test]
+fn live_schema_cookie_mismatch_preserves_previous_dml_changes() {
+    use crate::main::part_01::sqlite3_changes64;
+
+    let file = RuntimeTestFile::new("legacy-cookie-changes");
+    let mut db = file.open(6);
+    db.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(1), (2)"), None).unwrap();
+    let stmt = db.prepare(Some(b"INSERT INTO t VALUES(3)"), -1).unwrap().statement.unwrap();
+    let mut peer = file.open(6);
+    peer.exec(Some(b"CREATE TABLE another(y)"), None).unwrap();
+    assert_eq!(db.step(stmt).unwrap_err().code, ResultCode::ERROR);
+    assert_eq!(sqlite3_changes64(db.connection()), 2);
+    assert_eq!(db.finalize(stmt).unwrap_err().code, ResultCode::SCHEMA);
+    assert_eq!(sqlite3_changes64(db.connection()), 2);
+    assert_eq!(peer.close(), ResultCode::OK);
+    assert_eq!(db.close(), ResultCode::OK);
+}
+
+#[test]
+fn live_abort_without_statement_journal_does_not_publish_changes() {
+    use crate::main::part_01::{sqlite3_changes64, sqlite3_total_changes64};
+    use core::sqliteint::ConflictAction;
+    use vm::vdbe::{HaltContext, HaltOutcome, VmHost};
+
+    let mut db = memory();
+    db.exec(Some(b"CREATE TABLE t(x); INSERT INTO t VALUES(1); BEGIN"), None).unwrap();
+    let stmt = db.prepare_v2(Some(b"INSERT INTO t VALUES(2)"), -1)
+        .unwrap().statement.unwrap();
+    assert!(!db.statement(stmt).unwrap().code.uses_statement_journal);
+    db.operate(stmt, true, |statement, host| {
+        let error = DbError::new(ResultCode::ERROR, "abort after a counted write");
+        let outcome = host.finish_statement(HaltContext {
+            program: statement.code.vm.program(),
+            error: Some(&error),
+            action: ConflictAction::Abort,
+            statement_journal: None,
+            changes: 1,
+        });
+        assert!(matches!(outcome, HaltOutcome::Complete));
+        (Some(statement), Ok(()))
+    }).unwrap();
+    assert_eq!(sqlite3_changes64(db.connection()), 0);
+    assert_eq!(sqlite3_total_changes64(db.connection()), 1);
+    db.finalize(stmt).unwrap();
+    db.exec(Some(b"ROLLBACK"), None).unwrap();
 }
 
 #[test]
@@ -4510,6 +4792,51 @@ fn fts3_and_fts4_run_match_across_savepoint_and_schema_reload() {
 }
 
 #[test]
+fn fts3_and_fts4_rename_after_writing_in_a_transaction() {
+    // Cover the transaction sequence and shadow-table checks in fts3ao.test.
+    for (module, shadows) in [
+        ("fts3", "content segdir segments"),
+        ("fts4", "content docsize segdir segments stat"),
+    ] {
+        let mut runtime = memory();
+        let sql = format!("CREATE VIRTUAL TABLE docs USING {module}(body)");
+        runtime.exec(Some(sql.as_bytes()), None).unwrap();
+        for sql in [
+            "BEGIN",
+            "INSERT INTO docs VALUES ('retained term')",
+            "ALTER TABLE docs RENAME TO docs2",
+            "INSERT INTO docs2 VALUES ('later term')",
+            "COMMIT",
+        ] {
+            runtime
+                .exec(Some(sql.as_bytes()), None)
+                .unwrap_or_else(|error| panic!("{module}: {sql}: {error}"));
+        }
+
+        let query = b"SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name;
+                      SELECT body FROM docs2 WHERE docs2 MATCH 'term' ORDER BY rowid;";
+        let mut rows = Vec::new();
+        runtime
+            .exec(
+                Some(query),
+                Some(&mut |_, _, values| {
+                    rows.push(values.unwrap()[0].clone().unwrap());
+                    false
+                }),
+            )
+            .unwrap();
+        let mut expected = vec![b"docs2".to_vec()];
+        expected.extend(
+            shadows
+                .split_whitespace()
+                .map(|suffix| format!("docs2_{suffix}").into_bytes()),
+        );
+        expected.extend([b"retained term".to_vec(), b"later term".to_vec()]);
+        assert_eq!(rows, expected, "{module}");
+    }
+}
+
+#[test]
 fn rolled_back_fts3_drop_restores_only_committed_rows_and_terms() {
     let mut runtime = memory();
     runtime
@@ -4890,6 +5217,99 @@ fn renaming_a_populated_fts5_table_does_not_leave_shadow_statements_open() {
     assert_eq!(rows, [b"hello".to_vec(), b"world".to_vec()]);
     assert_eq!(runtime.close(), ResultCode::OK);
     assert!(runtime.is_closed());
+}
+
+#[test]
+fn fts5_shadow_ddl_inside_a_write_transaction_can_be_rolled_back() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE VIRTUAL TABLE docs USING fts5(body);
+                   INSERT INTO docs VALUES ('original');
+                   BEGIN;
+                   INSERT INTO docs VALUES ('pending');
+                   ALTER TABLE docs RENAME TO renamed;"),
+            None,
+        )
+        .unwrap();
+    let mut rows = Vec::new();
+    runtime
+        .exec(
+            Some(b"SELECT body FROM renamed WHERE renamed MATCH 'pending'"),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(rows, [b"pending"]);
+
+    runtime
+        .exec(Some(b"DROP TABLE renamed; ROLLBACK;"), None)
+        .unwrap();
+    rows.clear();
+    runtime
+        .exec(
+            Some(b"SELECT body FROM docs WHERE docs MATCH 'original OR pending'"),
+            Some(&mut |_, _, row| {
+                rows.push(row.unwrap()[0].clone().unwrap());
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(rows, [b"original"]);
+}
+
+#[test]
+fn fts5_shadow_trigger_closes_its_journal_inside_update() {
+    let mut runtime = memory();
+    runtime
+        .exec(
+            Some(b"CREATE VIRTUAL TABLE docs USING fts5(body);
+                   CREATE TABLE writes(body);
+                   CREATE TRIGGER docs_guard BEFORE INSERT ON docs_content BEGIN
+                     INSERT INTO writes VALUES(new.c0);
+                     SELECT CASE WHEN new.c0='reject' THEN raise(ABORT,'shadow trigger rejected') END;
+                   END;
+                   BEGIN;
+                   INSERT INTO docs VALUES('alpha');
+                   INSERT OR IGNORE INTO docs VALUES('reject');
+                   INSERT INTO docs VALUES('beta');
+                   COMMIT;"),
+            None,
+        )
+        .unwrap();
+    for sql in [
+        b"SELECT body FROM docs WHERE docs MATCH 'alpha OR beta OR reject' ORDER BY rowid".as_slice(),
+        b"SELECT body FROM writes ORDER BY rowid",
+    ] {
+        let mut rows = Vec::new();
+        runtime
+            .exec(
+                Some(sql),
+                Some(&mut |_, _, row| {
+                    rows.push(row.unwrap()[0].clone().unwrap());
+                    false
+                }),
+            )
+            .unwrap();
+        assert_eq!(rows, [b"alpha".as_slice(), b"beta"]);
+    }
+}
+
+#[test]
+fn fts5_duplicate_rowid_has_no_shadow_table_diagnostic() {
+    let mut runtime = memory();
+    let error = runtime
+        .exec(
+            Some(b"CREATE VIRTUAL TABLE docs USING fts5(body);
+                   INSERT INTO docs(rowid, body) VALUES (1, 'original');
+                   INSERT INTO docs(rowid, body) VALUES (1, 'duplicate');"),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.code.primary(), ResultCode::CONSTRAINT);
+    assert_eq!(error.message_bytes(), b"constraint failed");
 }
 
 #[test]

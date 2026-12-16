@@ -1343,7 +1343,7 @@ pub(crate) mod tests {
         pub(crate) ignore_function: Option<&'static [u8]>,
         pub(crate) parent_reads: Vec<Box<[u8]>>,
         pub(crate) collation_requests: Vec<Box<[u8]>>,
-        pub(crate) binary_collation_error: Option<DbError>,
+        pub(crate) unresolved_collation: Option<&'static [u8]>,
         pub(crate) error_offset: core::printf::ErrorOffset,
         pub(crate) window_functions: FuncDefHash,
         pub(crate) alter_functions: FuncDefHash,
@@ -1415,7 +1415,7 @@ pub(crate) mod tests {
                 ignore_function: None,
                 parent_reads: Vec::new(),
                 collation_requests: Vec::new(),
-                binary_collation_error: None,
+                unresolved_collation: None,
                 error_offset: Default::default(),
                 window_functions: FuncDefHash::default(),
                 alter_functions: FuncDefHash::default(),
@@ -1840,6 +1840,12 @@ pub(crate) mod tests {
             _: CollationLookupMode,
         ) -> DbResult<CollationLookup<'_>> {
             assert_eq!(encoding, Encoding::Utf8);
+            if let Some(name) = self
+                .unresolved_collation
+                .filter(|unresolved| name.is_some_and(|name| name.eq_ignore_ascii_case(unresolved)))
+            {
+                return Ok(CollationLookup::Unresolved { name, encoding });
+            }
             if name.is_some_and(|name| name.eq_ignore_ascii_case(b"NOCASE")) {
                 return Ok(CollationLookup::Callable(nocase()));
             }
@@ -1864,7 +1870,7 @@ pub(crate) mod tests {
             _: &Expr,
             _: &Expr,
         ) -> DbResult<ResolvedCollation<'_>> {
-            self.binary_collation_error.clone().map_or_else(|| Ok(binary()), Err)
+            Ok(binary())
         }
         fn expr_compare_coll_seq(
             &mut self,

@@ -539,6 +539,10 @@ static void check_variadic_api(void) {
     assert(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, -1, &enabled) == SQLITE_OK);
     assert(enabled == 0);
 
+    int digits = -1;
+    assert(sqlite3_db_config(db, SQLITE_DBCONFIG_FP_DIGITS, 17, &digits) == SQLITE_ERROR);
+    assert(digits == -1);
+
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 64);
     sqlite3_str *str = sqlite3_str_new(db);
     char format[65 + sizeof("%n")];

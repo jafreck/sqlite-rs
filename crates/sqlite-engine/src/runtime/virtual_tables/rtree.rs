@@ -84,6 +84,16 @@ impl Tree {
         *self.0.lock().map_err(|_| poisoned())? = Some(tree);
         result
     }
+
+    fn execute_shadow_ddl(
+        &self,
+        host: &mut ConnectionRuntime,
+        prepare: impl FnOnce(&mut NativeTree, &mut ConnectionRuntime) -> DbResult<Vec<u8>>,
+    ) -> DbResult<()> {
+        let sql = self.with(|tree| prepare(tree, host))?;
+        // Shadow DDL can reenter this tree through xSavepoint.
+        rtree::SqlHost::execute_batch(host, &sql)
+    }
 }
 
 struct Table {
@@ -150,10 +160,13 @@ impl RuntimeVtabTable for Table {
     }
 
     fn lifecycle(&self, host: &mut ConnectionRuntime, call: VtabCall) -> DbResult<()> {
+        if call == VtabCall::Destroy {
+            self.tree
+                .execute_shadow_ddl(host, NativeTree::prepare_destroy)?;
+        }
         self.tree.with(|tree| {
             match call {
-                VtabCall::Disconnect => tree.disconnect(host),
-                VtabCall::Destroy => return tree.destroy(host),
+                VtabCall::Disconnect | VtabCall::Destroy => tree.disconnect(host),
                 VtabCall::Begin => tree.begin_transaction(),
                 VtabCall::Sync | VtabCall::Commit => tree.end_transaction(host),
                 VtabCall::Rollback => tree.rollback(host),
@@ -189,7 +202,9 @@ impl RuntimeVtabTable for Table {
     }
 
     fn rename(&self, host: &mut ConnectionRuntime, name: &[u8]) -> DbResult<()> {
-        self.tree.with(|tree| tree.rename(host, name))
+        // SQLite reconnects the virtual table after a schema rename.
+        self.tree
+            .execute_shadow_ddl(host, |tree, host| tree.prepare_rename(host, name))
     }
 
     fn supports_integrity(&self) -> bool {
@@ -323,5 +338,69 @@ impl NodeBlob {
         })();
         let reset = SqlHost::reset(host, statement);
         result.and_then(|bytes| reset.map(|()| bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ddl_results(sql: &[u8]) -> Vec<Vec<u8>> {
+        let mut db = ConnectionRuntime::open(Some(b":memory:"))
+            .connection
+            .unwrap();
+        let mut results = Vec::new();
+        db.exec(
+            Some(sql),
+            Some(&mut |_, _, row| {
+                let [Some(value)] = row.unwrap() else {
+                    panic!("expected one non-NULL column");
+                };
+                results.push(value.clone());
+                false
+            }),
+        )
+        .unwrap();
+        assert_eq!(db.close(), ResultCode::OK);
+        results
+    }
+
+    // The upstream rtreeSavepoint comment documents this transactional DROP.
+    #[test]
+    fn shadow_ddl_drop_after_uncommitted_write() {
+        let results = ddl_results(
+            b"CREATE VIRTUAL TABLE r USING rtree(id,lo,hi);
+              BEGIN;
+              INSERT INTO r VALUES(1,0,1);
+              DROP TABLE r;
+              COMMIT;
+              SELECT count(*) FROM sqlite_schema WHERE name IN ('r', 'r_node', 'r_parent', 'r_rowid');",
+        );
+        assert_eq!(results, [b"0".as_slice()]);
+    }
+
+    #[test]
+    fn shadow_ddl_rename_after_uncommitted_write() {
+        let results = ddl_results(
+            b"CREATE VIRTUAL TABLE r USING rtree(id,lo,hi);
+              BEGIN;
+              INSERT INTO r VALUES(1,0,1);
+              ALTER TABLE r RENAME TO r2;
+              COMMIT;
+              SELECT name FROM sqlite_schema ORDER BY name;
+              SELECT id FROM r2 WHERE lo=0 AND hi=1;
+              SELECT rtreecheck('r2');",
+        );
+        assert_eq!(
+            results,
+            [
+                b"r2".as_slice(),
+                b"r2_node",
+                b"r2_parent",
+                b"r2_rowid",
+                b"1",
+                b"ok",
+            ],
+        );
     }
 }

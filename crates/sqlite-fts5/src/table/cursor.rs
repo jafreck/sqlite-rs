@@ -24,7 +24,8 @@ use crate::spine::{
     Fts5Config, Fts5Content, Fts5CursorState, Fts5Plan, Fts5Table, Fts5TransactionOp,
 };
 use crate::storage::{
-    sqlite3_fts5_drop_all, Fts5Storage, Fts5StorageContext, Fts5StorageStatement,
+    Fts5ShadowDdl, Fts5Storage, Fts5StorageContext, Fts5StorageStatement,
+    Fts5StorageTokenizerLoader,
 };
 use crate::tokenize::tokenizer_preload;
 use crate::types::{Fts5ConfigState, Fts5Pattern, FTS5_CORRUPT, FTS5_DEFAULT_RANK};
@@ -179,13 +180,10 @@ impl Fts5FullTable {
         self.table.sql_id = Some(id);
     }
 
-    /// Leave the handle live if a DROP fails, so the host can roll it back.
-    pub fn destroy(table: &mut Option<Self>, host: &mut dyn SqlHost) -> DbResult<()> {
-        let live = table
-            .as_ref()
-            .ok_or_else(|| misuse("FTS5 table is disconnected"))?;
-        sqlite3_fts5_drop_all(host, &live.table.config, &live.state)?;
-        table.take().expect("checked above").disconnect(host)
+    /// The host keeps the table live while running this plan, disconnecting
+    /// only after all shadow tables have been dropped successfully.
+    pub fn prepare_destroy(&self) -> DbResult<Fts5ShadowDdl> {
+        Fts5ShadowDdl::drop_all(&self.table.config, &self.state)
     }
 }
 
@@ -1563,6 +1561,7 @@ fn is_contentless(config: &Fts5Config, include_unindexed: bool) -> bool {
 
 fn special_insert(
     table: &mut Fts5CallbackTable<'_>,
+    load_tokenizer: &mut Fts5StorageTokenizerLoader<'_>,
     command: &[u8],
     argument: FunctionValue<'_>,
 ) -> DbResult<()> {
@@ -1581,7 +1580,7 @@ fn special_insert(
                 "'rebuild' may not be used with a contentless fts5 table",
             ));
         }
-        table.with_storage(|ctx, index, storage| {
+        table.with_storage_loader(load_tokenizer, |ctx, index, storage| {
             if equal(b"delete-all") {
                 storage.delete_all(ctx, index)
             } else {
@@ -1598,7 +1597,7 @@ fn special_insert(
             storage.merge(ctx, index, argument.int_value() as i32)
         })
     } else if equal(b"integrity-check") {
-        table.with_storage(|ctx, index, storage| {
+        table.with_storage_loader(load_tokenizer, |ctx, index, storage| {
             storage.integrity(ctx, index, argument.int_value() as i32)
         })
     } else {
@@ -1674,6 +1673,7 @@ fn storage_insert(
 
 fn update_inner(
     table: &mut Fts5CallbackTable<'_>,
+    load_tokenizer: &mut Fts5StorageTokenizerLoader<'_>,
     args: &[FunctionValue<'_>],
     conflict: ConflictAction,
 ) -> DbResult<Option<i64>> {
@@ -1692,7 +1692,9 @@ fn update_inner(
                 &[Text(Some(&config.table))],
             ));
         }
-        table.with_storage(|ctx, index, storage| storage.delete(ctx, index, rowid, None, false))?;
+        table.with_storage_loader(load_tokenizer, |ctx, index, storage| {
+            storage.delete(ctx, index, rowid, None, false)
+        })?;
         return Ok(None);
     }
     let ncol = config.columns.len();
@@ -1713,12 +1715,12 @@ fn update_inner(
                 ));
             }
             if let Value::Integer(rowid) = args[1].copy_cell()?.into_value()? {
-                table.with_storage(|ctx, index, storage| {
+                table.with_storage_loader(load_tokenizer, |ctx, index, storage| {
                     storage.delete(ctx, index, rowid, Some(values), false)
                 })?;
             }
         } else {
-            special_insert(table, command, args[3 + ncol])?;
+            special_insert(table, load_tokenizer, command, args[3 + ncol])?;
         }
         return Ok(None);
     }
@@ -1742,7 +1744,7 @@ fn update_inner(
     let replace = conflict == ConflictAction::Replace
         && (config.content == Fts5Content::Normal || config.contentless_delete);
     let Some(old) = old else {
-        return table.with_storage(|ctx, index, storage| {
+        return table.with_storage_loader(load_tokenizer, |ctx, index, storage| {
             if let (true, Some(rowid)) = (replace, integer_rowid) {
                 storage.delete(ctx, index, rowid, None, false)?;
             }
@@ -1760,7 +1762,7 @@ fn update_inner(
     if integer_rowid.is_none() {
         return Err(DbError::new(ResultCode::MISMATCH, "datatype mismatch"));
     }
-    table.with_storage(|ctx, index, storage| {
+    table.with_storage_loader(load_tokenizer, |ctx, index, storage| {
         let rowid = Value::Integer(new);
         let result = (|| {
             if old != new && !replace {
@@ -1793,20 +1795,53 @@ pub fn fts5_update<'a>(
     args: &[FunctionValue<'_>],
     conflict: ConflictAction,
     cursors: impl IntoIterator<Item = &'a mut Fts5CursorState>,
-) -> DbResult<Option<i64>> {
+) -> Result<Option<i64>, Fts5UpdateError> {
     table.table.check_tokenizer_error()?;
     let config = &mut table.table.config;
     if args.len() != 1 && args.len().checked_sub(4) != Some(config.columns.len()) {
-        return Err(misuse("wrong number of FTS5 update arguments"));
+        return Err(misuse("wrong number of FTS5 update arguments").into());
     }
     if config.settings.page_size.is_none() {
         config.load(table.host, config.settings.cookie, table.encoding)?;
     }
     table.trip_match_cursors(cursors)?;
-    let result = update_inner(table, args, conflict);
+    let registry = table.registry;
+    let mut tokenizer_diagnostic = None;
+    let result = update_inner(
+        table,
+        &mut |name, args| {
+            registry.load_tokenizer_with_diagnostic(name, args, &mut tokenizer_diagnostic)
+        },
+        args,
+        conflict,
+    );
     let tokenizer_error = table.table.storage.tokenize_error();
     sqlite3_fts5_index_close_reader(&mut table.table.index, table.host);
-    table.table.finish_update(tokenizer_error, result)
+    table
+        .table
+        .finish_update(tokenizer_error, result)
+        .map_err(|error| {
+            // A nested statement's constraint message is not FTS5's zErrMsg.
+            if let Some(diagnostic) = tokenizer_diagnostic {
+                Fts5UpdateError::Diagnostic(diagnostic)
+            } else if error.code.primary() == ResultCode::CONSTRAINT {
+                Fts5UpdateError::Code(error.code)
+            } else {
+                Fts5UpdateError::Diagnostic(error)
+            }
+        })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Fts5UpdateError {
+    Code(ResultCode),
+    Diagnostic(DbError),
+}
+
+impl From<DbError> for Fts5UpdateError {
+    fn from(error: DbError) -> Self {
+        Self::Diagnostic(error)
+    }
 }
 
 #[cfg(test)]
@@ -2504,13 +2539,13 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_defers_tokenizer_construction_until_match_term() {
+    fn reconnect_defers_tokenizer_construction_and_keeps_its_diagnostic() {
         struct FailingTokenizer(Arc<AtomicUsize>);
 
         impl Fts5TokenizerFactory for FailingTokenizer {
             fn create(&self, _: &[&[u8]]) -> DbResult<Box<dyn Fts5Tokenizer>> {
                 self.0.fetch_add(1, AtomicOrdering::Relaxed);
-                Err(DbError::new(ResultCode::IOERR, "constructor failed"))
+                Err(DbError::new(ResultCode::CONSTRAINT, "constructor failed"))
             }
         }
 
@@ -2530,7 +2565,15 @@ mod tests {
         let mut table = Fts5FullTable::connect(
             &mut host,
             &registry,
-            &[b"fts5", b"main", b"ft", b"a", b"tokenize=failing"],
+            &[
+                b"fts5",
+                b"main",
+                b"ft",
+                b"a",
+                b"tokenize=failing",
+                b"content=''",
+                b"columnsize=0",
+            ],
             Encoding::Utf8,
         )
         .unwrap();
@@ -2546,13 +2589,32 @@ mod tests {
         assert_eq!(attempts.load(AtomicOrdering::Relaxed), 0);
         for (index, input) in [b"term".as_slice(), b"term @"].into_iter().enumerate() {
             let constructor = prepare(&mut table, input);
-            assert_eq!(constructor.code, ResultCode::IOERR);
+            assert_eq!(constructor.code, ResultCode::CONSTRAINT);
             assert_eq!(
                 constructor.message_bytes(),
                 b"error in tokenizer constructor"
             );
             assert_eq!(attempts.load(AtomicOrdering::Relaxed), index + 1);
         }
+        let args = [
+            cell(Value::Null),
+            cell(Value::Integer(1)),
+            cell(text(b"term")),
+            cell(Value::Null),
+            cell(Value::Null),
+        ];
+        assert_eq!(
+            fts5_update(
+                &mut table,
+                &args.each_ref().map(Mem::callback_value),
+                ConflictAction::Abort,
+                [],
+            ),
+            Err(Fts5UpdateError::Diagnostic(DbError::new(
+                ResultCode::CONSTRAINT,
+                "error in tokenizer constructor",
+            )))
+        );
     }
 
     #[test]
@@ -3552,7 +3614,9 @@ mod tests {
         }
         assert!(host.reset_results.is_empty());
         host.finalize_error = Some(failure);
-        assert_eq!(Fts5FullTable::destroy(&mut live, &mut host), Ok(()));
+        let table = live.as_ref().unwrap();
+        table.prepare_destroy().unwrap().execute(&mut host).unwrap();
+        assert_eq!(live.take().unwrap().disconnect(&mut host), Ok(()));
         assert!(live.is_none() && host.statements.is_empty() && host.finalize_error.is_none());
     }
 
@@ -3624,7 +3688,9 @@ mod tests {
                 (1, Value::Real(4.0))
             ]
         );
-        Fts5FullTable::destroy(&mut live, &mut host).unwrap();
+        let table = live.as_ref().unwrap();
+        table.prepare_destroy().unwrap().execute(&mut host).unwrap();
+        live.take().unwrap().disconnect(&mut host).unwrap();
         assert!(live.is_none() && host.statements.is_empty());
     }
 
@@ -3673,13 +3739,15 @@ mod tests {
             needs_reseek: false,
         };
         let mut table = table.callbacks(&mut host, &registry);
-        let error = fts5_update(
+        let Fts5UpdateError::Diagnostic(error) = fts5_update(
             &mut table,
             &[rowid, rowid, change, no_change, change, null, null],
             ConflictAction::Replace,
             [&mut matched, &mut sorted],
         )
-        .unwrap_err();
+        .unwrap_err() else {
+            panic!("expected an FTS5 diagnostic");
+        };
         assert_eq!(
             error.message_bytes(),
             b"cannot UPDATE a subset of columns on fts5 contentless-delete table: ft"
@@ -3714,8 +3782,11 @@ mod tests {
         ];
         let args = args.each_ref().map(Mem::callback_value);
         let mut table = table.callbacks(&mut host, &registry);
-        let error =
-            fts5_update(&mut table, &args, ConflictAction::Abort, std::iter::empty()).unwrap_err();
+        let Fts5UpdateError::Diagnostic(error) =
+            fts5_update(&mut table, &args, ConflictAction::Abort, []).unwrap_err()
+        else {
+            panic!("expected an FTS5 diagnostic");
+        };
         assert_eq!(error.message_bytes(), b"tokenizer failed");
         let special = cell(text(b"*id"));
         assert!(matches!(
