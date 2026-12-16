@@ -317,6 +317,61 @@ fn wal_recovers_committed_frames_after_process_exits_without_closing() {
 }
 
 #[test]
+fn hot_rollback_journal_restores_spilled_pages_after_process_exit() {
+    if let Some((db, action)) = child_db() {
+        assert_eq!(action, "spill");
+        db.exec(
+            c"PRAGMA synchronous=FULL;
+              PRAGMA cache_size=5;
+              PRAGMA cache_spill=ON;
+              BEGIN IMMEDIATE;
+              UPDATE ledger SET amount=amount+10000;",
+        );
+        assert_eq!(db.ints(c"SELECT sum(amount) FROM ledger"), [964656]);
+        process::exit(CHILD_DONE);
+    }
+
+    let dir = TempDir::new();
+    let db = dir.open();
+    assert_eq!(db.text(c"PRAGMA journal_mode=delete"), b"delete");
+    db.exec(
+        c"PRAGMA page_size=1024;
+          CREATE TABLE ledger(id INTEGER PRIMARY KEY, amount INTEGER, padding BLOB);
+          WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<96)
+          INSERT INTO ledger SELECT n,n,zeroblob(800) FROM seq;",
+    );
+    db.close();
+
+    let path = dir.db_path();
+    let journal = path.with_extension("db-journal");
+    let committed = fs::read(&path).unwrap();
+    dir.run_child(
+        "storage_workflow::hot_rollback_journal_restores_spilled_pages_after_process_exit",
+        "spill",
+    );
+    assert!(fs::read(&path).unwrap() != committed, "no pages spilled");
+    assert!(
+        fs::read(&journal)
+            .unwrap()
+            .starts_with(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"),
+        "missing hot rollback journal header"
+    );
+
+    let db = dir.open();
+    assert_eq!(
+        db.ints(c"SELECT amount FROM ledger ORDER BY id"),
+        (1..=96).collect::<Vec<_>>()
+    );
+    assert_eq!(db.text(c"PRAGMA integrity_check"), b"ok");
+    assert!(!journal.try_exists().unwrap());
+    db.exec(c"UPDATE ledger SET amount=42 WHERE id=1;");
+    db.close();
+    let reopened = dir.open();
+    assert_eq!(reopened.ints(c"SELECT amount FROM ledger WHERE id=1"), [42]);
+    reopened.close();
+}
+
+#[test]
 fn invalid_database_header_is_reported_without_rewriting_the_file() {
     let dir = TempDir::new();
     let db = dir.open();

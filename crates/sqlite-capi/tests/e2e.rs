@@ -12,6 +12,8 @@ mod replication;
 mod sql_workflow;
 #[path = "e2e/storage_workflow.rs"]
 mod storage_workflow;
+#[path = "e2e/transaction_hooks.rs"]
+mod transaction_hooks;
 #[path = "e2e/virtual_indexes.rs"]
 mod virtual_indexes;
 
